@@ -43,6 +43,7 @@ export function AssetDrawer() {
   const [lookLighting, setLookLighting] = useState('');
   const [lookDesc, setLookDesc] = useState('');
 
+  const binding = useStudioStore(state => selectedShotId ? state.casts[selectedShotId] : undefined);
   const currentShot = shots.find((s) => s.id === selectedShotId);
   const disabled = busy || isRunInFlight(activeRun);
 
@@ -56,12 +57,12 @@ export function AssetDrawer() {
   }, [open, setOpen]);
 
   useEffect(() => {
-    setSelectedVariantIds([]);
-    setSelectedLookId('');
-    setSelectedPresetId('');
+    setSelectedVariantIds(binding?.variantIds ?? []);
+    setSelectedLookId(binding?.lookId ?? '');
+    setSelectedPresetId(binding?.presetId ?? '');
     setPendingRefIds([]);
     setActiveCharForVariant(null);
-  }, [productionId]);
+  }, [productionId, selectedShotId, binding, open]);
 
   useEffect(() => {
     const validIds = new Set(characters.flatMap((c) => c.variants.map((v) => v.id)));
@@ -128,7 +129,7 @@ export function AssetDrawer() {
   async function handleApplyToShot() {
     if (!currentShot) return;
     const ok = await applyCastToShot(currentShot.id, {
-      variantIds: selectedVariantIds,
+      variantIds: selectedVariantIds, placeId: binding?.placeId ?? null, propIds: binding?.propIds ?? [],
       lookId: selectedLookId || null,
       presetId: selectedPresetId || null,
     });
@@ -358,7 +359,7 @@ export function AssetDrawer() {
           <button
             className="primary"
             type="button"
-            disabled={disabled || !currentShot || (selectedVariantIds.length === 0 && !selectedLookId && !selectedPresetId)}
+            disabled={disabled || !currentShot || (!binding && selectedVariantIds.length === 0 && !selectedLookId && !selectedPresetId)}
             onClick={() => void handleApplyToShot()}
           >
             应用到当前镜头

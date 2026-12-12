@@ -1,14 +1,16 @@
 import { createHash } from 'node:crypto';
 import { and, eq, inArray, sql } from 'drizzle-orm';
-import { consumedRevisionSchema, createRunRequestSchema, taskStatusSchema } from '@ai-drama-studio/contracts';
-import type { CreateRunRequest, TaskStatus } from '@ai-drama-studio/contracts';
+import {
+  consumedRevisionSchema, createRunRequestSchema, taskStatusSchema, TERMINAL_TASK_STATUSES,
+} from '@ai-drama-studio/contracts';
+import type { CreateRunRequest, RunStatus, TaskStatus } from '@ai-drama-studio/contracts';
 import { computeDirty } from '@ai-drama-studio/domain';
 import type { Db, DbTransaction } from './database.ts';
 import { appendLedgerEntry, assertLedgerReplay, lockTenant } from './ledger-repository.ts';
 import type { ReserveLedgerEntry } from './ledger-repository.ts';
 import { lockCanvas, required, scoped, ScopedRepository } from './repository-scope.ts';
 import type { RepositoryScope } from './repository-scope.ts';
-import { artifact, blob, node, nodeBinding, nodeState, nodeTask, run } from './schema.ts';
+import { artifact, blob, ledger, node, nodeBinding, nodeState, nodeTask, run } from './schema.ts';
 
 export interface RunTokenStore {
   setIfAbsent(key: string, value: string, ttlSeconds: number): Promise<boolean>;
@@ -24,7 +26,19 @@ type TaskOutput = Pick<typeof artifact.$inferInsert, 'mediaKind' | 'mediaType' |
   upstreamRevs: Record<string, number>;
 };
 
-const TERMINAL = new Set<TaskStatus>(['succeeded', 'failed', 'canceled', 'skipped']);
+const TERMINAL = new Set<TaskStatus>(TERMINAL_TASK_STATUSES);
+
+export function summarizeRunStatus(statuses: readonly TaskStatus[]): RunStatus {
+  if (!statuses.length || !statuses.every((status) => TERMINAL.has(status))) return 'running';
+  const failed = statuses.filter((status) => status === 'failed').length;
+  const succeeded = statuses.filter((status) => status === 'succeeded').length;
+  const canceled = statuses.filter((status) => status === 'canceled').length;
+  const skipped = statuses.filter((status) => status === 'skipped').length;
+  if (failed > 0) return succeeded > 0 ? 'partially_failed' : 'failed';
+  if (canceled > 0) return 'cancelled';
+  if (skipped > 0) return 'partially_failed';
+  return 'succeeded';
+}
 
 function sha256(value: string) {
   return createHash('sha256').update(value).digest('hex');
@@ -34,17 +48,13 @@ function stateFor(scope: RepositoryScope, canvasId: string, nodeId: string) {
   return and(scoped(nodeState, scope), eq(nodeState.canvasId, canvasId), eq(nodeState.nodeId, nodeId));
 }
 
-async function updateRunStatus(tx: DbTransaction, scope: RepositoryScope, runId: string) {
+export async function updateRunStatus(tx: DbTransaction, scope: RepositoryScope, runId: string) {
   const tasks = await tx.select({ status: nodeTask.status }).from(nodeTask)
     .where(and(scoped(nodeTask, scope), eq(nodeTask.runId, runId)));
-  const statuses = tasks.map(({ status }) => status);
-  const complete = statuses.every((status) => TERMINAL.has(status));
-  const succeeded = statuses.filter((status) => status === 'succeeded' || status === 'skipped').length;
-  const status = !complete ? 'running'
-    : succeeded === statuses.length ? 'succeeded'
-    : succeeded > 0 ? 'partially_failed'
-    : statuses.every((status) => status === 'canceled') ? 'cancelled' : 'failed';
-  await tx.update(run).set({ status }).where(and(scoped(run, scope), eq(run.id, runId)));
+  const status = summarizeRunStatus(tasks.map(({ status }) => status));
+  const [updated] = await tx.update(run).set({ status })
+    .where(and(scoped(run, scope), eq(run.id, runId))).returning();
+  return updated;
 }
 
 export class ExecutionRepository extends ScopedRepository {
@@ -198,6 +208,48 @@ export class ExecutionRepository extends ScopedRepository {
         .where(and(scoped(nodeTask, this.scope), eq(nodeTask.id, task.id)));
       await updateRunStatus(tx, this.scope, task.runId);
       return result;
+    });
+  }
+
+  // 仅取消排队中（queued）任务，运行中任务保持完成并正常结算；先锁租户再锁画布保证与创建/结算锁序一致。
+  cancelQueuedTasks(runId: string, refundIdemKeyForTask: (taskId: string) => string) {
+    return this.db.transaction(async (tx) => {
+      await lockTenant(tx, this.scope);
+      const [existingRun] = await tx.select().from(run)
+        .where(and(scoped(run, this.scope), eq(run.id, runId)));
+      if (!existingRun) return null;
+      await lockCanvas(tx, this.scope, existingRun.canvasId);
+
+      const tasks = await tx.select().from(nodeTask)
+        .where(and(scoped(nodeTask, this.scope), eq(nodeTask.runId, runId)));
+      const canceledTasks: (typeof nodeTask.$inferSelect)[] = [];
+
+      for (const task of tasks) {
+        if (task.status !== 'queued') continue;
+        const [updatedTask] = await tx.update(nodeTask).set({ status: 'canceled' })
+          .where(and(scoped(nodeTask, this.scope), eq(nodeTask.id, task.id), eq(nodeTask.status, 'queued')))
+          .returning();
+        if (!updatedTask) continue;
+        canceledTasks.push(updatedTask);
+
+        const [reserve] = await tx.select().from(ledger)
+          .where(and(scoped(ledger, this.scope), eq(ledger.taskId, task.id), eq(ledger.kind, 'reserve')));
+        if (reserve) {
+          await appendLedgerEntry(tx, this.scope, {
+            idemKey: refundIdemKeyForTask(task.id),
+            kind: 'refund',
+            taskId: task.id,
+            currency: reserve.currency,
+            computePoints: -reserve.computePoints,
+            costMicros: 0n,
+          });
+        }
+      }
+
+      const refreshedRun = required(await updateRunStatus(tx, this.scope, runId), '执行');
+      const allTasks = await tx.select().from(nodeTask)
+        .where(and(scoped(nodeTask, this.scope), eq(nodeTask.runId, runId)));
+      return { run: refreshedRun, canceledTasks, allTasks };
     });
   }
 }

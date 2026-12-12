@@ -4,8 +4,8 @@ import { after, before, describe, test } from 'node:test';
 import { Redis } from 'ioredis';
 import { and, eq } from 'drizzle-orm';
 import {
-  AssetRepository, bootstrapSchema, createDb, createDbPool, createRedisRunTokenStore, ExecutionRepository,
-  LedgerRepository, LOCAL_TENANT_ID, PlanRepository, StageRepository,
+  AssetRepository, AuthRepository, bootstrapSchema, createDb, createDbPool, createRedisRunTokenStore, ExecutionRepository,
+  LedgerRepository, LOCAL_TENANT_ID, PlanRepository, StageRepository, summarizeRunStatus,
   blob, ledger, nodeTask, run,
 } from '../src/index.ts';
 import type { Db, RepositoryScope, RunSubmission, RunTokenStore } from '../src/index.ts';
@@ -86,11 +86,12 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     return { plan, stage, execution, billing, production, episode, shot, canvas, request };
   }
 
-  test('并发引导得到十八张业务表，并启用指针外键、追加流水触发器与 M2 资产仓储', async () => {
+  test('并发引导得到二十三张业务表，并启用指针外键、追加流水触发器与 M2/M3 仓储', async () => {
     const result = await pool.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public' order by tablename");
     assert.deepEqual(result.rows.map(({ tablename }) => tablename), [
-      'artifact', 'blob', 'canvas', 'character', 'character_variant', 'episode', 'ledger', 'look', 'node',
-      'node_binding', 'node_state', 'node_task', 'place', 'production', 'prop', 'run', 'shot', 'tenant',
+      'app_user', 'artifact', 'blob', 'canvas', 'character', 'character_variant', 'episode', 'ledger', 'look',
+      'membership', 'node', 'node_binding', 'node_state', 'node_task', 'place', 'production', 'prop', 'run',
+      'shot', 'shot_cast', 'shot_cast_item', 'tenant', 'user_session',
     ]);
     assert.equal(Math.floor(Number((await pool.query('show server_version_num')).rows[0].server_version_num) / 10_000), 16);
     assert.match(await redis!.info('server'), /redis_version:7\./);
@@ -236,5 +237,61 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     });
     await a.execution.persistTaskOutput(newTask.tasks[0]!.id, { ...output, rev: 1, upstreamRevs: { input: 1 } });
     assert.equal((await db.select().from(blob).where(and(eq(blob.digest, blobDigest), eq(blob.tenantId, scope.tenantId))))[0]?.refCount, 2);
+  });
+
+  test('M3 账号会话隔离、取消排队任务幂等退款、余额流水脱敏与 shot_cast 持久化', async () => {
+    const authCn = new AuthRepository(db, 'cn');
+    const authGlobal = new AuthRepository(db, 'global');
+    const reg = await authCn.registerUser({
+      email: 'Director@Example.COM',
+      password: 'Password123!',
+      displayName: '林导演',
+      bonusPoints: 500,
+    });
+    const { rawToken } = await authCn.createSession({ userId: reg.user.id, tenantId: reg.tenant.tenantId });
+    const principal = await authCn.resolveSession(rawToken);
+    assert.equal(principal?.email, 'director@example.com');
+    assert.equal(principal?.role, 'owner');
+    assert.equal(await authGlobal.resolveSession(rawToken), null);
+    assert.equal(await authCn.authenticate('director@example.com', 'WrongPass'), null);
+    assert.equal(await authCn.authenticate('missing@example.com', 'Password123!'), null);
+
+    const userScope: RepositoryScope = { tenantId: reg.tenant.tenantId, region: 'cn' };
+    const billing = new LedgerRepository(db, userScope);
+    assert.deepEqual(await billing.getBalanceSummary(), { currency: 'CNY', balance: 500, frozen: 0 });
+    const publicLedger = await billing.listPublicEntries();
+    assert.equal(publicLedger.length, 1);
+    assert.equal('costMicros' in (publicLedger[0] as Record<string, unknown>), false);
+
+    const env = await fixture(userScope, 'cancel-test');
+    const created = await env.execution.createRun({
+      ...env.request,
+      tasks: [{
+        nodeId: 'render',
+        idemKey: idem('cancel-render'),
+        reserve: { idemKey: idem('cancel-reserve'), currency: 'CNY', computePoints: -60, costMicros: 600_000n },
+      }],
+    });
+    assert.deepEqual(await billing.getBalanceSummary(), { currency: 'CNY', balance: 440, frozen: 60 });
+    const canceled = await env.execution.cancelQueuedTasks(created.run.id, (taskId) => idem(`refund:${taskId}`));
+    assert.equal(canceled?.run.status, 'cancelled');
+    assert.equal(canceled?.canceledTasks.length, 1);
+    assert.deepEqual(await billing.getBalanceSummary(), { currency: 'CNY', balance: 500, frozen: 0 });
+    const canceledAgain = await env.execution.cancelQueuedTasks(created.run.id, (taskId) => idem(`refund:${taskId}`));
+    assert.equal(canceledAgain?.run.status, 'cancelled');
+    assert.equal(canceledAgain?.canceledTasks.length, 0);
+    assert.equal(summarizeRunStatus(['succeeded', 'canceled']), 'cancelled');
+    assert.equal(summarizeRunStatus(['succeeded', 'skipped']), 'partially_failed');
+
+    const assets = new AssetRepository(db, userScope);
+    const charRow = await assets.createCharacter(env.production.id, { name: '林晚', description: '红围巾' });
+    const variant = await assets.createCharacterVariant(charRow.id, { name: '冬装', description: '大衣', referenceArtifactIds: [] });
+    await assets.saveShotCast(env.shot.id, {
+      variantIds: [variant.id], lookId: null, placeId: null, propIds: [], presetId: 'cinematic_close', promptDigest: idem('p'),
+    });
+    assert.deepEqual(await assets.findShotIdsUsingCharacter(charRow.id), [env.shot.id]);
+    const loadedCast = await assets.getShotCast(env.shot.id);
+    assert.deepEqual(loadedCast?.variantIds, [variant.id]);
+    assert.equal(loadedCast?.presetId, 'cinematic_close');
   });
 });

@@ -6,7 +6,7 @@ import type {
 } from '@ai-drama-studio/contracts';
 import type { CanvasNode } from '@ai-drama-studio/domain';
 
-export const DEFAULT_TENANT_ID = '01J00000000000000000000001';
+
 
 function resolveBase(configured: unknown): string {
   if (typeof configured === 'string' && configured.trim()) return configured.trim().replace(/\/+$/, '');
@@ -58,10 +58,10 @@ function toApiError(payload: unknown, status: number): ApiError {
   return new ApiError(`请求失败（HTTP ${status}）`, `http_${status}`, status >= 500, status);
 }
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), options.timeoutMs ?? 10_000);
-  const headers = new Headers({ accept: 'application/json', 'x-tenant-id': DEFAULT_TENANT_ID });
+  const headers = new Headers({ accept: 'application/json', 'x-studio-client': 'web' });
   if (options.idempotencyKey) headers.set('Idempotency-Key', options.idempotencyKey);
   if (options.body !== undefined) headers.set('content-type', 'application/json');
 
@@ -135,6 +135,9 @@ export function createProduction(body: CreateProductionInput): Promise<Productio
 }
 
 export type ProductionDetail = {
+  artifacts: Record<string, { artifactId: string; blobDigest: string }>;
+  casts: (BindShotCastInput & { shotId: string })[];
+  activeRun: { runId: string; scopeNodeIds: string[]; status: RunStatus; demo: false } | null;
   production: ProductionSummary;
   episode: EpisodeSummary;
   shots: Shot[];
@@ -187,7 +190,7 @@ export async function createRun(body: CreateRunRequest): Promise<CreateRunRespon
     ? Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
     : undefined;
   return request<CreateRunResponse>('/runs', {
-    method: 'POST', body: normalized, ...(idempotencyKey && { idempotencyKey }),
+    method: 'POST', body: { ...normalized, quoteDigest: body.quoteDigest }, ...(idempotencyKey && { idempotencyKey }),
   });
 }
 
@@ -202,7 +205,7 @@ export function subscribeRunEvents(
   let retryTimer: number | undefined;
 
   async function connect() {
-    const headers = new Headers({ accept: 'text/event-stream', 'x-tenant-id': DEFAULT_TENANT_ID });
+    const headers = new Headers({ accept: 'text/event-stream', 'x-studio-client': 'web' });
     if (lastEventId) headers.set('Last-Event-ID', lastEventId);
     const response = await fetch(`${apiBaseUrl}/runs/${encodeURIComponent(runId)}/events`, {
       headers, signal: controller.signal,

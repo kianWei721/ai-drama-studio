@@ -1,15 +1,15 @@
 import { newEntityId } from './entity-id.ts';
 import { sql } from 'drizzle-orm';
 import {
-  bigint, boolean, check, foreignKey, integer, jsonb, pgEnum, pgTable,
+  bigint, boolean, check, foreignKey, index, integer, jsonb, pgEnum, pgTable,
   primaryKey, text, timestamp, unique, uniqueIndex, varchar,
 } from 'drizzle-orm/pg-core';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
-  ALLOWED_KIND_INTENT, CURRENCIES, MEDIA_KINDS, NODE_INTENTS, NODE_KINDS, REGION_CODES, RUN_STATUSES,
-  SHOT_ANGLES, SHOT_SIZES, SHOT_SLOT_ROLES, SHOT_STATUSES, TASK_STATUSES,
+  ALLOWED_KIND_INTENT, CURRENCIES, MEDIA_KINDS, MEMBERSHIP_ROLES, NODE_INTENTS, NODE_KINDS,
+  REGION_CODES, RUN_STATUSES, SHOT_ANGLES, SHOT_SIZES, SHOT_SLOT_ROLES, SHOT_STATUSES, TASK_STATUSES,
 } from '@ai-drama-studio/contracts';
-import type { CanonicalParams, ConsumedRevision, Currency, EngineRef } from '@ai-drama-studio/contracts';
+import type { CanonicalParams, ConsumedRevision, Currency, DirectorPresetId, EngineRef } from '@ai-drama-studio/contracts';
 
 export const regionCode = pgEnum('region_code', REGION_CODES);
 export const nodeKind = pgEnum('node_kind', NODE_KINDS);
@@ -22,6 +22,7 @@ export const shotSlotRole = pgEnum('shot_slot_role', SHOT_SLOT_ROLES);
 export const runStatus = pgEnum('run_status', RUN_STATUSES);
 export const taskStatus = pgEnum('task_status', TASK_STATUSES);
 export const ledgerKind = pgEnum('ledger_kind', ['reserve', 'settle', 'refund', 'grant', 'expire']);
+export const membershipRole = pgEnum('membership_role', MEMBERSHIP_ROLES);
 
 function timestamps() {
   return {
@@ -348,6 +349,7 @@ export const ledger = pgTable('ledger', {
   computePoints: bigint('points', { mode: 'number' }).notNull(),
   settledPoints: bigint('settled_points', { mode: 'number' }),
 }, (t) => [
+  index('ledger_scope_idx').on(t.tenantId, t.region),
   scopedUnique('ledger_scope_idem_key', t, t.idemKey),
   uniqueIndex('ledger_task_phase_key').on(t.tenantId, t.region, t.taskId, t.kind)
     .where(sql`${t.kind} in ('reserve', 'settle', 'refund')`),
@@ -368,4 +370,84 @@ export const ledger = pgTable('ledger', {
     end
   `),
   check('ledger_audit_check', sql`${t.deletedAt} is null and ${t.updatedAt} = ${t.createdAt}`),
+]);
+
+export const appUser = pgTable('app_user', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  region: regionCode().notNull(),
+  emailNormalized: varchar('email_normalized', { length: 254 }).notNull(),
+  displayName: varchar('display_name', { length: 120 }).notNull(),
+  passwordHash: text('password_hash').notNull(),
+  status: varchar('status', { length: 32 }).notNull().default('active'),
+  ...timestamps(),
+}, (t) => [
+  unique('app_user_id_region_key').on(t.id, t.region),
+  uniqueIndex('app_user_region_email_key').on(t.region, t.emailNormalized).where(sql`${t.deletedAt} is null`),
+  check('app_user_status_check', sql`${t.status} in ('active', 'disabled')`),
+]);
+
+export const membership = pgTable('membership', {
+  tenantId: text('tenant_id').notNull(),
+  region: regionCode().notNull(),
+  userId: text('user_id').notNull(),
+  role: membershipRole().notNull(),
+  ...timestamps(),
+}, (t) => [
+  primaryKey({ name: 'membership_pk', columns: [t.tenantId, t.region, t.userId] }),
+  tenantForeignKey('membership_tenant_fk', t),
+  foreignKey({
+    name: 'membership_user_fk',
+    columns: [t.userId, t.region],
+    foreignColumns: [appUser.id, appUser.region],
+  }),
+]);
+
+export const userSession = pgTable('user_session', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  region: regionCode().notNull(),
+  userId: text('user_id').notNull(),
+  tenantId: text('tenant_id').notNull(),
+  tokenHash: varchar('token_hash', { length: 64 }).notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  unique('user_session_token_hash_key').on(t.tokenHash),
+  index('user_session_user_idx').on(t.region, t.userId),
+  foreignKey({
+    name: 'user_session_membership_fk',
+    columns: [t.tenantId, t.region, t.userId],
+    foreignColumns: [membership.tenantId, membership.region, membership.userId],
+  }),
+]);
+
+export const shotCast = pgTable('shot_cast', {
+  shotId: text('shot_id').notNull(),
+  ...scopedColumns(),
+  lookId: text('look_id'),
+  placeId: text('place_id'),
+  presetId: varchar('preset_id', { length: 64 }).$type<DirectorPresetId>(),
+  promptDigest: varchar('prompt_digest', { length: 64 }),
+}, (t) => [
+  primaryKey({ name: 'shot_cast_pk', columns: [t.tenantId, t.region, t.shotId] }),
+  scopedForeignKey('shot_cast_shot_fk', t, shot, t.shotId, shot.id),
+  scopedForeignKey('shot_cast_look_fk', t, look, t.lookId, look.id),
+  scopedForeignKey('shot_cast_place_fk', t, place, t.placeId, place.id),
+]);
+
+export const shotCastItem = pgTable('shot_cast_item', {
+  ...scopedColumns(),
+  shotId: text('shot_id').notNull(),
+  assetKind: varchar('asset_kind', { length: 32 }).notNull(),
+  assetId: text('asset_id').notNull(),
+  position: integer('position').notNull().default(0),
+}, (t) => [
+  primaryKey({ name: 'shot_cast_item_pk', columns: [t.tenantId, t.region, t.shotId, t.assetKind, t.assetId] }),
+  foreignKey({
+    name: 'shot_cast_item_cast_fk',
+    columns: [t.tenantId, t.region, t.shotId],
+    foreignColumns: [shotCast.tenantId, shotCast.region, shotCast.shotId],
+  }),
+  check('shot_cast_item_kind_check', sql`${t.assetKind} in ('character_variant', 'prop')`),
+  check('shot_cast_item_position_check', sql`${t.position} >= 0`),
 ]);

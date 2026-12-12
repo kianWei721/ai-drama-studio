@@ -3,12 +3,16 @@ import { access, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } fro
 import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { ASPECT_RATIO_DIMENSIONS } from '@ai-drama-studio/contracts';
+import type { AspectRatio } from '@ai-drama-studio/contracts';
 import type { BlobInfo, BlobStore } from '@ai-drama-studio/adapters-region';
 
 const execFileAsync = promisify(execFile);
 const FRAME_RATE = 30;
-const WIDTH = 1280;
-const HEIGHT = 720;
+
+export function dimensionsForAspectRatio(aspectRatio: AspectRatio = '16:9') {
+  return ASPECT_RATIO_DIMENSIONS[aspectRatio] ?? ASPECT_RATIO_DIMENSIONS['16:9'];
+}
 
 export type ClipTiming = {
   durationSeconds: number;
@@ -76,8 +80,15 @@ function fcpxmlTime(frames: number) {
   return frames % FRAME_RATE === 0 ? `${frames / FRAME_RATE}s` : `${frames}/${FRAME_RATE}s`;
 }
 
-export function generateFcpxml(projectTitle: string, clips: readonly ExportClip[], sharedSourcePath?: string): string {
+export function generateFcpxml(
+  projectTitle: string,
+  clips: readonly ExportClip[],
+  sharedSourcePath?: string,
+  aspectRatio: AspectRatio = '16:9',
+): string {
   if (!clips.length) throw new Error('导出至少需要一个输入产物');
+  const { width, height } = dimensionsForAspectRatio(aspectRatio);
+  const formatNameAttr = width === 1280 && height === 720 ? ' name="FFVideoFormat720p30"' : '';
   const entries = timeline(clips);
   const resources: string[] = [];
   const spine: string[] = [];
@@ -116,7 +127,7 @@ export function generateFcpxml(projectTitle: string, clips: readonly ExportClip[
     '<!DOCTYPE fcpxml>',
     '<fcpxml version="1.10">',
     '  <resources>',
-    `    <format id="r1" name="FFVideoFormat720p30" frameDuration="1/${FRAME_RATE}s" width="${WIDTH}" height="${HEIGHT}" colorSpace="1-1-1 (Rec. 709)"/>`,
+    `    <format id="r1"${formatNameAttr} frameDuration="1/${FRAME_RATE}s" width="${width}" height="${height}" colorSpace="1-1-1 (Rec. 709)"/>`,
     ...resources,
     '  </resources>',
     `  <event name="${title}">`,
@@ -168,6 +179,7 @@ type ExportOptions = {
   clips: readonly ExportClip[];
   outputDir: string;
   projectTitle?: string;
+  aspectRatio?: AspectRatio;
   watermarkText: string;
   metadata?: Readonly<Record<string, string>>;
   watermarkFontPath?: string;
@@ -194,13 +206,16 @@ export async function exportMp4Bundle(options: ExportOptions): Promise<Mp4Bundle
 async function renderBundle(options: ExportOptions, workingDir: string): Promise<Mp4Bundle> {
   const { clips, blobStore, watermarkText } = options;
   if (!clips.length) throw new Error('导出至少需要一个输入产物');
+  const aspectRatio: AspectRatio = options.aspectRatio ?? '16:9';
+  const { width, height } = dimensionsForAspectRatio(aspectRatio);
+  const watermarkFontSize = Math.max(24, Math.round(Math.min(width, height) * 0.075));
   const entries = timeline(clips);
   await mkdir(join(workingDir, 'media'));
   const font = await prepareWatermark(workingDir, watermarkText, options.watermarkFontPath);
-  const watermarkFilter = `drawtext=${font}textfile=watermark.txt:expansion=none:x=24:y=24:fontsize=54:fontcolor=white:box=1:boxcolor=black@0.75:boxborderw=8`;
+  const watermarkFilter = `drawtext=${font}textfile=watermark.txt:expansion=none:x=24:y=24:fontsize=${watermarkFontSize}:fontcolor=white:box=1:boxcolor=black@0.75:boxborderw=8`;
   const videoFilter = [
-    `scale=${WIDTH}:${HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1`,
-    `pad=${WIDTH}:${HEIGHT}:(ow-iw)/2:(oh-ih)/2`,
+    `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1`,
+    `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`,
     `fps=${FRAME_RATE}`, 'setsar=1', 'tpad=stop_mode=clone:stop=-1',
     watermarkFilter,
   ].join(',');
@@ -217,9 +232,9 @@ async function renderBundle(options: ExportOptions, workingDir: string): Promise
     // Animatic 静态首帧先放大再执行缓慢 Ken Burns 推进运镜，消除像素抖动并提升预演节奏感。
     const step = (0.08 / Math.max(frames, 1)).toFixed(6);
     const imageFilter = [
-      `scale=${WIDTH * 2}:${HEIGHT * 2}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1`,
-      `pad=${WIDTH * 2}:${HEIGHT * 2}:(ow-iw)/2:(oh-ih)/2`,
-      `zoompan=z='min(zoom+${step},1.08)':d=${frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${WIDTH}x${HEIGHT}:fps=${FRAME_RATE}`,
+      `scale=${width * 2}:${height * 2}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1`,
+      `pad=${width * 2}:${height * 2}:(ow-iw)/2:(oh-ih)/2`,
+      `zoompan=z='min(zoom+${step},1.08)':d=${frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${width}x${height}:fps=${FRAME_RATE}`,
       'setsar=1',
       watermarkFilter,
     ].join(',');
@@ -249,7 +264,7 @@ async function renderBundle(options: ExportOptions, workingDir: string): Promise
 
   const srt = Buffer.from(generateSrt(clips), 'utf8');
   const fcpxml = Buffer.from(generateFcpxml(options.projectTitle ?? '导出工程', editorialClips,
-    options.sharedEditorialSource ? './output.mp4' : undefined), 'utf8');
+    options.sharedEditorialSource ? './output.mp4' : undefined, aspectRatio), 'utf8');
   await writeFile(join(workingDir, 'output.srt'), srt);
   await writeFile(join(workingDir, 'output.fcpxml'), fcpxml);
   return {

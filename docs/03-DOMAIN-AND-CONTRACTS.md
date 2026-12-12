@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档状态 | v0.2 · M1+M2 契约基线（含资产库与导演预设增量） |
+| 文档状态 | v0.3 · M1+M2+M3 契约基线（含最小鉴权、批量取消、报价摘要、竖屏画幅与 shot_cast） |
 | 决策效力 | **本文是命名的唯一权威**。文档之间、代码与文档之间冲突时，以本文为准 |
 | 适用范围 | API、数据库、事件、区域端口、UI 参数契约 |
 | 最后更新 | 2026-12-12 |
@@ -108,12 +108,20 @@ Select-String -Path README.md, AGENTS.md, docs\*.md `
 
 以下为权威表边界与关键列（非完整 DDL）。所有表名 `snake_case`，主键默认 ULID 文本。
 
-### 3.4.1 身份与租户
+### 3.4.1 身份与租户（按 Cell 隔离，不跨区）
 
 ```text
-tenant(id, name, plan, created_at)
-user(id, display_name, region, status, created_at)
-membership(tenant_id, user_id, role, seat_type)
+tenant(tenant_id, region, name, created_at)
+  -- UNIQUE(tenant_id, region)
+app_user(id, region, email_normalized, display_name, password_hash, status, created_at, updated_at, deleted_at)
+  -- UNIQUE(region, email_normalized) WHERE deleted_at IS NULL
+  -- UNIQUE(id, region)（避开 PostgreSQL 保留字 user）
+membership(tenant_id, region, user_id, role, created_at, updated_at, deleted_at)
+  -- PK(tenant_id, region, user_id)；role ∈ owner|editor|reviewer
+  -- FK → tenant(tenant_id, region), app_user(id, region)
+user_session(id, region, user_id, tenant_id, token_hash UNIQUE, expires_at, revoked_at, created_at)
+  -- FK → membership(tenant_id, region, user_id)
+  -- 仅存 32 字节随机令牌的 SHA-256 哈希；浏览器走同源 HttpOnly + SameSite=Lax Cookie
 ```
 
 ### 3.4.2 计划（Plan）
@@ -131,6 +139,10 @@ character_variant(id, tenant_id, region, character_id, name, description, refere
 look(id, tenant_id, region, production_id, name, description, palette, lighting)
 place(id, tenant_id, region, production_id, name, description, reference_artifact_ids)
 prop(id, tenant_id, region, production_id, name, description, reference_artifact_ids)
+shot_cast(shot_id, tenant_id, region, look_id, place_id, preset_id, prompt_digest, created_at, updated_at)
+  -- PK(tenant_id, region, shot_id)；FK → shot / look / place
+shot_cast_item(tenant_id, region, shot_id, asset_kind, asset_id, position)
+  -- PK(tenant_id, region, shot_id, asset_kind, asset_id)；asset_kind ∈ character_variant|prop
 ```
 
 ### 3.4.3 现场（Stage）
@@ -479,12 +491,14 @@ interface CanonicalError {
 
 | 资源 | 端点（示意） |
 |---|---|
-| 项目 / 集 / 镜 | `GET/POST /api/productions`、`POST /api/productions/{id}/split`、`PATCH /api/shots/{shotId}`、`POST /api/shots/{shotId}/primary` |
+| 身份与会话 | `POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me` |
+| 项目 / 集 / 镜 | `GET/POST /api/productions`、`GET /api/productions/{id}`、`POST /api/productions/{id}/split`、`PATCH /api/shots/{shotId}`、`POST /api/shots/{shotId}/primary` |
 | 资产库与参考图上传 | `GET /api/director-presets`、`POST /api/blobs/upload`、`GET /api/productions/{id}/assets`、`POST /api/productions/{id}/{characters,looks,places,props}`、`PATCH/DELETE /api/characters/{id}`、`POST /api/characters/{id}/variants` |
-| 镜头绑定角色与预设 | `POST /api/shots/{shotId}/cast`（绑定变体/风格/场景/道具/导演预设并注入 `referenceArtifactIds` 与四段提示词） |
-| 画布 / 节点 / 绑定 | `PATCH /api/nodes/{nodeId}/params`、`GET /api/blobs/{digest}` |
-| 报价与执行 | `POST /api/runs/estimate`、`POST /api/runs`、`GET /api/runs/{runId}/events`（SSE） |
-| 导出 | `POST /api/productions/{id}/export`、`GET /api/exports/{exportId}` |
+| 镜头绑定角色与预设 | `POST /api/shots/{shotId}/cast`（持久化 `shot_cast` 与 `shot_cast_item`，注入 `referenceArtifactIds` 与四段提示词） |
+| 画布 / 节点 / 历史版本 | `PATCH /api/nodes/{nodeId}/params`、`GET /api/nodes/{nodeId}/artifacts?canvasId=...`、`GET /api/blobs/{digest}` |
+| 报价与执行 | `POST /api/runs/estimate`（返回 `quoteDigest`）、`POST /api/runs`（必校验 `quoteDigest`）、`POST /api/runs/{runId}/cancel`（仅取消排队任务并幂等退款）、`GET /api/runs/{runId}/events`（SSE） |
+| 余额与账本 | `GET /api/billing/balance`、`GET /api/billing/ledger`（仅返回 `points` / `settledPoints`，严格裁剪 `cost_micros`）、`POST /api/billing/dev-topup`（仅 `local` 注册） |
+| 导出 | `POST /api/productions/{id}/export`（按 `episode.aspect_ratio` 动态画幅导出）、`GET /api/exports/{exportId}` |
 | 引擎与健康 | `GET /api/health`、`GET /api/engines` |
 
 ### 3.11.3 领域事件
@@ -518,6 +532,8 @@ type RunStatus =
   | 'pending' | 'planning' | 'running' | 'paused'
   | 'succeeded' | 'partially_failed' | 'failed' | 'cancelled';
 
+type MembershipRole = 'owner' | 'editor' | 'reviewer';
+
 type PreCheckVerdict = 'pass' | 'block';
 type ReviewVerdict = 'pass' | 'block';
 
@@ -533,6 +549,13 @@ type DirectorPresetId =
 - 裁决记录写入 `compliance_record`，保留至法定期限。
 
 ---
+
+### M3 内测约束
+
+- 非本地模式只接受有效会话，注册邮箱必须在 `BETA_EMAILS` 逗号分隔名单内，缺省关闭注册。新租户赠送 `REGISTRATION_BONUS_POINTS` 点，默认 500。浏览器使用同源 Cookie，脚本无 Origin 且未声明 Web 客户端时可获取 Bearer 令牌。
+- 每个租户同时运行一批。报价摘要绑定画布、排序后的节点、参数、上下游版本与价格。新请求缺摘要返回 400，报价变化返回 409。活动批次相同范围、版本的重复提交复用当前执行，失败或取消后用新令牌重试。`runScopeDigest` 包含排序后的范围与本次请求令牌。
+- 取消只处理排队任务，运行中任务照常结算。同批上游失败导致下游 `skipped` 并退款。手动运行 Worker 的 `reconcile` 命令可处理超过十分钟且作业缺失或终止的孤儿批次，未完成的在途任务需人工核验。
+- 作品详情返回 `casts`、`artifacts` 与 `activeRun`。镜头绑定的 `promptDigest` 由首帧和视频提示词各自 SHA-256 的前 32 个十六进制字符拼接，用于分别保护手改内容。主产物接口允许传入 `artifactId: null` 恢复跟随最新，保留节点版本。
 
 ## 3.12 契约演进规则
 

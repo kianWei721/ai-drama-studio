@@ -24,12 +24,13 @@ function StoryComposer() {
   const activeRun = useStudioStore((state) => state.activeRun);
   const [title, setTitle] = useState('');
   const [storyText, setStoryText] = useState('');
+  const [ratio, setRatio] = useState<'16:9' | '9:16' | '1:1' | '4:3' | '3:4'>('16:9');
   const [targetDuration, setTargetDuration] = useState(30);
   const budget = shotBudgetFor(targetDuration);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    void createAndSplitStory(title, storyText, targetDuration);
+    void createAndSplitStory(title, storyText, targetDuration, ratio);
   }
 
   return (
@@ -46,6 +47,11 @@ function StoryComposer() {
               placeholder="例如：末班车" maxLength={60} />
           </label>
           <div className="composer-side">
+            <label>画幅
+              <select value={ratio} onChange={event => setRatio(event.target.value as typeof ratio)}>
+                {['16:9', '9:16', '1:1', '4:3', '3:4'].map(value => <option key={value}>{value}</option>)}
+              </select>
+            </label>
             <label>目标时长
               <select name="targetDuration" value={targetDuration} onChange={(event) => setTargetDuration(Number(event.target.value))}>
                 <option value={15}>15 秒</option>
@@ -163,6 +169,18 @@ export function StoryStudio() {
   const shot = shotIndex >= 0 ? shots[shotIndex] : undefined;
   const duration = shot?.durationSeconds ?? 0;
   const nextShotId = shots[shotIndex + 1]?.id ?? null;
+  const engines = useStudioStore(state => state.engines);
+  const runnable = nodes.filter(n => n.sourceShotId && canRunNode(n)
+    && engines.some(engine => engine.engineId === n.engineRef?.engineId));
+  const batches = [
+    { label: '本集首帧', ids: runnable.filter(n => n.slotRole === 'keyframe').map(n => n.id) },
+    { label: '本集精渲', ids: runnable.filter(n => n.slotRole === 'motion' || n.slotRole === 'keyframe').map(n => n.id) },
+    { label: '仅重算过期节点', ids: runnable.filter(n => n.state.dirty).map(n => n.id) },
+  ];
+  const thumbnails = new Map(nodes.flatMap(n => {
+    const digest = artifacts[n.id]?.blobDigest;
+    return n.sourceShotId && n.slotRole === 'keyframe' && digest ? [[n.sourceShotId, blobUrl(digest)] as const] : [];
+  }));
   const runActive = isRunInFlight(activeRun);
 
   useEffect(() => {
@@ -207,6 +225,10 @@ export function StoryStudio() {
 
   const media = useMemo(() => {
     if (!shot) return null;
+    const fixed = shot.primaryArtifactId && artifacts[shot.primaryArtifactId];
+    if (fixed && fixed.blobDigest && (preview === 'animatic' || fixed.mediaKind === 'video')) {
+      return { id: fixed.artifactId, kind: fixed.mediaKind, src: blobUrl(fixed.blobDigest) };
+    }
     const candidates = (['motion', 'keyframe'] as const).flatMap((role) => {
       const node = nodes.find((entry) => entry.sourceShotId === shot.id && entry.slotRole === role);
       if (!node) return [];
@@ -216,7 +238,7 @@ export function StoryStudio() {
       }] : [];
     });
     return candidates.find((artifact) => artifact.id === shot.primaryArtifactId) ?? candidates[0] ?? null;
-  }, [shot, nodes, artifacts]);
+  }, [shot, nodes, artifacts, preview]);
 
   const keyframeNode = shot ? nodes.find((entry) => entry.sourceShotId === shot.id && entry.slotRole === 'keyframe') : undefined;
   const motionNode = shot ? nodes.find((entry) => entry.sourceShotId === shot.id && entry.slotRole === 'motion') : undefined;
@@ -239,6 +261,11 @@ export function StoryStudio() {
         </div>
       </div>
       <StoryComposer />
+      {shot && <div className="batch-actions">{batches.map(({ label, ids }) =>
+        <button key={label} className="ghost" disabled={busy || runActive || !ids.length}
+          onClick={() => void requestEstimate(ids, label)}>{label} · {ids.length} 项</button>)}
+        <small>已排除锁定节点，确认报价后开始生成</small>
+      </div>}
       {shot ? (
         <>
           <div className="story-grid">
@@ -361,7 +388,9 @@ export function StoryStudio() {
             {shots.map((entry) => (
               <button key={entry.id} className="shot-card" type="button" aria-pressed={entry.id === shot.id}
                 onClick={() => { setPlaying(false); selectShot(entry.id); }}>
-                <span className={`shot-color preview-${entry.position % 3}`} aria-hidden="true" />
+                {thumbnails.has(entry.id)
+                  ? <img className="shot-color" src={thumbnails.get(entry.id)} loading="lazy" alt="" />
+                  : <span className={`shot-color preview-${entry.position % 3}`} aria-hidden="true" />}
                 <span>
                   <strong>{entry.title}</strong>
                   <small>{shotSizes[entry.shotSize]} · {entry.durationSeconds} 秒 · {SHOT_STATUS_LABELS[entry.status]}</small>

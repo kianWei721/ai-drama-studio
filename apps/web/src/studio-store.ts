@@ -8,6 +8,7 @@ import type {
 import {
   composeShotPrompt, computeDirty, DIRECTOR_PRESETS, estimateShotCost, projectShotToNodes,
 } from '@ai-drama-studio/domain';
+import type { BindShotCastInput } from './api-client.ts';
 import type { CanvasNode, CastSubject } from '@ai-drama-studio/domain';
 import {
   ApiError, bindShotCast, checkHealth, createCharacter, createCharacterVariant, createExport,
@@ -37,7 +38,7 @@ function ulid(): string {
 }
 
 export type ConnectionState = 'probing' | 'online' | 'demo';
-export type NodeArtifact = { artifactId: string | null; blobDigest: string | null };
+export type NodeArtifact = { mediaKind?: string; artifactId: string | null; blobDigest: string | null };
 export type ActiveRun = { runId: string; status: RunStatus; scopeNodeIds: string[]; demo: boolean };
 export type ToastTone = 'info' | 'success' | 'error';
 export type Toast = { id: number; message: string; tone: ToastTone };
@@ -50,7 +51,7 @@ export const SHOT_STATUS_LABELS: Record<ShotStatus, string> = {
 const PROGRESS_TO_SHOT_STATUS: Record<string, ShotStatus> = {
   pending: 'queued', planning: 'rendering', queued: 'queued', submitted: 'rendering',
   running: 'rendering', retrying: 'rendering', paused: 'queued', succeeded: 'ready',
-  failed: 'failed', canceled: 'failed', cancelled: 'failed', skipped: 'failed',
+  failed: 'failed', canceled: 'draft', cancelled: 'draft', skipped: 'failed',
 };
 
 function progressToShotStatus(status: TaskStatus | RunStatus): ShotStatus {
@@ -161,6 +162,15 @@ function projectWorkspace(shots: readonly Shot[], engines: readonly EngineCapabi
   return { nodes, bindings: demoBindingsFor(shots, nodes) };
 }
 
+// 服务端镜头只保存主产物选择，刷新时从可视节点恢复工作台状态。
+function restoreShots(detail: { shots: Shot[]; nodes: CanvasNode[] }) {
+  return detail.shots.map(shot => {
+    const statuses = detail.nodes.filter(n => n.sourceShotId === shot.id && n.kind === 'visual').map(n => n.state.status);
+    const status = (['rendering', 'queued', 'failed', 'ready'] as const).find(s => statuses.includes(s));
+    return status ? { ...shot, status } : shot;
+  });
+}
+
 function updateShotStatus(shots: Shot[], node: CanvasNode | undefined, status: ShotStatus): Shot[] {
   return shots.map((shot) => shot.id === node?.sourceShotId ? { ...shot, status } : shot);
 }
@@ -247,6 +257,8 @@ type StudioState = {
   looks: LookItem[];
   artifactUrls: Record<string, string>;
   assetDrawerOpen: boolean;
+  casts: Record<string, BindShotCastInput>;
+  switchProduction(id: string): Promise<void>;
   estimate: RunEstimate | null;
   estimateScope: string[];
   estimateLabel: string;
@@ -263,7 +275,7 @@ type StudioState = {
   selectShot(shotId: string): void;
   openCanvas(shotId: string): void;
   selectNode(nodeId: string | null): void;
-  createAndSplitStory(title: string, storyText: string, targetDurationSeconds: number): Promise<void>;
+  createAndSplitStory(title: string, storyText: string, targetDurationSeconds: number, aspectRatio: NonNullable<CanonicalParams['aspectRatio']>): Promise<void>;
   saveParams(nodeId: string, params: CanonicalParams): Promise<boolean>;
   selectNodeEngine(nodeId: string, engineId: string): Promise<void>;
   toggleNodePin(nodeId: string): Promise<void>;
@@ -288,7 +300,7 @@ type StudioState = {
   editShot(shotId: string, patch: UpdateShotInput): Promise<boolean>;
   applyCastToShot(
     shotId: string,
-    input: { variantIds: string[]; lookId?: string | null; presetId?: DirectorPresetId | null },
+    input: BindShotCastInput,
   ): Promise<boolean>;
   clearError(): void;
   showToast(message: string, tone?: ToastTone): void;
@@ -322,6 +334,7 @@ function estimateLocally(nodes: readonly CanvasNode[], engines: readonly EngineC
     return [{ nodeId, engineId, referenceCount, ...cost }];
   });
   return {
+    quoteDigest: '0'.repeat(64),
     currency: items[0]?.currency ?? 'CNY',
     totalPoints: items.reduce((sum, item) => sum + item.computePoints, 0),
     totalCostMicros: items.reduce((sum, item) => sum + item.costMicros, 0),
@@ -527,6 +540,20 @@ export const useStudioStore = create<StudioState>()((set, get) => {
     void poll();
   }
 
+  function watchRun(runId: string) {
+    sseClose?.();
+    sseClose = subscribeRunEvents(runId, handleProgressEvent, error => {
+      if (error instanceof ApiError && !error.retryable) {
+        set({ activeRun: null, errorBanner: '无法继续读取进度，请重新登录后打开该作品。' });
+        return;
+      }
+      if (get().activeRun?.runId !== runId || !isRunInFlight(get().activeRun)) return;
+      set({ errorBanner: '生成进度连接中断，正在重连，仍可取消排队任务。' });
+      const timer = window.setTimeout(() => watchRun(runId), 3000);
+      sseClose = () => window.clearTimeout(timer);
+    });
+  }
+
   function handleProgressEvent(event: RunProgressEvent) {
     const activeRun = get().activeRun;
     if (!activeRun || activeRun.runId !== event.runId) return;
@@ -542,7 +569,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           : state.activeRun,
       }));
       showToast(
-        runStatus === 'succeeded' ? '本轮生成完成' : event.errorMessage ?? `本轮生成结束：${runStatus}`,
+        runStatus === 'succeeded' ? '本轮生成完成' : runStatus === 'cancelled' ? '已取消排队任务并退还冻结点数' : event.errorMessage ?? `本轮生成结束：${runStatus}`,
         runStatus === 'succeeded' ? 'success' : 'info',
       );
       void get().refreshProduction();
@@ -568,6 +595,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
   }
 
   return {
+    casts: {},
     connection: 'probing',
     region: null,
     runtimeMode: null,
@@ -606,16 +634,13 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           listEngines(),
           listDirectorPresets().catch(() => ({ presets: DEFAULT_DIRECTOR_PRESETS })),
         ]);
-        const lastWorkspace = reconnectWorkspace;
+        const lastWorkspace = reconnectWorkspace ?? { productionId: sessionStorage.getItem('studio-production'), exportJob: null };
         const detail = lastWorkspace?.productionId ? await getProduction(lastWorkspace.productionId).catch((error: unknown) => {
-          if (error instanceof ApiError && error.status === 404) return null;
+          if (error instanceof ApiError && [401, 404].includes(error.status)) return null;
           throw error;
         }) : null;
         const exportJob = detail ? lastWorkspace?.exportJob ?? null : null;
-        const artifacts = Object.fromEntries(detail?.nodes.flatMap((node) => {
-          const artifact = lastWorkspace?.artifacts[node.id];
-          return artifact && node.state.primaryArtifactId === artifact.artifactId ? [[node.id, artifact] as const] : [];
-        }) ?? []);
+        const artifacts = detail?.artifacts ?? {};
         clearTransient();
         reconnectWorkspace = null;
         set({
@@ -628,7 +653,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           episodeId: detail?.episode.id ?? null,
           canvasId: detail?.canvas.id ?? null,
           productionTitle: detail?.production.title ?? '未命名作品',
-          shots: detail?.shots ?? [],
+          shots: detail ? restoreShots(detail) : [],
           nodes: detail?.nodes ?? [],
           bindings: detail?.bindings ?? [],
           selectedShotId: detail?.shots[0]?.id ?? null,
@@ -639,13 +664,15 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           artifactUrls: {},
           assetDrawerOpen: false,
           ...clearedEstimate,
-          activeRun: null,
+          casts: Object.fromEntries((detail?.casts ?? []).map(c => [c.shotId, c])),
+          activeRun: detail?.activeRun ?? null,
           exportJob,
           errorBanner: null,
           busy: false,
           busyLabel: '',
         });
         if (exportJob?.status === 'queued' || exportJob?.status === 'running') startExportPolling(exportJob.exportId);
+        if (detail?.activeRun) watchRun(detail.activeRun.runId);
         if (detail?.production.id) void get().loadProductionAssets(detail.production.id);
       } catch {
         set({
@@ -657,6 +684,12 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         });
         showToast('后端服务不可用，已启用本地演示模式', 'info');
       }
+    },
+
+    switchProduction: async (id) => {
+      if (!canEditWorkspace() || isRunInFlight(get().activeRun)) return;
+      reconnectWorkspace = { productionId: id, artifacts: {}, exportJob: null };
+      await get().reconnect();
     },
 
     reconnect: async () => {
@@ -676,7 +709,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
     })),
     selectNode: (selectedNodeId) => set({ selectedNodeId }),
 
-    createAndSplitStory: async (title, storyText, targetDurationSeconds) => {
+    createAndSplitStory: async (title, storyText, targetDurationSeconds, aspectRatio) => {
       if (!canEditWorkspace() || isRunInFlight(get().activeRun)) return;
       const trimmedTitle = title.trim() || '未命名作品';
       const input = splitStoryRequestSchema.safeParse({ storyText, targetDurationSeconds });
@@ -687,11 +720,11 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       set({ busy: true, busyLabel: 'AI 拆镜中', errorBanner: null });
       if (get().connection === 'online') {
         try {
-          const created = await createProduction({ title: trimmedTitle, targetDurationSeconds });
+          const created = await createProduction({ title: trimmedTitle, targetDurationSeconds, aspectRatio });
           const split = await splitStory(created.production.id, input.data);
           clearTransient();
           set({
-            productionId: created.production.id,
+            casts: {}, productionId: created.production.id,
             episodeId: created.episode.id,
             canvasId: created.canvas.id,
             productionTitle: created.production.title || trimmedTitle,
@@ -818,7 +851,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           const { run } = await createRun({
             canvasId,
             scopeNodeIds,
-            clientToken: estimateClientToken,
+            clientToken: estimateClientToken, quoteDigest: estimate.quoteDigest,
           });
           sseClose?.();
           const nextRun = { runId: run.id, status: run.status, scopeNodeIds, demo: false };
@@ -827,16 +860,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           });
           if (isRunInFlight(nextRun)) {
             scopeNodeIds.forEach((id) => markNodeStatus(id, 'queued'));
-            sseClose = subscribeRunEvents(run.id, handleProgressEvent, (error) => {
-              if (get().activeRun?.runId !== run.id) return;
-              sseClose?.();
-              sseClose = null;
-              set({ activeRun: null });
-              if (error instanceof TypeError) fail(new ApiError('生成进度连接中断', 'network_error', true));
-              else if (isBackendUnavailable(error)) fail(error);
-              else set({ errorBanner: '生成进度连接中断，任务结果暂未确认。' });
-              void get().refreshProduction();
-            });
+            watchRun(run.id);
             showToast('生成已提交', 'success');
           } else {
             void get().refreshProduction();
@@ -921,7 +945,9 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           if (state.productionId !== productionId || state.shots !== shots || state.nodes !== nodes || state.activeRun !== activeRun) return state;
           return {
             productionTitle: detail.production.title || state.productionTitle,
-            shots: detail.shots,
+            artifacts: detail.artifacts,
+            casts: Object.fromEntries(detail.casts.map(c => [c.shotId, c])),
+            shots: restoreShots(detail),
             nodes: detail.nodes,
             bindings: detail.bindings,
             selectedShotId: state.selectedShotId && detail.shots.some((shot) => shot.id === state.selectedShotId)
@@ -1194,6 +1220,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           const res = await bindShotCast(shotId, input);
           const updatedById = new Map(res.nodes.map((n) => [n.id, n]));
           set((state) => ({
+            casts: { ...state.casts, [shotId]: input },
             nodes: state.nodes.map((n) => updatedById.get(n.id) ?? n),
             ...clearedEstimate,
             busy: false,
@@ -1265,4 +1292,8 @@ export const useStudioStore = create<StudioState>()((set, get) => {
     clearError: () => set({ errorBanner: null }),
     showToast,
   };
+});
+
+useStudioStore.subscribe(state => {
+  if (state.connection === 'online' && state.productionId) sessionStorage.setItem('studio-production', state.productionId);
 });

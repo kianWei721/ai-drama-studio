@@ -1,3 +1,4 @@
+import { VersionHistory } from './workspace-controls.tsx';
 import { useEffect } from 'react';
 import { Background, Controls, Handle, Position, ReactFlow, useNodesState } from '@xyflow/react';
 import type { Edge, Node, NodeProps } from '@xyflow/react';
@@ -108,7 +109,7 @@ function NodeInspector({ node, shot }: { node: CanvasNode; shot: Shot }) {
   const candidates = engines.filter((engine) => engine.mediaKind === mediaKind);
   const currentEngineId = node.engineRef?.engineId ?? '';
   const artifactId = artifacts[node.id]?.artifactId ?? node.state.primaryArtifactId;
-  const canRun = canRunNode(node);
+  const canRun = canRunNode(node) && candidates.some(engine => engine.engineId === currentEngineId);
   const runActive = isRunInFlight(activeRun);
 
   return (
@@ -163,6 +164,8 @@ function NodeInspector({ node, shot }: { node: CanvasNode; shot: Shot }) {
           ? `产物已就绪 · 版本 v${node.state.rev} · ${SHOT_STATUS_LABELS[node.state.status]}`
           : '暂无产物：生成成功后即可设为本镜主产物。'}
       </p>
+      <VersionHistory key={'history-' + node.id} nodeId={node.id} rev={node.state.rev} shotId={shot.id}
+        primaryId={shot.primaryArtifactId} disabled={busy || runActive} />
       <CanonicalParamForm key={node.id} params={node.params} pinned={node.state.pinned} disabled={busy || runActive}
         onSave={(params) => saveParams(node.id, params)} />
     </>

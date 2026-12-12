@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ENG-01` |
-| 文档版本 | v1.1 · 严格对齐 `packages/db`（M1+M2 18 张表基线） |
-| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[revert-m2-assets.sql](../../packages/db/sql/revert-m2-assets.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
+| 文档版本 | v1.2 · 严格对齐 `packages/db`（M1+M2+M3 23 张表基线） |
+| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[0002_m3_auth_and_cast.sql](../../packages/db/migrations/0002_m3_auth_and_cast.sql)、[revert-m3-auth-and-cast.sql](../../packages/db/sql/revert-m3-auth-and-cast.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
 | 数据库版本 | PostgreSQL 16 / 17 + Drizzle ORM `0.45.x` + `drizzle-kit 0.31.x` |
 | 最后更新 | 2026-12-12 |
 
@@ -68,6 +68,7 @@ erDiagram
 | `run_status` | `pending`, `planning`, `running`, `paused`, `succeeded`, `partially_failed`, `failed`, `cancelled` |
 | `task_status` | `queued`, `submitted`, `running`, `retrying`, `succeeded`, `failed`, `canceled`, `skipped` |
 | `ledger_kind` | `reserve`, `settle`, `refund`, `grant`, `expire` |
+| `membership_role` | `owner`, `editor`, `reviewer`（M3 增量） |
 
 ---
 
@@ -88,6 +89,11 @@ erDiagram
 | 7 | `look` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `production_id`, `name varchar(200)`, `description text`, `palette text`, `lighting text` | FK → `production`（M2 增量 `0001_m2_assets_and_aspect.sql`） |
 | 8 | `place` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `production_id`, `name varchar(200)`, `description text`, `reference_artifact_ids text[] DEFAULT '{}'` | FK → `production`（M2 增量） |
 | 9 | `prop` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `production_id`, `name varchar(200)`, `description text`, `reference_artifact_ids text[] DEFAULT '{}'` | FK → `production`（M2 增量） |
+| 10 | `shot_cast` | PK: `(tenant_id, region, shot_id)` | `look_id`, `place_id`, `preset_id`, `prompt_digest` | FK → `shot`, `look`, `place`（M3 增量） |
+| 11 | `shot_cast_item` | PK: `(tenant_id, region, shot_id, asset_kind, asset_id)` | `asset_kind` (`character_variant` \| `prop`), `position int` | FK → `shot_cast`；`CHECK(asset_kind IN ('character_variant','prop'))`（M3 增量） |
+| 12 | `app_user` | PK: `id`<br/>UQ: `(id, region)` | `region`, `email_normalized`, `display_name`, `password_hash`, `status` | Cell 级账号表（不绑定单租户）；部分唯一索引 `(region, email_normalized) WHERE deleted_at IS NULL`（M3 增量） |
+| 13 | `membership` | PK: `(tenant_id, region, user_id)` | `role membership_role` (`owner` \| `editor` \| `reviewer`) | FK → `tenant(tenant_id, region)`、`app_user(id, region)`（M3 增量） |
+| 14 | `user_session` | PK: `id`<br/>UQ: `token_hash` | `region`, `user_id`, `tenant_id`, `token_hash`, `expires_at`, `revoked_at` | FK → `membership(tenant_id, region, user_id)`（M3 增量） |
 
 ### 4.2 画布现场层（Stage · 4 张表）
 

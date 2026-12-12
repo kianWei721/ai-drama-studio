@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull } from 'drizzle-orm';
 import { artifact, canvas, episode, node, production, shot, tenant } from './schema.ts';
 import { required, scoped, ScopedRepository } from './repository-scope.ts';
 
@@ -36,6 +36,14 @@ export class PlanRepository extends ScopedRepository {
     const [row] = await this.db.select().from(production)
       .where(and(scoped(production, this.scope), eq(production.id, id)));
     return row;
+  }
+
+  listProductions(limit = 50) {
+    const capped = Math.max(1, Math.min(200, Math.trunc(limit)));
+    return this.db.select().from(production)
+      .where(scoped(production, this.scope))
+      .orderBy(desc(production.createdAt))
+      .limit(capped);
   }
 
   async createEpisode(
@@ -84,8 +92,13 @@ export class PlanRepository extends ScopedRepository {
       .where(and(scoped(shot, this.scope), eq(shot.episodeId, episodeId))).orderBy(asc(shot.position));
   }
 
-  async setShotPrimaryArtifact(shotId: string, nodeId: string, artifactId: string) {
+  async setShotPrimaryArtifact(shotId: string, nodeId: string, artifactId: string | null) {
     return this.db.transaction(async (tx) => {
+      if (artifactId === null) {
+        const [row] = await tx.update(shot).set({ primaryArtifactId: null })
+          .where(and(scoped(shot, this.scope), eq(shot.id, shotId))).returning();
+        return required(row, '镜头');
+      }
       const [match] = await tx.select({ id: artifact.id }).from(artifact)
         .innerJoin(node, and(eq(node.tenantId, artifact.tenantId), eq(node.region, artifact.region),
           eq(node.canvasId, artifact.canvasId), eq(node.id, artifact.nodeId)))

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +13,7 @@ import { LocalFsBlobStore, createCnPorts, detectBlobMediaType } from '@ai-drama-
 import type { ExportClip } from '../src/exporter.ts';
 import { exportMp4Bundle, generateFcpxml, generateSrt } from '../src/exporter.ts';
 import { createQueueHandlers } from '../src/handlers.ts';
-import { createWorkerRuntime, EXPORT_QUEUE, GENERATION_QUEUE } from '../src/queues.ts';
+import { createWorkerRuntime, EXPORT_QUEUE, GENERATION_QUEUE, UnrecoverableError } from '../src/queues.ts';
 import type { ExportJob, ExportResult, GenerationJob } from '../src/queues.ts';
 import { createBlobReferenceResolver } from '../src/reference-images.ts';
 
@@ -95,10 +96,12 @@ test('Worker 处理本地模拟生成与静帧 Animatic，支持内存或真实 
     assert.equal(detectBlobMediaType(reference.data), 'image/jpeg');
     const capability = CN_LAUNCH_CAPABILITIES.find(({ engineId }) => engineId === 'cn.zhipu.cogview-3-flash')!;
     const ports = createCnPorts([new MockVendorAdapter(capability, store, () => still)]);
+    // 测试不消费开发工作台的任务，也不让开发进程领取测试作业。
+    const prefix = 'studio_worker_' + randomUUID();
     const redisUrl = process.env.STUDIO_TEST_REDIS_URL;
     const worker = createWorkerRuntime({
       handlers: createQueueHandlers(ports, { blobStore: store }),
-      ...(redisUrl ? { redisUrl } : {}),
+      ...(redisUrl ? { redisUrl, prefix } : {}),
     });
     const generation: GenerationJob = {
       scope, engineRef: { engineId: capability.engineId }, idemKey: 'generate', mediaKind: 'image', params: { prompt: '试拍' },
@@ -111,10 +114,10 @@ test('Worker 处理本地模拟生成与静帧 Animatic，支持内存或真实 
     try {
       if (redisUrl) {
         const connection = new Redis(redisUrl, { maxRetriesPerRequest: null });
-        const generationQueue = new Queue(GENERATION_QUEUE, { connection });
-        const exportQueue = new Queue(EXPORT_QUEUE, { connection });
-        const generationEvents = new QueueEvents(GENERATION_QUEUE, { connection });
-        const exportEvents = new QueueEvents(EXPORT_QUEUE, { connection });
+        const generationQueue = new Queue(GENERATION_QUEUE, { connection, prefix });
+        const exportQueue = new Queue(EXPORT_QUEUE, { connection, prefix });
+        const generationEvents = new QueueEvents(GENERATION_QUEUE, { connection, prefix });
+        const exportEvents = new QueueEvents(EXPORT_QUEUE, { connection, prefix });
         try {
           await Promise.all([worker.ready(), generationEvents.waitUntilReady(), exportEvents.waitUntilReady()]);
           const queued = await generationQueue.add('generate', generation);
@@ -158,4 +161,74 @@ test('字幕空镜头延长时间线且字幕连续编号，XML 转义属性与�
   assert.match(xml, /名� � 🎬 &apos;/u);
   assert.match(xml, /a\?x=y&amp;z=1/);
   assert.throws(() => generateSrt([{ durationSeconds: Infinity }]), /镜头时长/);
+});
+
+test('9:16 竖屏短剧动态画幅导出：ffprobe 验证 720x1280 与 FCPXML 宽高', { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'studio-portrait-test-'));
+  try {
+    const png = join(directory, 'portrait.png');
+    await run('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=navy:s=360x640', '-frames:v', '1', '-update', '1', png]);
+    const store = new LocalFsBlobStore(join(directory, 'blobs'));
+    const labeler = createCnPorts().contentLabeler;
+    const outputDir = join(directory, 'out');
+    await exportMp4Bundle({
+      ...labeler.exportLabels('portrait-export'),
+      aspectRatio: '9:16',
+      projectTitle: '竖屏短剧测试',
+      clips: [{ shotNumber: 1, title: '竖屏开场', sourcePath: png, mediaKind: 'image', durationSeconds: 1.5, dialogue: '你好世界' }],
+      outputDir,
+      blobStore: store,
+    });
+    const { stdout } = await run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,nb_frames', '-of', 'json',
+      join(outputDir, 'output.mp4'),
+    ]);
+    const stream = JSON.parse(stdout).streams[0];
+    assert.equal(stream.width, 720);
+    assert.equal(stream.height, 1280);
+    assert.equal(stream.nb_frames, '45');
+    const fcpxml = await readFile(join(outputDir, 'output.fcpxml'), 'utf8');
+    assert.match(fcpxml, /width="720" height="1280"/);
+    assert.doesNotMatch(fcpxml, /FFVideoFormat720p30/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('UnrecoverableError 在未耗尽 attempts 时立即触发 onGenerationFailed 终态回调', {
+  timeout: 20_000,
+  skip: !process.env.TEST_REDIS_URL,
+}, async () => {
+  const redisUrl = process.env.TEST_REDIS_URL!;
+  const prefix = 'unrecoverable_' + randomUUID();
+  let failedCalls = 0;
+  let capturedReason = '';
+  const connection = new Redis(redisUrl, { maxRetriesPerRequest: null });
+  const queue = new Queue<{ id: string }>(GENERATION_QUEUE, { connection, prefix });
+  const events = new QueueEvents(GENERATION_QUEUE, { connection, prefix });
+  const runtime = createWorkerRuntime<{ id: string }, { id: string }, void, void>({
+    redisUrl,
+    prefix,
+    handlers: {
+      async generation() {
+        throw new UnrecoverableError('不可恢复的供应商永久拒绝');
+      },
+      async export() {},
+      async onGenerationFailed(_job, error) {
+        failedCalls += 1;
+        capturedReason = error.message;
+      },
+    },
+  });
+  try {
+    await Promise.all([runtime.ready(), events.waitUntilReady()]);
+    const job = await queue.add('gen', { id: 'job-1' }, { attempts: 3 });
+    await assert.rejects(job.waitUntilFinished(events, 10_000));
+  } finally {
+    await runtime.close();
+    await Promise.allSettled([queue.close(), events.close()]);
+    connection.disconnect();
+  }
+  assert.equal(failedCalls, 1);
+  assert.match(capturedReason, /不可恢复/);
 });

@@ -29,6 +29,12 @@ class HttpErrorFilter {
 
 const port = Number(process.env.API_PORT ?? 3000);
 if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('API_PORT 必须为有效端口号');
+const host = process.env.API_HOST ?? '127.0.0.1';
+const mode = process.env.APP_MODE ?? 'local';
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+if (mode === 'local' && (process.env.NODE_ENV === 'production' || !LOOPBACK_HOSTS.has(host))) {
+  throw new Error('local 免登模式仅允许在非 production 环境的回环地址（127.0.0.1 / localhost）启动');
+}
 
 const app = await NestFactory.create<NestFastifyApplication>(
   AppModule,
@@ -37,5 +43,5 @@ const app = await NestFactory.create<NestFastifyApplication>(
 app.setGlobalPrefix('api');
 app.useGlobalFilters(new HttpErrorFilter());
 app.enableShutdownHooks();
-await app.listen(port, process.env.API_HOST ?? '127.0.0.1');
+await app.listen(port, host);
 console.info('STUDIO_API_URL=' + await app.getUrl());
