@@ -1,60 +1,74 @@
 # ai-drama-studio
 
+中文 | [English](./README.en.md)
+
 **分镜即画布、先预演后精渲的双模 AI 漫剧 / 短片工作台。**
 
-一套剧本，双层驾驶舱：Story Studio 分镜工坊负责快速出片，Pro Canvas 专业画布负责按镜锁版与局部精渲。国内首发（CN Cell），海外作为第二阶段（Global Cell）独立展开；产物可导出到专业后期软件，不被平台锁死。
+一套剧本，双层驾驶舱：**Story Studio** 分镜工坊负责低门槛快速出片，**Pro Canvas** 专业画布负责按镜锁版与局部精渲。国内首发（CN Cell），海外作为第二阶段（Global Cell）独立展开；成片与工程文件可一键导出至专业后期软件，不被平台锁死。
 
 ---
 
-## 三大差异化卖点
+## 核心特性
 
-1. **一套剧本，双层驾驶舱**：Story Studio（Plan）→ Pro Canvas（Stage）单向展开；反向只回写产物指针，改剧本不丢已生成产物。
-2. **先动态分镜预演，再按镜锁定精渲**：低价图 + TTS + 静态运镜先拍板节奏；再凭 `rev` + `pinned` 局部精渲；提交前强制算力报价（预演档 / 精渲档、单人 / 双人同框 / 群像分档）。
-3. **不锁死云端**：一键导出 FCPXML 工程包 + 按镜号分层素材 + 独立人声 + SRT，进剪映 / CapCut / Premiere / DaVinci 终剪；角色圣经跨引擎可迁移。
+1. **一套剧本，双层驾驶舱**：Story Studio（Plan）→ Pro Canvas（Stage）单向展开；反向仅回写产物指针，修改剧本或分镜绝不丢失已生成产物。
+2. **先动态分镜预演，再按镜锁定精渲**：先以低价首帧图 + 静态运镜（Ken Burns）完成 Animatic 节奏拍板，再凭 `rev` / `dirty` / `pinned` 按镜锁版与局部精渲；提交前强制透明算力报价（按引擎与参考图数量分档）。
+3. **角色圣经与跨引擎一致**：按作品维护角色、装扮变体（多图参考）、全剧风格（Look）、场景与道具，配合经验证的导演预设自动组装四段式提示词。
+4. **不锁死云端**：一键导出标准 **MP4 成片 + Apple FCPXML 1.10 工程 + SRT 字幕**，无缝衔接剪映 / CapCut / Premiere / DaVinci Resolve 终剪。
+
+---
 
 ## 权威文档
 
 | 文档 | 内容 |
 |---|---|
-| [`docs/01-PRODUCT-CHARTER.md`](docs/01-PRODUCT-CHARTER.md) | 产品立项书：定位、用户画像、三大卖点、双层驾驶舱交互流、定价与 60 秒成片成本模型框架 |
-| [`docs/02-ARCHITECTURE-CN-FIRST.md`](docs/02-ARCHITECTURE-CN-FIRST.md) | 国内首发双区 Cell 架构、技术栈 ADR 与推翻条件、Plan→Stage 单向投影边界、5 大架构陷阱防呆 |
+| [`docs/01-PRODUCT-CHARTER.md`](docs/01-PRODUCT-CHARTER.md) | 产品立项书：定位、用户画像、三大差异化卖点、双层驾驶舱交互流与成本模型框架 |
+| [`docs/02-ARCHITECTURE-CN-FIRST.md`](docs/02-ARCHITECTURE-CN-FIRST.md) | 国内首发双区 Cell 架构、技术栈 ADR、Plan→Stage 单向投影边界与核心防呆设计 |
 | [`docs/03-DOMAIN-AND-CONTRACTS.md`](docs/03-DOMAIN-AND-CONTRACTS.md) | 命名权威、实体与表边界、`kind × intent` 矩阵、双账本与三层幂等、4 区域端口契约 |
-| [`docs/04-MVP-ROADMAP-AND-COMPLIANCE.md`](docs/04-MVP-ROADMAP-AND-COMPLIANCE.md) | 阶段 0 验证门槛、Phase 1 CN MVP 范围与验收、Phase 2 出海路线、CN / Global 合规对照表 |
-| [`AGENTS.md`](AGENTS.md) | 研发与 AI Agent 规范：目录、命名铁律、洁净室红线、本地验证命令 |
+| [`docs/04-MVP-ROADMAP-AND-COMPLIANCE.md`](docs/04-MVP-ROADMAP-AND-COMPLIANCE.md) | 阶段验证门槛、Phase 1 CN MVP 路线图与验收标准、Phase 2 出海路线与合规对照 |
+| [`docs/prd/01-PRD-AI-DRAMA-STUDIO.md`](docs/prd/01-PRD-AI-DRAMA-STUDIO.md) | Phase 1 完整产品需求文档（PRD） |
+| [`docs/ui-ux/01-UI-UX-DESIGN-SPEC.md`](docs/ui-ux/01-UI-UX-DESIGN-SPEC.md) | UI/UX 设计规范与视觉系统 |
+| [`docs/engineering/`](docs/engineering/) | 数据库 DDL 与不变量、编码规范、本地开发与部署、测试与门禁手册 |
+| [`AGENTS.md`](AGENTS.md) | 工程与协作约定：目录边界、命名规范与本地验证命令 |
 
-冲突处理：命名与契约以 `03` 为准；架构边界以 `02` 为准；范围与合规以 `04` 为准。
+---
 
 ## 架构速览
 
 ```text
 React 19 + Vite + @xyflow/react + Zustand + TanStack Query   apps/web
-NestJS + Fastify（模块化单体，API 只接单）                    apps/api
-BullMQ + FFmpeg CLI（生成、合成、转码）                       apps/worker
-PostgreSQL 16/17 + Drizzle ORM；Redis/Valkey                 packages/db
+NestJS + Fastify（模块化单体，API 仅接单与事件流）             apps/api
+BullMQ + FFmpeg CLI（异步生成、Animatic 合成与导出）          apps/worker
+PostgreSQL 16/17 + Drizzle ORM；Redis 7                      packages/db
 S3 协议 BlobStore：CN 用 OSS/TOS，Global 用 Cloudflare R2     packages/adapters-region
 4 个区域端口：VendorAdapterRegistry / CompliancePipeline /
               ContentLabeler / PaymentProvider
 ```
 
-- **共享代码、隔离数据**：CN Cell 与 Global Cell 的数据库、缓存、对象存储、账号完全隔离（Shared-Nothing）。
-- **业务层零区域分支**：区域差异只允许出现在区域端口实现中；CN 路由 fail-closed，禁止降级到海外模型。
-- **合规内置**：同步输入预检 + 异步输出自动复审 + AI 生成标识（GB 45438-2025）；海外预留 C2PA / EU AI Act Art. 50 / GDPR / MoR。
+- **共享代码、隔离数据**：CN Cell 与 Global Cell 的数据库、缓存、对象存储与账号完全隔离（Shared-Nothing）。
+- **业务层零区域分支**：区域差异收敛在 4 个端口实现中；路由严格 fail-closed，CN 请求绝不静默降级至海外模型。
+- **合规内置**：同步输入预检 + 异步输出复审 + 导出显式/隐式 AI 生成标识（GB 45438-2025）；海外预留 C2PA / EU AI Act Art. 50 / GDPR / MoR。
 
-## 仓库状态
+---
 
-当前为 **立项与架构文档 + Monorepo 工程骨架基线（v0.1）**：已完成权威文档 `docs/01~04`、`apps/`（`web`、`api`、`worker`）、`packages/`（`contracts`、`domain`、`adapters-engine`、`adapters-region`、`db`）与 `deploy/profiles/` 双区配置骨架，并已通过 `typecheck`、`test` 与 `build` 门禁。
+## 当前进展
 
-## 本地验证（Windows PowerShell 5.1）
+已完成 **M1（全链路闭环）** 与 **M2（角色圣经、导演预设、镜头内联编辑、Ken Burns Animatic 导出与 Worker 终态退款兜底）**，18 张租户+区域隔离表与全链路端到端测试（PostgreSQL 16 + Redis 7 + FFmpeg）已通过验证，正在推进 **M3（批量调度与取消、账号权限、算力余额与 9:16 竖屏动态画幅导出）**。
+
+---
+
+## 本地开发与验证
+
+依赖：Node.js 22+、Docker（PostgreSQL 16 + Redis 7）、FFmpeg。
 
 ```powershell
+# 启动本地数据库与 Redis
+docker compose up -d
+
+# 安装依赖并运行全仓门禁
 npm.cmd install
 npm.cmd run typecheck
-npm.cmd run test
 npm.cmd run build
+npm.cmd run test
 ```
 
-禁用词扫描命令与预期见 `AGENTS.md` §6 与 `docs/03` §3.2。
-
-## 洁净室声明
-
-本仓库的产品、领域与工程决策均为自主设计，不包含任何外部预研材料、竞品提示词、字段样本、外部路径或第三方接入凭证。详见 `AGENTS.md` 的洁净室红线。
+更多环境配置与启动方式见 [`docs/engineering/03-LOCAL-DEV-AND-DEPLOYMENT.md`](docs/engineering/03-LOCAL-DEV-AND-DEPLOYMENT.md)。
