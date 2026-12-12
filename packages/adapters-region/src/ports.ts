@@ -14,10 +14,12 @@ export interface CompliancePipeline {
 
 export type LabelStandard = 'gb_45438_2025' | 'c2pa';
 export type LabelOutput = GeneratedOutput & { standard: LabelStandard; explicit: boolean; implicit: boolean };
+export type ExportLabels = { watermarkText: string; metadata: Record<string, string> };
 
 export interface ContentLabeler {
   readonly standard: LabelStandard;
   labelOutput(scope: ExecutionScope, output: GeneratedOutput): Promise<LabelOutput>;
+  exportLabels?(produceId: string): ExportLabels;
 }
 
 export const PAYMENT_CHANNELS = ['wechat_pay', 'alipay', 'merchant_of_record', 'stripe'] as const;

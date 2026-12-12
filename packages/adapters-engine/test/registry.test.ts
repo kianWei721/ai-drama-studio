@@ -9,14 +9,15 @@ const overseas: EngineCapability = {
   pricing: { currency: 'USD', computePoints: 5, costMicros: 10, referenceSurcharge: [] },
 };
 
-test('首发目录声明四个国内能力，图像、视频和拆镜数量匹配', () => {
+test('首发目录保留原有国内引擎并新增四个 M1 引擎', () => {
   const catalog = new EngineRegistry(CN_LAUNCH_CAPABILITIES);
   assert.deepEqual(catalog.list('cn', 'image').map(({ engineId }) => engineId), [
     'cn.volc.seedream-4-0', 'cn.volc.seedream-5-0-pro',
+    'cn.zhipu.cogview-3-flash', 'cn.volc.seedream-5-5',
   ]);
   assert.equal(catalog.list('cn', 'video')[0]?.engineId, 'cn.volc.seedance-2-5-flash');
   assert.equal(catalog.list('cn', 'text')[0]?.engineId, 'cn.volc.doubao-seed-2-1-pro');
-  assert.equal(catalog.list('cn').length, 4);
+  assert.equal(catalog.list('cn').length, 8);
   assert.deepEqual(catalog.list('global'), []);
 });
 
