@@ -26,7 +26,7 @@ export function createGlobalPorts(adapters: readonly VendorAdapter[] = []): Regi
   };
   return {
     region: 'global',
-    vendorAdapterRegistry: scopedRegistry('global', adapters.map((adapter) => adapter.capability), adapters),
+    vendorAdapterRegistry: scopedRegistry('global', adapters.map((adapter) => adapter.capability), adapters, { rejectUnavailable: true }),
     compliancePipeline: {
       precheckInput: () => ({ status: 'unavailable', reason: '全球输入预检尚未配置' }),
       reviewOutput: async () => ({ status: 'unavailable', reason: '全球输出复审尚未配置' }),

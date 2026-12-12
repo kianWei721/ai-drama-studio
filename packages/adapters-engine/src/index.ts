@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { engineCapabilitySchema } from '@ai-drama-studio/contracts';
 import type {
-  CanonicalParams, EngineCapability, EngineRef, ExecutionScope, MediaKind, RegionCode,
+  CanonicalParams, EngineCapability, EngineRef, ExecutionScope, MediaKind, RegionCode, ShotBudget,
 } from '@ai-drama-studio/contracts';
 
 export type GenerationRequest = {
@@ -9,6 +9,8 @@ export type GenerationRequest = {
   engineRef: EngineRef;
   idemKey: string;
   params: CanonicalParams;
+  shotBudget?: ShotBudget;
+  referenceStorageKeys?: Readonly<Record<string, string>>;
 };
 
 export type GeneratedOutput = { storageKey: string; mediaKind: MediaKind; mediaType: string };
@@ -21,6 +23,10 @@ export interface VendorAdapter {
 export interface VendorAdapterRegistry {
   list(mediaKind?: MediaKind): readonly EngineCapability[];
   resolve(engineRef: EngineRef, mediaKind: MediaKind): VendorAdapter | undefined;
+}
+
+export class RegionRoutingError extends Error {
+  override name = 'RegionRoutingError';
 }
 
 export class EngineRegistry {
@@ -54,6 +60,7 @@ export function scopedRegistry(
   region: RegionCode,
   capabilities: readonly EngineCapability[],
   adapters: readonly VendorAdapter[],
+  options: { rejectUnavailable?: boolean } = {},
 ): VendorAdapterRegistry {
   const catalog = new EngineRegistry(capabilities);
   const registered = new Map<string, VendorAdapter>();
@@ -81,13 +88,16 @@ export function scopedRegistry(
       const { engineId } = engineRef;
       const capability = catalog.resolve(region, engineRef, mediaKind);
       const adapter = registered.get(engineId);
-      if (!capability || !adapter) return undefined;
+      if (!capability || !adapter) {
+        if (options.rejectUnavailable) throw new RegionRoutingError('当前区域缺少适用的引擎适配器');
+        return undefined;
+      }
 
       return {
         capability,
         generate(request) {
           if (request.scope.region !== region || request.engineRef.engineId !== engineId) {
-            throw new Error('生成请求与区域路由不匹配');
+            throw new RegionRoutingError('生成请求与区域路由不匹配');
           }
           return adapter.generate(request);
         },
@@ -132,4 +142,29 @@ export const CN_LAUNCH_CAPABILITIES = [
     engineId: 'cn.volc.doubao-seed-2-1-pro', regions: ['cn'], mediaKind: 'text', maxReferenceCount: 0,
     pricing: { currency: 'CNY', computePoints: 2, costMicros: 20_000, referenceSurcharge: [] },
   },
+  {
+    engineId: 'cn.zhipu.glm-5-3-flash', regions: ['cn'], mediaKind: 'text', maxReferenceCount: 0,
+    pricing: { currency: 'CNY', computePoints: 0, costMicros: 0, referenceSurcharge: [] },
+  },
+  {
+    engineId: 'cn.zhipu.cogview-3-flash', regions: ['cn'], mediaKind: 'image', maxReferenceCount: 0,
+    pricing: { currency: 'CNY', computePoints: 0, costMicros: 0, referenceSurcharge: [] },
+  },
+  {
+    engineId: 'cn.zhipu.cogvideox-flash', regions: ['cn'], mediaKind: 'video', maxReferenceCount: 1,
+    pricing: { currency: 'CNY', computePoints: 0, costMicros: 0, referenceSurcharge: [] },
+  },
+  {
+    engineId: 'cn.volc.seedream-5-5', regions: ['cn'], mediaKind: 'image', maxReferenceCount: 4,
+    // 采用国内目录的本地估算口径，联调时由业务定价替换。
+    pricing: {
+      currency: 'CNY', computePoints: 20, costMicros: 200_000,
+      referenceSurcharge: [{ upTo: 4, computePoints: 5, costMicros: 50_000 }],
+    },
+  },
 ] satisfies EngineCapability[];
+
+export * from './http.ts';
+export * from './zhipu/index.ts';
+export * from './volc/index.ts';
+export * from './mock/index.ts';

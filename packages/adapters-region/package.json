@@ -11,7 +11,8 @@
     }
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --conditions=source --test test/*.test.ts"
   },
   "dependencies": {
     "@ai-drama-studio/contracts": "0.1.0",

@@ -3,6 +3,7 @@ import { createCnPorts } from './cn/index.ts';
 import { createGlobalPorts } from './global/index.ts';
 
 export * from './ports.ts';
+export * from './blob-store.ts';
 export * from './cn/index.ts';
 export * from './global/index.ts';
 
