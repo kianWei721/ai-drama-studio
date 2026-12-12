@@ -16,14 +16,14 @@ export const shots: [Shot, ...Shot[]] = [
     script: '许意看到长椅上搁着一封没有署名的信。',
     storyboard: '俯拍深绿色长椅，牛皮纸信封边缘留着雨滴。',
     dialogue: '许意：这是谁留下的？',
-    shotSize: 'close_up', shotAngle: 'overhead', durationSeconds: 4, status: 'draft', primaryArtifactId: null,
+    shotSize: 'close', shotAngle: 'birds_eye', durationSeconds: 4, status: 'draft', primaryArtifactId: null,
   },
   {
     id: 'demo-light', episodeId: 'demo', position: 2, title: '远处的灯',
     script: '隧道尽头亮起一盏灯，许意把信握在手里。',
     storyboard: '远处的光沿铁轨逼近，镜头切到人物侧脸。',
     dialogue: '',
-    shotSize: 'medium', shotAngle: 'low_angle', durationSeconds: 6, status: 'draft', primaryArtifactId: null,
+    shotSize: 'medium', shotAngle: 'low', durationSeconds: 6, status: 'draft', primaryArtifactId: null,
   },
 ];
 

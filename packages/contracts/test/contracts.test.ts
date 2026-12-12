@@ -1,18 +1,42 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  ALLOWED_KIND_INTENT, NODE_INTENTS, NODE_KINDS, bindingSchema, canonicalParamsSchema,
-  ledgerEntrySchema, nodeStateSchema, readRuntimeProfile, regionCodeSchema,
+  ALLOWED_KIND_INTENT, MEDIA_KINDS, NODE_INTENTS, NODE_KINDS, RUN_STATUSES, SHOT_ANGLES,
+  SHOT_SIZES, TASK_STATUSES, bindingSchema, canonicalParamsSchema, engineCapabilitySchema,
+  ledgerEntrySchema, nodeKindSchema, nodeStateSchema, readRuntimeProfile, regionCodeSchema,
 } from '../src/index.ts';
 
 test('固定区域、节点种类和意图的契约', () => {
   assert.deepEqual(regionCodeSchema.options, ['cn', 'global']);
-  assert.equal(NODE_KINDS.length, 8);
-  assert.equal(NODE_INTENTS.length, 6);
-  assert.deepEqual(Object.keys(ALLOWED_KIND_INTENT), [...NODE_KINDS]);
+  assert.deepEqual(NODE_KINDS, ['visual', 'prose', 'sound', 'frame', 'script', 'stage', 'cut', 'note']);
+  assert.deepEqual(NODE_INTENTS, ['produce', 'import', 'derive', 'compose', 'analyze', 'draft']);
+  assert.deepEqual(MEDIA_KINDS, ['image', 'video', 'audio', 'text']);
+  assert.deepEqual(ALLOWED_KIND_INTENT, {
+    visual: ['produce', 'import', 'derive'], prose: ['produce', 'import', 'analyze'],
+    sound: ['produce', 'import', 'derive'], frame: ['draft'], script: ['produce', 'import', 'draft'],
+    stage: ['produce'], cut: ['compose'], note: ['draft'],
+  });
   assert.deepEqual(readRuntimeProfile({}), { region: 'cn', mode: 'local' });
   assert.deepEqual(readRuntimeProfile({ REGION: 'global', APP_MODE: 'production' }), { region: 'global', mode: 'production' });
   assert.throws(() => readRuntimeProfile({ REGION: 'unknown' }));
+});
+
+test('任务、运行状态及镜头规格与权威枚举完全一致', () => {
+  assert.deepEqual(TASK_STATUSES, ['queued', 'submitted', 'running', 'retrying', 'succeeded', 'failed', 'canceled', 'skipped']);
+  assert.deepEqual(RUN_STATUSES, ['pending', 'planning', 'running', 'paused', 'succeeded', 'partially_failed', 'failed', 'cancelled']);
+  assert.deepEqual(SHOT_SIZES, ['extreme_wide', 'wide', 'full', 'medium_full', 'medium', 'medium_close', 'close', 'extreme_close', 'insert']);
+  assert.deepEqual(SHOT_ANGLES, ['eye_level', 'high', 'low', 'birds_eye', 'dutch', 'over_shoulder', 'pov', 'profile']);
+});
+
+test('节点种类与引擎媒体类型分别校验', () => {
+  const engine = {
+    engineId: 'cn.test.image', regions: ['cn'], maxReferenceCount: 0,
+    pricing: { currency: 'CNY', computePoints: 1, costMicros: 1, referenceSurcharge: [] },
+  };
+  assert.equal(nodeKindSchema.safeParse('image').success, false);
+  assert.equal(engineCapabilitySchema.safeParse({ ...engine, kind: 'image' }).success, false);
+  assert.equal(engineCapabilitySchema.safeParse({ ...engine, mediaKind: 'visual' }).success, false);
+  assert.equal(engineCapabilitySchema.safeParse({ ...engine, mediaKind: 'image' }).success, true);
 });
 
 test('生成参数只接收九个声明字段，拒绝临时供应商字段和越界数值', () => {

@@ -9,7 +9,9 @@ export type KindIntentValidation =
   | { valid: false; reason: 'kind_intent_mismatch' | 'engine_required' | 'engine_forbidden' };
 
 export function validateKindIntent(kind: NodeKind, intent: NodeIntent, engineRef?: EngineRef | null): KindIntentValidation {
-  if (!ALLOWED_KIND_INTENT[kind].includes(intent)) return { valid: false, reason: 'kind_intent_mismatch' };
+  if (!Object.hasOwn(ALLOWED_KIND_INTENT, kind) || !ALLOWED_KIND_INTENT[kind].includes(intent)) {
+    return { valid: false, reason: 'kind_intent_mismatch' };
+  }
   if (intent === 'produce' && !engineRef) return { valid: false, reason: 'engine_required' };
   if (intent === 'import' && engineRef) return { valid: false, reason: 'engine_forbidden' };
   return { valid: true };
@@ -41,16 +43,22 @@ export function detectCycle(bindings: readonly Binding[]): boolean {
 }
 
 export function computeDirty(
-  nodeState: Pick<NodeState, 'rev' | 'pinned' | 'consumed'>,
+  nodeState: Pick<NodeState, 'rev' | 'consumed'>,
   upstreamRevs: Readonly<Record<string, number | null>>,
 ): boolean {
-  if (nodeState.pinned) return false;
   const { consumed } = nodeState;
   if (!consumed || nodeState.rev !== consumed.rev) return true;
   if (Object.keys(upstreamRevs).length !== Object.keys(consumed.upstreamRevs).length) return true;
   return Object.entries(upstreamRevs).some(([id, rev]) =>
     rev === null || !Object.hasOwn(consumed.upstreamRevs, id) || consumed.upstreamRevs[id] !== rev,
   );
+}
+
+export function shouldRecompute(
+  nodeState: Pick<NodeState, 'rev' | 'pinned' | 'consumed'>,
+  upstreamRevs: Readonly<Record<string, number | null>>,
+): boolean {
+  return !nodeState.pinned && computeDirty(nodeState, upstreamRevs);
 }
 
 export type CanvasNode = {
@@ -66,29 +74,40 @@ export type CanvasNode = {
   state: NodeState;
 };
 
-type ShotSlot = Pick<CanvasNode, 'kind' | 'intent' | 'title' | 'text'> & {
+type ShotSlot = Pick<CanvasNode, 'kind' | 'intent' | 'title' | 'text' | 'engineRef'> & {
   slotRole: ShotSlotRole;
   durationSeconds?: number;
 };
 
-function slotsFor(shot: Shot): ShotSlot[] {
+type ShotEngineRefs = Partial<Record<Exclude<ShotSlotRole, 'script'>, EngineRef>>;
+
+function slotsFor(shot: Shot, engineRefs: ShotEngineRefs): ShotSlot[] {
   return [
-    { slotRole: 'script', kind: 'text', intent: 'annotate', title: '剧本', text: shot.script },
+    { slotRole: 'script', kind: 'script', intent: 'draft', title: '剧本', text: shot.script },
     {
-      slotRole: 'keyframe', kind: 'frame', intent: 'compose', title: '关键帧',
+      slotRole: 'keyframe', kind: 'visual', intent: 'produce', title: '关键帧',
       text: [shot.storyboard, shot.shotSize, shot.shotAngle].join('\n'),
+      engineRef: engineRefs.keyframe ?? { engineId: 'logical.image.default' },
     },
     {
-      slotRole: 'motion', kind: 'video', intent: 'compose', title: '镜头',
+      slotRole: 'motion', kind: 'visual', intent: 'produce', title: '镜头',
       text: shot.storyboard, durationSeconds: shot.durationSeconds,
+      engineRef: engineRefs.motion ?? { engineId: 'logical.video.default' },
     },
-    { slotRole: 'voice', kind: 'audio', intent: 'compose', title: '对白', text: shot.dialogue },
+    {
+      slotRole: 'voice', kind: 'sound', intent: 'produce', title: '对白', text: shot.dialogue,
+      engineRef: engineRefs.voice ?? { engineId: 'logical.audio.default' },
+    },
   ];
 }
 
-export function projectShotToNodes(shot: Shot, existingNodes: readonly CanvasNode[]): CanvasNode[] {
+export function projectShotToNodes(
+  shot: Shot,
+  existingNodes: readonly CanvasNode[],
+  engineRefs: ShotEngineRefs = {},
+): CanvasNode[] {
   const usedIds = new Set(existingNodes.map((node) => node.id));
-  const slotMap = new Map(slotsFor(shot).map((slot) => [slot.slotRole, slot]));
+  const slotMap = new Map(slotsFor(shot, engineRefs).map((slot) => [slot.slotRole, slot]));
   const existingSlots = new Set<ShotSlotRole>();
 
   const nodes = existingNodes.map((node) => {
@@ -101,11 +120,19 @@ export function projectShotToNodes(shot: Shot, existingNodes: readonly CanvasNod
     const params = durationSeconds !== undefined && durationSeconds !== node.params.durationSeconds
       ? { ...node.params, durationSeconds }
       : node.params;
-    if (node.text === slot.text && node.title === slot.title && params === node.params) return node;
+    const { engineRef, ...nodeWithoutEngine } = node;
+    const validIdentity = validateKindIntent(node.kind, node.intent, engineRef).valid;
+    if (validIdentity && node.text === slot.text && node.title === slot.title && params === node.params) return node;
     if (node.state.pinned) return { ...node, state: { ...node.state, dirty: true } };
 
+    const current = validIdentity ? node : {
+      ...nodeWithoutEngine,
+      kind: slot.kind,
+      intent: slot.intent,
+      ...(slot.engineRef && { engineRef: slot.engineRef }),
+    };
     return {
-      ...node,
+      ...current,
       title: slot.title,
       text: slot.text,
       params,
@@ -120,10 +147,10 @@ export function projectShotToNodes(shot: Shot, existingNodes: readonly CanvasNod
     let id = baseId;
     for (let suffix = 2; usedIds.has(id); suffix += 1) id = `${baseId}:${suffix}`;
     usedIds.add(id);
+    const { durationSeconds, ...fields } = slot;
     nodes.push({
-      id, sourceShotId: shot.id, slotRole: role, kind: slot.kind, intent: slot.intent,
-      title: slot.title, text: slot.text,
-      params: slot.durationSeconds === undefined ? {} : { durationSeconds: slot.durationSeconds },
+      ...fields, id, sourceShotId: shot.id,
+      params: durationSeconds === undefined ? {} : { durationSeconds },
       state: { rev: 0, dirty: true, pinned: false, consumed: null, status: 'draft', primaryArtifactId: null },
     });
   }

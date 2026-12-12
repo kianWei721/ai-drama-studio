@@ -1,10 +1,10 @@
-import type { ExecutionScope, NodeKind } from '@ai-drama-studio/contracts';
+import type { ExecutionScope, MediaKind } from '@ai-drama-studio/contracts';
 import type { GeneratedOutput, GenerationRequest } from '@ai-drama-studio/adapters-engine';
 import type { ComplianceDecision, LabelOutput, RegionPorts } from '@ai-drama-studio/adapters-region';
 
 export const QUEUES = ['generation', 'export'] as const;
 
-export type GenerationJob = GenerationRequest & { kind: NodeKind };
+export type GenerationJob = GenerationRequest & { mediaKind: MediaKind };
 
 export type ExportJob = {
   scope: ExecutionScope;
@@ -40,9 +40,11 @@ export function createQueueHandlers(ports: RegionPorts, ffmpeg: FfmpegExporter) 
     async generation(job: GenerationJob): Promise<LabelOutput> {
       assertRegion(job.scope);
       requireApproval(ports.compliancePipeline.precheckInput(job));
-      const adapter = ports.vendorAdapterRegistry.resolve(job.engineRef, job.kind);
+      const adapter = ports.vendorAdapterRegistry.resolve(job.engineRef, job.mediaKind);
       if (!adapter) throw new Error('当前区域缺少适用的引擎适配器');
-      return reviewAndLabel(job.scope, await adapter.generate(job));
+      const output = await adapter.generate(job);
+      if (output.mediaKind !== job.mediaKind) throw new Error('生成产物与作业媒体类型不匹配');
+      return reviewAndLabel(job.scope, output);
     },
     async export(job: ExportJob): Promise<LabelOutput> {
       assertRegion(job.scope);

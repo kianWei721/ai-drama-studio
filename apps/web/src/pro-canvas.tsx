@@ -1,12 +1,14 @@
 import { Background, Controls, Handle, Position, ReactFlow, useNodesState } from '@xyflow/react';
 import type { Edge, Node, NodeProps } from '@xyflow/react';
-import type { Shot, ShotSlotRole } from '@ai-drama-studio/contracts';
+import type { NodeKind, Shot } from '@ai-drama-studio/contracts';
 import type { CanvasNode } from '@ai-drama-studio/domain';
 import { CanonicalParamForm } from './canonical-param-form.tsx';
 import { useStudioStore } from './studio-store.ts';
 
-const rendererBySlot = { script: 'prose', keyframe: 'frame', motion: 'visual', voice: 'sound' } as const;
-type Renderer = (typeof rendererBySlot)[ShotSlotRole];
+type Renderer = Extract<NodeKind, 'visual' | 'prose' | 'sound' | 'frame'>;
+const rendererByKind: Partial<Record<NodeKind, Renderer>> = {
+  visual: 'visual', prose: 'prose', sound: 'sound', frame: 'frame', script: 'prose',
+};
 type FlowNode = Node<Record<string, never>, Renderer>;
 const positions = { script: { x: 0, y: 0 }, keyframe: { x: 245, y: 0 }, motion: { x: 490, y: 85 }, voice: { x: 245, y: 175 } };
 
@@ -33,8 +35,10 @@ const nodeTypes = { visual: VisualNode, prose: ProseNode, sound: SoundNode, fram
 function flowNodesFor(nodes: CanvasNode[], shot: Shot): FlowNode[] {
   return nodes.flatMap<FlowNode>((node) => {
     if (node.sourceShotId !== shot.id || !node.slotRole) return [];
+    const type = rendererByKind[node.kind];
+    if (!type) return [];
     // React Flow 要求传入空载荷，领域内容由节点标识从工作台读取。
-    return [{ id: node.id, type: rendererBySlot[node.slotRole], position: positions[node.slotRole], data: {} }];
+    return [{ id: node.id, type, position: positions[node.slotRole], data: {} }];
   });
 }
 

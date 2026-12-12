@@ -1,8 +1,7 @@
-import { CN_LAUNCH_CAPABILITIES } from '@ai-drama-studio/adapters-engine';
+import { CN_LAUNCH_CAPABILITIES, scopedRegistry } from '@ai-drama-studio/adapters-engine';
 import type { GeneratedOutput, VendorAdapter } from '@ai-drama-studio/adapters-engine';
 import type { ExecutionScope } from '@ai-drama-studio/contracts';
 import type { ContentLabeler, PaymentProvider, PaymentRequest, RegionPorts } from '../ports.ts';
-import { scopedRegistry } from '../scoped-registry.ts';
 
 export interface Gb45438Labeler extends ContentLabeler {
   readonly standard: 'gb_45438_2025';

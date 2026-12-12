@@ -14,22 +14,25 @@ export function readRuntimeProfile(env: Readonly<Record<string, string | undefin
   return runtimeProfileSchema.parse({ region: env.REGION ?? 'cn', mode: env.APP_MODE ?? 'local' });
 }
 
-export const NODE_KINDS = ['text', 'image', 'video', 'audio', 'frame', 'character', 'reference', 'output'] as const;
-export const NODE_INTENTS = ['produce', 'import', 'compose', 'transform', 'annotate', 'publish'] as const;
+export const NODE_KINDS = ['visual', 'prose', 'sound', 'frame', 'script', 'stage', 'cut', 'note'] as const;
+export const NODE_INTENTS = ['produce', 'import', 'derive', 'compose', 'analyze', 'draft'] as const;
+export const MEDIA_KINDS = ['image', 'video', 'audio', 'text'] as const;
 export const nodeKindSchema = z.enum(NODE_KINDS);
 export const nodeIntentSchema = z.enum(NODE_INTENTS);
+export const mediaKindSchema = z.enum(MEDIA_KINDS);
 export type NodeKind = z.infer<typeof nodeKindSchema>;
 export type NodeIntent = z.infer<typeof nodeIntentSchema>;
+export type MediaKind = z.infer<typeof mediaKindSchema>;
 
 export const ALLOWED_KIND_INTENT: Readonly<Record<NodeKind, readonly NodeIntent[]>> = {
-  text: ['produce', 'import', 'transform', 'annotate'],
-  image: ['produce', 'import', 'compose', 'transform'],
-  video: ['produce', 'import', 'compose', 'transform'],
-  audio: ['produce', 'import', 'compose', 'transform'],
-  frame: ['compose', 'annotate'],
-  character: ['produce', 'import', 'compose'],
-  reference: ['import', 'annotate'],
-  output: ['compose', 'publish'],
+  visual: ['produce', 'import', 'derive'],
+  prose: ['produce', 'import', 'analyze'],
+  sound: ['produce', 'import', 'derive'],
+  frame: ['draft'],
+  script: ['produce', 'import', 'draft'],
+  stage: ['produce'],
+  cut: ['compose'],
+  note: ['draft'],
 };
 
 const idSchema = z.string().min(1);
@@ -74,15 +77,15 @@ export const canonicalParamsSchema = z.strictObject({
 }).partial();
 export type CanonicalParams = z.infer<typeof canonicalParamsSchema>;
 
-export const TASK_STATUSES = ['queued', 'running', 'reviewing', 'succeeded', 'failed', 'cancelled'] as const;
-export const RUN_STATUSES = ['queued', 'running', 'succeeded', 'partially_succeeded', 'failed', 'cancelled'] as const;
+export const TASK_STATUSES = ['queued', 'submitted', 'running', 'retrying', 'succeeded', 'failed', 'canceled', 'skipped'] as const;
+export const RUN_STATUSES = ['pending', 'planning', 'running', 'paused', 'succeeded', 'partially_failed', 'failed', 'cancelled'] as const;
 export const taskStatusSchema = z.enum(TASK_STATUSES);
 export const runStatusSchema = z.enum(RUN_STATUSES);
 export type TaskStatus = z.infer<typeof taskStatusSchema>;
 export type RunStatus = z.infer<typeof runStatusSchema>;
 
-export const SHOT_SIZES = ['extreme_wide', 'wide', 'medium', 'close_up', 'extreme_close_up'] as const;
-export const SHOT_ANGLES = ['eye_level', 'low_angle', 'high_angle', 'overhead', 'dutch_angle'] as const;
+export const SHOT_SIZES = ['extreme_wide', 'wide', 'full', 'medium_full', 'medium', 'medium_close', 'close', 'extreme_close', 'insert'] as const;
+export const SHOT_ANGLES = ['eye_level', 'high', 'low', 'birds_eye', 'dutch', 'over_shoulder', 'pov', 'profile'] as const;
 export const SHOT_STATUSES = ['draft', 'queued', 'rendering', 'ready', 'failed'] as const;
 export const SHOT_SLOT_ROLES = ['script', 'keyframe', 'motion', 'voice'] as const;
 export const shotSizeSchema = z.enum(SHOT_SIZES);
@@ -169,7 +172,7 @@ export type NodeState = z.infer<typeof nodeStateSchema>;
 export const engineCapabilitySchema = z.strictObject({
   engineId: engineRefSchema.shape.engineId,
   regions: z.array(regionCodeSchema).min(1),
-  kind: nodeKindSchema,
+  mediaKind: mediaKindSchema,
   maxReferenceCount: z.int().min(0).max(16),
   pricing: z.strictObject({
     currency: currencySchema,

@@ -1,7 +1,7 @@
+import { scopedRegistry } from '@ai-drama-studio/adapters-engine';
 import type { GeneratedOutput, VendorAdapter } from '@ai-drama-studio/adapters-engine';
 import type { ExecutionScope } from '@ai-drama-studio/contracts';
 import type { CompliancePipeline, ContentLabeler, PaymentProvider, PaymentRequest, RegionPorts } from '../ports.ts';
-import { scopedRegistry } from '../scoped-registry.ts';
 
 export interface GdprCompliancePipeline extends CompliancePipeline {
   cascadeEraseSubject(request: { tenantId: string; subjectId: string; requestId: string }): Promise<void>;

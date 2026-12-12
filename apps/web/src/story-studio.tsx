@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
+import type { ShotSize } from '@ai-drama-studio/contracts';
 import { shots, useStudioStore } from './studio-store.ts';
 
-const shotSizes = {
-  extreme_wide: '大远景', wide: '远景', medium: '中景', close_up: '近景', extreme_close_up: '特写',
-} as const;
+const shotSizes: Record<ShotSize, string> = {
+  extreme_wide: '大远景', wide: '远景', full: '全景', medium_full: '中全景', medium: '中景',
+  medium_close: '中近景', close: '近景', extreme_close: '大特写', insert: '插入镜头',
+};
 
 export function StoryStudio() {
   const shot = useStudioStore((state) => state.shot);

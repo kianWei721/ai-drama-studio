@@ -1,10 +1,7 @@
-import type { EngineCapability, EngineRef, ExecutionScope, LedgerEntry, NodeKind, RegionCode } from '@ai-drama-studio/contracts';
-import type { GeneratedOutput, GenerationRequest, VendorAdapter } from '@ai-drama-studio/adapters-engine';
+import type { ExecutionScope, LedgerEntry, RegionCode } from '@ai-drama-studio/contracts';
+import type { GeneratedOutput, GenerationRequest, VendorAdapterRegistry } from '@ai-drama-studio/adapters-engine';
 
-export interface VendorAdapterRegistry {
-  list(kind?: NodeKind): readonly EngineCapability[];
-  resolve(engineRef: EngineRef, kind: NodeKind): VendorAdapter | undefined;
-}
+export type { VendorAdapterRegistry } from '@ai-drama-studio/adapters-engine';
 
 export type ComplianceDecision =
   | { status: 'approved' }

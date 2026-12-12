@@ -5,7 +5,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
-  ALLOWED_KIND_INTENT, CURRENCIES, NODE_INTENTS, NODE_KINDS, REGION_CODES, RUN_STATUSES,
+  ALLOWED_KIND_INTENT, CURRENCIES, MEDIA_KINDS, NODE_INTENTS, NODE_KINDS, REGION_CODES, RUN_STATUSES,
   SHOT_ANGLES, SHOT_SIZES, SHOT_SLOT_ROLES, SHOT_STATUSES, TASK_STATUSES,
 } from '@ai-drama-studio/contracts';
 import type { CanonicalParams, ConsumedRevision, Currency, EngineRef } from '@ai-drama-studio/contracts';
@@ -13,6 +13,7 @@ import type { CanonicalParams, ConsumedRevision, Currency, EngineRef } from '@ai
 const regionCode = pgEnum('region_code', REGION_CODES);
 const nodeKind = pgEnum('node_kind', NODE_KINDS);
 const nodeIntent = pgEnum('node_intent', NODE_INTENTS);
+const mediaKind = pgEnum('media_kind', MEDIA_KINDS);
 const shotSize = pgEnum('shot_size', SHOT_SIZES);
 const shotAngle = pgEnum('shot_angle', SHOT_ANGLES);
 const shotStatus = pgEnum('shot_status', SHOT_STATUSES);
@@ -201,7 +202,7 @@ export const run = pgTable('run', {
   id: uuid('id').defaultRandom().primaryKey(),
   ...scopedColumns(),
   canvasId: uuid('canvas_id').notNull(),
-  status: runStatus().notNull().default('queued'),
+  status: runStatus().notNull().default('pending'),
 }, (t) => [
   unique('run_canvas_key').on(t.tenantId, t.region, t.canvasId, t.id),
   scopedForeignKey('run_canvas_fk', t, canvas, t.canvasId, canvas.id),
@@ -213,10 +214,11 @@ export const nodeTask = pgTable('node_task', {
   canvasId: uuid('canvas_id').notNull(),
   runId: uuid('run_id').notNull(),
   nodeId: text('node_id').notNull(),
-  idemKey: text('idem_key').notNull().unique('node_task_idem_key'),
+  idemKey: text('idem_key').notNull(),
   status: taskStatus().notNull().default('queued'),
 }, (t) => [
   scopedUnique('node_task_scope_key', t, t.id),
+  scopedUnique('node_task_scope_idem_key', t, t.idemKey),
   canvasNodeForeignKey('node_task_node_fk', t, t.nodeId),
   foreignKey({
     name: 'node_task_run_fk',
@@ -226,12 +228,12 @@ export const nodeTask = pgTable('node_task', {
 ]);
 
 export const blob = pgTable('blob', {
-  digest: varchar('digest', { length: 64 }).primaryKey(),
+  digest: varchar('digest', { length: 64 }).notNull(),
   ...scopedColumns(),
   storageKey: text('storage_key').notNull(),
   refCount: integer('ref_count').notNull().default(0),
 }, (t) => [
-  scopedUnique('blob_scope_key', t, t.digest),
+  primaryKey({ name: 'blob_scope_pk', columns: [t.tenantId, t.region, t.digest] }),
   tenantForeignKey('blob_tenant_fk', t),
   check('blob_digest_check', sql`${t.digest} ~ '^[0-9a-f]{64}$'`),
   check('blob_ref_count_check', sql`${t.refCount} >= 0`),
@@ -242,6 +244,7 @@ export const artifact = pgTable('artifact', {
   ...scopedColumns(),
   taskId: uuid('task_id'),
   blobDigest: varchar('blob_digest', { length: 64 }).notNull(),
+  mediaKind: mediaKind('media_kind').notNull(),
   mediaType: varchar('media_type', { length: 200 }).notNull(),
 }, (t) => [
   scopedUnique('artifact_scope_key', t, t.id),
@@ -270,12 +273,13 @@ export const ledger = pgTable('ledger', {
   id: uuid('id').defaultRandom().primaryKey(),
   ...scopedColumns(),
   taskId: uuid('task_id').notNull(),
-  idemKey: text('idem_key').notNull().unique('ledger_idem_key'),
+  idemKey: text('idem_key').notNull(),
   currency: varchar('currency', { length: 3 }).$type<Currency>().notNull(),
   // 存储整数微元，映射到 JSON 时须处于安全整数范围。
   costMicros: bigint('cost_micros', { mode: 'bigint' }).notNull(),
   computePoints: bigint('compute_points', { mode: 'number' }).notNull(),
 }, (t) => [
+  scopedUnique('ledger_scope_idem_key', t, t.idemKey),
   scopedForeignKey('ledger_task_fk', t, nodeTask, t.taskId, nodeTask.id),
   check('ledger_amount_check', sql`
     ${t.currency} in (${sql.join(CURRENCIES.map((currency) => sql.raw(`'${currency}'`)), sql`, `)})
