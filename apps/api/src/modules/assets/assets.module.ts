@@ -124,8 +124,11 @@ class ProductionAssetsController {
     const assets = new AssetRepository(this.studio.db, scope);
     if (input.referenceArtifactIds.length) {
       const existing = await assets.listArtifactsByIds(input.referenceArtifactIds);
-      if (existing.length !== new Set(input.referenceArtifactIds).size) {
-        apiError(400, 'invalid_artifact', '存在无效或不属于当前租户的参考图产物');
+      if (
+        existing.length !== new Set(input.referenceArtifactIds).size
+        || existing.some((item) => item.mediaKind !== 'image')
+      ) {
+        apiError(400, 'invalid_artifact', '存在无效、非图像或不属于当前租户的参考图产物');
       }
     }
     const created = await assets.createPlace(id, input);
@@ -148,8 +151,11 @@ class ProductionAssetsController {
     const assets = new AssetRepository(this.studio.db, scope);
     if (input.referenceArtifactIds.length) {
       const existing = await assets.listArtifactsByIds(input.referenceArtifactIds);
-      if (existing.length !== new Set(input.referenceArtifactIds).size) {
-        apiError(400, 'invalid_artifact', '存在无效或不属于当前租户的参考图产物');
+      if (
+        existing.length !== new Set(input.referenceArtifactIds).size
+        || existing.some((item) => item.mediaKind !== 'image')
+      ) {
+        apiError(400, 'invalid_artifact', '存在无效、非图像或不属于当前租户的参考图产物');
       }
     }
     const created = await assets.createProp(id, input);
@@ -205,8 +211,11 @@ class CharactersController {
     found(await assets.getCharacter(id), '角色');
     if (input.referenceArtifactIds.length) {
       const existing = await assets.listArtifactsByIds(input.referenceArtifactIds);
-      if (existing.length !== new Set(input.referenceArtifactIds).size) {
-        apiError(400, 'invalid_artifact', '存在无效或不属于当前租户的参考图产物');
+      if (
+        existing.length !== new Set(input.referenceArtifactIds).size
+        || existing.some((item) => item.mediaKind !== 'image')
+      ) {
+        apiError(400, 'invalid_artifact', '存在无效、非图像或不属于当前租户的参考图产物');
       }
     }
     const created = await assets.createCharacterVariant(id, input);

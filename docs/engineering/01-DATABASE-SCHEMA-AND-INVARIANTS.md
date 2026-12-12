@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ENG-01` |
-| 文档版本 | v1.0 · 严格对齐 `packages/db`（M1 15 张表基线 + M2~M4 演进说明） |
-| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
+| 文档版本 | v1.1 · 严格对齐 `packages/db`（M1+M2 18 张表基线） |
+| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[revert-m2-assets.sql](../../packages/db/sql/revert-m2-assets.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
 | 数据库版本 | PostgreSQL 16 / 17 + Drizzle ORM `0.45.x` + `drizzle-kit 0.31.x` |
 | 最后更新 | 2026-12-12 |
 
@@ -12,7 +12,7 @@
 
 ## 1. 核心数据建模原则
 
-1. **多租户与区域复合强隔离（Shared-Nothing + 复合外键）**：除根表 `tenant` 外，全部 14 张业务表均携带 `(tenant_id, region)` 作用域列与软删除时间戳（`created_at`、`updated_at`、`deleted_at`，均为 `timestamptz`），所有外键均采用 `(tenant_id, region, ...)` 复合外键，从数据库引擎层彻底杜绝跨租户、跨区域脏引用。
+1. **多租户与区域复合强隔离（Shared-Nothing + 复合外键）**：除根表 `tenant` 外，全部 17 张业务表均携带 `(tenant_id, region)` 作用域列与软删除时间戳（`created_at`、`updated_at`、`deleted_at`，均为 `timestamptz`），所有外键均采用 `(tenant_id, region, ...)` 复合外键，从数据库引擎层彻底杜绝跨租户、跨区域脏引用。
 2. **依赖唯一事实源**：画布连线只存输入绑定表 `node_binding`，**严禁建立任何 `edge` 持久化表**。
 3. **版本与状态命名铁律**：节点版本号在 `node_state` 与 `artifact` 中列名一律为 `rev`（`bigint`）；过期标记一律为 `dirty`（`boolean`）；锁定标记一律为 `pinned`（`boolean`）。
 4. **金额全整数防浮点**：`ledger.points` 与 `ledger.settled_points` 为 `bigint` 整数算力点；`ledger.cost_micros` 为 `bigint` 微元（本币 10⁻⁶）；范围全部受限于 JS 安全整数上限 `9007199254740991`。
@@ -20,7 +20,7 @@
 
 ---
 
-## 2. 实体关系图（ER Diagram · 15 张核心表）
+## 2. 实体关系图（ER Diagram · 18 张核心表）
 
 ```mermaid
 erDiagram
@@ -28,6 +28,9 @@ erDiagram
   tenant ||--o{ blob : stores
   production ||--o{ episode : contains
   production ||--o{ character : defines
+  production ||--o{ look : defines
+  production ||--o{ place : defines
+  production ||--o{ prop : defines
   production ||--o{ canvas : has
   character ||--o{ character_variant : has
   episode ||--o{ shot : sequences
@@ -68,20 +71,23 @@ erDiagram
 
 ---
 
-## 4. 15 张核心表结构与约束明细
+## 4. 18 张核心表结构与约束明细
 
 > 通用列说明：除 `tenant` 外，每张业务表均包含 `tenant_id text NOT NULL`、`region region_code NOT NULL`、`created_at timestamptz NOT NULL DEFAULT now()`、`updated_at timestamptz NOT NULL DEFAULT now()`、`deleted_at timestamptz`。下文聚焦各表专属列与不变量。
 
-### 4.1 租户与计划层（Plan · 6 张表）
+### 4.1 租户与计划层（Plan · 9 张表）
 
 | # | 表名 | 主键 / 复合唯一键 | 核心业务列 | 关键外键、检查约束与部分唯一索引 |
 |---|---|---|---|---|
 | 1 | `tenant` | PK: `tenant_id`<br/>UQ: `(tenant_id, region)` | `region`, `name varchar(200)` | 所有租户级子表的外键锚点 |
 | 2 | `production` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `title varchar(200)` | FK → `tenant(tenant_id, region)` |
-| 3 | `episode` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `production_id`, `position int`, `title`, `target_duration_ms int DEFAULT 30000` | FK → `production`；部分唯一索引 `episode_position_key(production_id, position) WHERE deleted_at IS NULL`；`CHECK(position >= 0)`、`CHECK(target_duration_ms > 0)` |
+| 3 | `episode` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `production_id`, `position int`, `title`, `target_duration_ms int DEFAULT 30000`, `aspect_ratio varchar(16) DEFAULT '16:9'` | FK → `production`；部分唯一索引 `episode_position_key(production_id, position) WHERE deleted_at IS NULL`；`CHECK(position >= 0)`、`CHECK(target_duration_ms > 0)`、`CHECK(aspect_ratio IN ('1:1','4:3','3:4','16:9','9:16'))` |
 | 4 | `shot` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `episode_id`, `position int`, `title`, `script`, `storyboard`, `dialogue`, `shot_size`, `shot_angle`, `duration_ms int`, `status shot_status DEFAULT 'draft'`, `primary_artifact_id` | FK → `episode`；附加 FK `shot_primary_artifact_fk → artifact`（由 `apply-invariants.sql` 施加）；部分唯一索引 `shot_position_key(episode_id, position) WHERE deleted_at IS NULL`；`CHECK(position >= 0)`、`CHECK(duration_ms > 0)` |
 | 5 | `character` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `production_id`, `name varchar(200)`, `description text` | FK → `production` |
-| 6 | `character_variant` | PK: `id` | `character_id`, `name varchar(200)`, `description`, `reference_artifact_ids text[] DEFAULT '{}'` | FK → `character` |
+| 6 | `character_variant` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `character_id`, `name varchar(200)`, `description`, `reference_artifact_ids text[] DEFAULT '{}'` | FK → `character` |
+| 7 | `look` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `production_id`, `name varchar(200)`, `description text`, `palette text`, `lighting text` | FK → `production`（M2 增量 `0001_m2_assets_and_aspect.sql`） |
+| 8 | `place` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `production_id`, `name varchar(200)`, `description text`, `reference_artifact_ids text[] DEFAULT '{}'` | FK → `production`（M2 增量） |
+| 9 | `prop` | PK: `id`<br/>UQ: `(tenant_id, region, id)` | `production_id`, `name varchar(200)`, `description text`, `reference_artifact_ids text[] DEFAULT '{}'` | FK → `production`（M2 增量） |
 
 ### 4.2 画布现场层（Stage · 4 张表）
 

@@ -214,11 +214,11 @@ async function renderBundle(options: ExportOptions, workingDir: string): Promise
     const video = clip.mediaKind === 'video';
     const audio = video && await hasAudio(sourcePath);
     const duration = (frames / FRAME_RATE).toFixed(9);
-    // Animatic 静态首帧采用缓慢 Ken Burns 推进运镜，提升预演节奏感。
+    // Animatic 静态首帧先放大再执行缓慢 Ken Burns 推进运镜，消除像素抖动并提升预演节奏感。
     const step = (0.08 / Math.max(frames, 1)).toFixed(6);
     const imageFilter = [
-      `scale=${WIDTH}:${HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1`,
-      `pad=${WIDTH}:${HEIGHT}:(ow-iw)/2:(oh-ih)/2`,
+      `scale=${WIDTH * 2}:${HEIGHT * 2}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1`,
+      `pad=${WIDTH * 2}:${HEIGHT * 2}:(ow-iw)/2:(oh-ih)/2`,
       `zoompan=z='min(zoom+${step},1.08)':d=${frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${WIDTH}x${HEIGHT}:fps=${FRAME_RATE}`,
       'setsar=1',
       watermarkFilter,

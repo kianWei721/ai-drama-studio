@@ -637,6 +637,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           characters: [],
           looks: [],
           artifactUrls: {},
+          assetDrawerOpen: false,
           ...clearedEstimate,
           activeRun: null,
           exportJob,
@@ -665,7 +666,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       await get().bootstrap();
     },
 
-    setView: (view) => set({ view }),
+    setView: (view) => set({ view, assetDrawerOpen: false }),
     setPreview: (preview) => set({ preview }),
     selectShot: (shotId) => set({ selectedShotId: shotId, selectedNodeId: null }),
     openCanvas: (shotId) => set((state) => ({
@@ -703,6 +704,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
             characters: [],
             looks: [],
             artifactUrls: {},
+            assetDrawerOpen: false,
             ...clearedEstimate,
             activeRun: null,
             exportJob: null,
@@ -752,6 +754,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         characters: [],
         looks: [],
         artifactUrls: {},
+        assetDrawerOpen: false,
         ...clearedEstimate,
         activeRun: null,
         exportJob: null,
@@ -971,15 +974,19 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         reader.onerror = () => reject(new Error('读取本地图片失败'));
         reader.readAsDataURL(file);
       });
+      const targetProductionId = get().productionId;
       if (get().connection === 'online') {
         try {
           set({ busy: true, busyLabel: '上传参考图', errorBanner: null });
           const uploaded = await uploadReferenceImage(dataUrl);
           set((state) => ({
-            artifactUrls: { ...state.artifactUrls, [uploaded.artifactId]: uploaded.url },
+            ...(state.productionId === targetProductionId
+              ? { artifactUrls: { ...state.artifactUrls, [uploaded.artifactId]: uploaded.url } }
+              : {}),
             busy: false,
             busyLabel: '',
           }));
+          if (get().productionId !== targetProductionId) return null;
           showToast('参考图已上传至项目资产库', 'success');
           return { artifactId: uploaded.artifactId, url: uploaded.url };
         } catch (error) {
@@ -1008,7 +1015,12 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         set({ busy: true, busyLabel: '新建角色', errorBanner: null });
         try {
           const { character } = await createCharacter(productionId, { name: trimmedName, description: description.trim() });
-          set((state) => ({ characters: [...state.characters, character], busy: false, busyLabel: '' }));
+          set((state) => ({
+            ...(state.productionId === productionId ? { characters: [...state.characters, character] } : {}),
+            busy: false,
+            busyLabel: '',
+          }));
+          if (get().productionId !== productionId) return null;
           showToast(`已新建角色「${character.name}」`, 'success');
           return character;
         } catch (error) {
@@ -1030,6 +1042,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         showToast('请输入装扮/变体名称', 'error');
         return false;
       }
+      const targetProductionId = get().productionId;
       if (get().connection === 'online') {
         set({ busy: true, busyLabel: '新建角色变体', errorBanner: null });
         try {
@@ -1037,11 +1050,16 @@ export const useStudioStore = create<StudioState>()((set, get) => {
             name: trimmedName, description: description.trim(), referenceArtifactIds,
           });
           set((state) => ({
-            characters: state.characters.map((c) =>
-              c.id === characterId ? { ...c, variants: [...c.variants, variant] } : c),
+            ...(state.productionId === targetProductionId
+              ? {
+                  characters: state.characters.map((c) =>
+                    c.id === characterId ? { ...c, variants: [...c.variants, variant] } : c),
+                }
+              : {}),
             busy: false,
             busyLabel: '',
           }));
+          if (get().productionId !== targetProductionId) return false;
           showToast(`已添加装扮「${variant.name}」`, 'success');
           return true;
         } catch (error) {
@@ -1061,12 +1079,15 @@ export const useStudioStore = create<StudioState>()((set, get) => {
     },
 
     removeCharacter: async (characterId) => {
+      const targetProductionId = get().productionId;
       if (get().connection === 'online') {
         set({ busy: true, busyLabel: '删除角色', errorBanner: null });
         try {
           await deleteCharacter(characterId);
           set((state) => ({
-            characters: state.characters.filter((c) => c.id !== characterId),
+            ...(state.productionId === targetProductionId
+              ? { characters: state.characters.filter((c) => c.id !== characterId) }
+              : {}),
             busy: false,
             busyLabel: '',
           }));
@@ -1097,7 +1118,12 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           const { look } = await createLook(productionId, {
             name: trimmedName, description: description.trim(), palette: palette.trim(), lighting: lighting.trim(),
           });
-          set((state) => ({ looks: [...state.looks, look], busy: false, busyLabel: '' }));
+          set((state) => ({
+            ...(state.productionId === productionId ? { looks: [...state.looks, look] } : {}),
+            busy: false,
+            busyLabel: '',
+          }));
+          if (get().productionId !== productionId) return null;
           showToast(`已保存风格「${look.name}」`, 'success');
           return look;
         } catch (error) {

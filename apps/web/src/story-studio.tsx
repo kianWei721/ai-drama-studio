@@ -309,18 +309,18 @@ export function StoryStudio() {
                       </select>
                     </label>
                   </div>
-                  <label>时长（秒，1~30）
-                    <input type="number" min={1} max={30} value={draftDuration}
-                      onChange={(e) => setDraftDuration(Math.max(1, Math.min(30, Number(e.target.value) || 1)))} />
+                  <label>时长（秒，1~120）
+                    <input type="number" min={1} max={120} value={draftDuration}
+                      onChange={(e) => setDraftDuration(Math.max(1, Math.min(120, Number(e.target.value) || 1)))} />
                   </label>
                   <label>剧本
-                    <textarea rows={2} value={draftScript} onChange={(e) => setDraftScript(e.target.value)} />
+                    <textarea rows={2} maxLength={4000} value={draftScript} onChange={(e) => setDraftScript(e.target.value)} />
                   </label>
                   <label>分镜画面
-                    <textarea rows={3} value={draftStoryboard} onChange={(e) => setDraftStoryboard(e.target.value)} />
+                    <textarea rows={3} maxLength={4000} value={draftStoryboard} onChange={(e) => setDraftStoryboard(e.target.value)} />
                   </label>
                   <label>对白
-                    <input value={draftDialogue} onChange={(e) => setDraftDialogue(e.target.value)} />
+                    <input maxLength={2000} value={draftDialogue} onChange={(e) => setDraftDialogue(e.target.value)} />
                   </label>
                   <button className="primary" type="submit" disabled={busy || runActive}>保存镜头</button>
                 </form>

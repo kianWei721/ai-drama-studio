@@ -197,6 +197,16 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     assert.deepEqual(castKeyframe.params.referenceArtifactIds, [uploaded.artifactId]);
     assert.equal(castKeyframe.engineRef?.engineId, 'cn.volc.seedream-5-5');
 
+    // 验证绑定角色后编辑镜头文案不会抹掉已组装的角色/风格/预设提示词与参考图。
+    const editedAfterCast = await json<{ shot: unknown; nodes: CanvasNode[] }>('/shots/' + targetShot.id, {
+      dialogue: '阿明：这封信是谁寄来的？',
+    }, { method: 'PATCH' });
+    const finalTargetShot = shotSchema.parse(editedAfterCast.shot);
+    const keyframeAfterDialogue = editedAfterCast.nodes.find(({ id }) => id === node.id)!;
+    assert.deepEqual(keyframeAfterDialogue.params.referenceArtifactIds, [uploaded.artifactId]);
+    assert.match(keyframeAfterDialogue.params.prompt ?? '', /阿明/);
+    assert.match(keyframeAfterDialogue.params.prompt ?? '', /85mm/);
+
     const selection = { canvasId: canvas.id, scopeNodeIds: [node.id] };
     const estimate = runEstimateSchema.parse(await json('/runs/estimate', selection));
     assert.equal(estimate.totalPoints, 20);
@@ -252,8 +262,8 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     assert.equal((await call(path + '/assets', undefined, { headers: otherHeaders })).status, 404);
     assert.equal((await call('/runs/' + runId + '/events', undefined, { headers: otherHeaders })).status, 404);
     assert.equal((await call('/blobs/' + completed.blobDigest, undefined, { headers: otherHeaders })).status, 404);
-    const primary = await json<{ shot: unknown }>('/shots/' + updatedTargetShot.id + '/primary', { nodeId: node.id, artifactId: completed.artifactId });
-    assert.deepEqual(shotSchema.parse(primary.shot), { ...updatedTargetShot, primaryArtifactId: completed.artifactId });
+    const primary = await json<{ shot: unknown }>('/shots/' + finalTargetShot.id + '/primary', { nodeId: node.id, artifactId: completed.artifactId });
+    assert.deepEqual(shotSchema.parse(primary.shot), { ...finalTargetShot, primaryArtifactId: completed.artifactId });
     const exportRequest = await json<{ exportJob: unknown }>(path + '/export', {
       episodeId: episode.id, mode: 'animatic', format: 'mp4_bundle',
     });

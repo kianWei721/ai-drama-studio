@@ -56,9 +56,23 @@ export function AssetDrawer() {
   }, [open, setOpen]);
 
   useEffect(() => {
+    setSelectedVariantIds([]);
+    setSelectedLookId('');
+    setSelectedPresetId('');
+    setPendingRefIds([]);
+    setActiveCharForVariant(null);
+  }, [productionId]);
+
+  useEffect(() => {
     const validIds = new Set(characters.flatMap((c) => c.variants.map((v) => v.id)));
     setSelectedVariantIds((prev) => prev.filter((id) => validIds.has(id)));
   }, [characters]);
+
+  useEffect(() => {
+    if (selectedLookId && !looks.some((look) => look.id === selectedLookId)) {
+      setSelectedLookId('');
+    }
+  }, [looks, selectedLookId]);
 
   if (!open) return null;
 
@@ -309,7 +323,7 @@ export function AssetDrawer() {
               </section>
 
               <section className="drawer-section">
-                <h3>导演预设（POC-02 实测有效 4 项）</h3>
+                <h3>导演预设（景深与影调控制）</h3>
                 <div className="preset-grid">
                   <label className={`preset-card${selectedPresetId === '' ? ' preset-selected' : ''}`}>
                     <input type="radio" name="directorPreset" checked={selectedPresetId === ''}

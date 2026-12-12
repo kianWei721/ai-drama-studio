@@ -1,6 +1,6 @@
 import { Body, Controller, Get, HttpException, Inject, Module, Param, Patch, Post, Req } from '@nestjs/common';
 import type { FastifyRequest } from 'fastify';
-import { and, asc, eq, inArray, notInArray, or } from 'drizzle-orm';
+import { and, asc, eq, inArray, notInArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   AssetRepository, PlanRepository, StageRepository, canvas, episode, node, nodeBinding, nodeState, run, shot,
@@ -211,8 +211,12 @@ class ShotsController {
       const ep = found(await plan.getEpisode(current.episodeId), '剧集');
       const [stageRow] = await db.select().from(canvas)
         .where(and(liveScope(canvas, scope), eq(canvas.productionId, ep.productionId)))
-        .orderBy(asc(canvas.createdAt)).limit(1);
+        .orderBy(asc(canvas.createdAt)).limit(1).for('update');
       const canvasRow = found(stageRow, '画布');
+      const [active] = await db.select({ id: run.id }).from(run)
+        .where(and(liveScope(run, scope), eq(run.canvasId, canvasRow.id),
+          notInArray(run.status, ['succeeded', 'partially_failed', 'failed', 'cancelled']))).limit(1);
+      if (active) apiError(409, 'run_active', '请等待当前执行完成后再编辑镜头');
       const updatedRow = found(await plan.updateShot(shotId, {
         ...(input.title !== undefined && { title: input.title }),
         ...(input.script !== undefined && { script: input.script }),
@@ -244,15 +248,40 @@ class ShotsController {
           continue;
         }
         if (prev.text !== nextNode.text || prev.title !== nextNode.title || prev.state.rev !== nextNode.state.rev) {
+          const prevDefaultPrompt = prev.text.trim().slice(0, 8000);
+          const hasCustomPrompt = (prev.slotRole === 'keyframe' || prev.slotRole === 'motion')
+            && (
+              (prev.params.referenceArtifactIds?.length ?? 0) > 0
+              || (!!prev.params.prompt && prev.params.prompt !== prevDefaultPrompt)
+            );
           const nextParams = canonicalParamsSchema.parse({
             ...nextNode.params,
-            ...(nextNode.engineRef && { prompt: nextNode.text.trim().slice(0, 8000) || undefined }),
+            ...(nextNode.engineRef && !hasCustomPrompt
+              ? { prompt: nextNode.text.trim().slice(0, 8000) || undefined }
+              : {}),
           });
+          const [bumped] = await db.update(nodeState)
+            .set({ rev: sql`${nodeState.rev} + 1`, dirty: true, status: 'draft' })
+            .where(and(
+              liveScope(nodeState, scope),
+              eq(nodeState.canvasId, canvasRow.id),
+              eq(nodeState.nodeId, nextNode.id),
+              eq(nodeState.pinned, false),
+            ))
+            .returning({ rev: nodeState.rev });
+          if (!bumped) {
+            await db.update(nodeState).set({ dirty: true })
+              .where(and(liveScope(nodeState, scope), eq(nodeState.canvasId, canvasRow.id), eq(nodeState.nodeId, nextNode.id)));
+            updatedManaged.push({ ...prev, state: { ...prev.state, pinned: true, dirty: true } });
+            continue;
+          }
           await db.update(node).set({ title: nextNode.title, text: nextNode.text, params: nextParams })
             .where(and(liveScope(node, scope), eq(node.canvasId, canvasRow.id), eq(node.id, nextNode.id)));
-          await db.update(nodeState).set({ rev: nextNode.state.rev, dirty: true, status: 'draft' })
-            .where(and(liveScope(nodeState, scope), eq(nodeState.canvasId, canvasRow.id), eq(nodeState.nodeId, nextNode.id)));
-          updatedManaged.push({ ...nextNode, params: nextParams });
+          updatedManaged.push({
+            ...nextNode,
+            params: nextParams,
+            state: { ...nextNode.state, rev: Number(bumped.rev), dirty: true, status: 'draft' },
+          });
         } else {
           updatedManaged.push(prev);
         }
@@ -272,8 +301,12 @@ class ShotsController {
       const ep = found(await plan.getEpisode(current.episodeId), '剧集');
       const [stageRow] = await db.select().from(canvas)
         .where(and(liveScope(canvas, scope), eq(canvas.productionId, ep.productionId)))
-        .orderBy(asc(canvas.createdAt)).limit(1);
+        .orderBy(asc(canvas.createdAt)).limit(1).for('update');
       const canvasRow = found(stageRow, '画布');
+      const [active] = await db.select({ id: run.id }).from(run)
+        .where(and(liveScope(run, scope), eq(run.canvasId, canvasRow.id),
+          notInArray(run.status, ['succeeded', 'partially_failed', 'failed', 'cancelled']))).limit(1);
+      if (active) apiError(409, 'run_active', '请等待当前执行完成后再绑定角色与预设');
       const variants = await assets.listVariantsByIds(input.variantIds);
       if (variants.length !== new Set(input.variantIds).size) {
         apiError(400, 'invalid_variant', '存在无效或不属于当前租户的角色变体');
@@ -375,11 +408,18 @@ class ShotsController {
           prompt: nextPrompt.slice(0, 8000),
           ...(targetRefIds !== undefined ? { referenceArtifactIds: targetRefIds } : {}),
         });
-        const saved = await stageRepo.updateNodeParams(canvasRow.id, target.id, {
-          params: nextParams,
-          ...(nextEngineRef && nextEngineRef.engineId !== target.engineRef?.engineId ? { engineRef: nextEngineRef } : {}),
-        });
-        updatedNodes.push(wireNode(saved));
+        try {
+          const saved = await stageRepo.updateNodeParams(canvasRow.id, target.id, {
+            params: nextParams,
+            ...(nextEngineRef && nextEngineRef.engineId !== target.engineRef?.engineId ? { engineRef: nextEngineRef } : {}),
+          });
+          updatedNodes.push(wireNode(saved));
+        } catch (error) {
+          if (error instanceof Error && error.message === '已锁定节点禁止覆盖内容') {
+            apiError(409, 'pinned_node', error.message);
+          }
+          throw error;
+        }
       }
       return {
         shotId,

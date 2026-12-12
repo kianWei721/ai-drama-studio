@@ -9,7 +9,7 @@ export type DirectorPresetSpec = {
   readonly craftPrompt: string;
 };
 
-// 仅收录经阶段 0 实测达成的高性价比色调/景别/景深预设，不靠纯文本赌极端机位。
+// 收录经验证的高性价比色调/景别/景深预设，不靠纯文本赌极端机位。
 export const DIRECTOR_PRESETS: Readonly<Record<DirectorPresetId, DirectorPresetSpec>> = {
   cinematic_close: {
     id: 'cinematic_close',
