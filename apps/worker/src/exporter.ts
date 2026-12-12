@@ -197,11 +197,12 @@ async function renderBundle(options: ExportOptions, workingDir: string): Promise
   const entries = timeline(clips);
   await mkdir(join(workingDir, 'media'));
   const font = await prepareWatermark(workingDir, watermarkText, options.watermarkFontPath);
-  const filter = [
+  const watermarkFilter = `drawtext=${font}textfile=watermark.txt:expansion=none:x=24:y=24:fontsize=54:fontcolor=white:box=1:boxcolor=black@0.75:boxborderw=8`;
+  const videoFilter = [
     `scale=${WIDTH}:${HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1`,
     `pad=${WIDTH}:${HEIGHT}:(ow-iw)/2:(oh-ih)/2`,
     `fps=${FRAME_RATE}`, 'setsar=1', 'tpad=stop_mode=clone:stop=-1',
-    `drawtext=${font}textfile=watermark.txt:expansion=none:x=24:y=24:fontsize=54:fontcolor=white:box=1:boxcolor=black@0.75:boxborderw=8`,
+    watermarkFilter,
   ].join(',');
 
   const media: Mp4Bundle['media'] = [];
@@ -213,12 +214,22 @@ async function renderBundle(options: ExportOptions, workingDir: string): Promise
     const video = clip.mediaKind === 'video';
     const audio = video && await hasAudio(sourcePath);
     const duration = (frames / FRAME_RATE).toFixed(9);
+    // Animatic 静态首帧采用缓慢 Ken Burns 推进运镜，提升预演节奏感。
+    const step = (0.08 / Math.max(frames, 1)).toFixed(6);
+    const imageFilter = [
+      `scale=${WIDTH}:${HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1`,
+      `pad=${WIDTH}:${HEIGHT}:(ow-iw)/2:(oh-ih)/2`,
+      `zoompan=z='min(zoom+${step},1.08)':d=${frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${WIDTH}x${HEIGHT}:fps=${FRAME_RATE}`,
+      'setsar=1',
+      watermarkFilter,
+    ].join(',');
+    const clipFilter = video ? videoFilter : imageFilter;
     await ffmpeg(workingDir, [
-      '-protocol_whitelist', 'file', ...(video ? ['-f', 'mov'] : ['-f', 'image2', '-pattern_type', 'none', '-framerate', String(FRAME_RATE)]),
+      '-protocol_whitelist', 'file', ...(video ? ['-f', 'mov'] : ['-f', 'image2', '-pattern_type', 'none']),
       '-i', sourcePath,
       ...(audio ? [] : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']),
       '-map', '0:v:0', '-map', audio ? '0:a:0' : '1:a:0', '-map_metadata', '-1', '-map_chapters', '-1',
-      '-vf', filter, '-af', 'apad', '-t', duration, '-c:v', 'libx264', '-preset', 'fast', '-pix_fmt', 'yuv420p',
+      '-vf', clipFilter, '-af', 'apad', '-t', duration, '-c:v', 'libx264', '-preset', 'fast', '-pix_fmt', 'yuv420p',
       '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
       '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-movflags', '+faststart', path,
     ]);

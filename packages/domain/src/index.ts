@@ -1,5 +1,7 @@
 import { ALLOWED_KIND_INTENT } from '@ai-drama-studio/contracts';
 export { computeShotBudget, normalizeShotDurations } from './shot-durations.ts';
+export { composeShotPrompt, DIRECTOR_PRESETS } from './prompt-engine.ts';
+export type { CastSubject, DirectorPresetSpec, PromptComposeInput } from './prompt-engine.ts';
 export type { ShotBudget } from '@ai-drama-studio/contracts';
 import type {
   Binding, CanonicalParams, Currency, EngineCapability, EngineRef,

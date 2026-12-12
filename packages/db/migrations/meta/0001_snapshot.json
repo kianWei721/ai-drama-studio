@@ -1,0 +1,2499 @@
+{
+  "id": "5395e9dd-b6bf-4a57-8532-77da070372f6",
+  "prevId": "5e28f835-d27b-4d11-8cc8-77bf0837e2a8",
+  "version": "7",
+  "dialect": "postgresql",
+  "tables": {
+    "public.artifact": {
+      "name": "artifact",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "task_id": {
+          "name": "task_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "canvas_id": {
+          "name": "canvas_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "node_id": {
+          "name": "node_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "rev": {
+          "name": "rev",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "blob_digest": {
+          "name": "blob_digest",
+          "type": "varchar(64)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "media_kind": {
+          "name": "media_kind",
+          "type": "media_kind",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "media_type": {
+          "name": "media_type",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "artifact_task_fk": {
+          "name": "artifact_task_fk",
+          "tableFrom": "artifact",
+          "tableTo": "node_task",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "task_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "artifact_task_node_fk": {
+          "name": "artifact_task_node_fk",
+          "tableFrom": "artifact",
+          "tableTo": "node_task",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "node_id",
+            "task_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "node_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "artifact_blob_fk": {
+          "name": "artifact_blob_fk",
+          "tableFrom": "artifact",
+          "tableTo": "blob",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "blob_digest"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "digest"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "artifact_scope_key": {
+          "name": "artifact_scope_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "id"
+          ]
+        },
+        "artifact_task_key": {
+          "name": "artifact_task_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "task_id"
+          ]
+        },
+        "artifact_node_rev_key": {
+          "name": "artifact_node_rev_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "node_id",
+            "rev"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "artifact_node_rev_check": {
+          "name": "artifact_node_rev_check",
+          "value": "\n    (\"artifact\".\"task_id\" is null and \"artifact\".\"canvas_id\" is null and \"artifact\".\"node_id\" is null and \"artifact\".\"rev\" is null)\n    or (\"artifact\".\"task_id\" is not null and \"artifact\".\"canvas_id\" is not null and \"artifact\".\"node_id\" is not null\n      and \"artifact\".\"rev\" is not null and \"artifact\".\"rev\" between 1 and 9007199254740991)\n  "
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.blob": {
+      "name": "blob",
+      "schema": "",
+      "columns": {
+        "digest": {
+          "name": "digest",
+          "type": "varchar(64)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "storage_key": {
+          "name": "storage_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ref_count": {
+          "name": "ref_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "blob_tenant_fk": {
+          "name": "blob_tenant_fk",
+          "tableFrom": "blob",
+          "tableTo": "tenant",
+          "columnsFrom": [
+            "tenant_id",
+            "region"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "blob_scope_pk": {
+          "name": "blob_scope_pk",
+          "columns": [
+            "tenant_id",
+            "region",
+            "digest"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "blob_digest_check": {
+          "name": "blob_digest_check",
+          "value": "\"blob\".\"digest\" ~ '^[0-9a-f]{64}$'"
+        },
+        "blob_ref_count_check": {
+          "name": "blob_ref_count_check",
+          "value": "\"blob\".\"ref_count\" >= 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.canvas": {
+      "name": "canvas",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "production_id": {
+          "name": "production_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "title": {
+          "name": "title",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "canvas_production_fk": {
+          "name": "canvas_production_fk",
+          "tableFrom": "canvas",
+          "tableTo": "production",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "production_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "canvas_scope_key": {
+          "name": "canvas_scope_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.character": {
+      "name": "character",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "production_id": {
+          "name": "production_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "description": {
+          "name": "description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "character_production_fk": {
+          "name": "character_production_fk",
+          "tableFrom": "character",
+          "tableTo": "production",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "production_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "character_scope_key": {
+          "name": "character_scope_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.character_variant": {
+      "name": "character_variant",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "character_id": {
+          "name": "character_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "description": {
+          "name": "description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "reference_artifact_ids": {
+          "name": "reference_artifact_ids",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "character_variant_character_fk": {
+          "name": "character_variant_character_fk",
+          "tableFrom": "character_variant",
+          "tableTo": "character",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "character_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "character_variant_scope_key": {
+          "name": "character_variant_scope_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.episode": {
+      "name": "episode",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "production_id": {
+          "name": "production_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "position": {
+          "name": "position",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "title": {
+          "name": "title",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "target_duration_ms": {
+          "name": "target_duration_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 30000
+        },
+        "aspect_ratio": {
+          "name": "aspect_ratio",
+          "type": "varchar(16)",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'16:9'"
+        }
+      },
+      "indexes": {
+        "episode_position_key": {
+          "name": "episode_position_key",
+          "columns": [
+            {
+              "expression": "production_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "position",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"episode\".\"deleted_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "episode_production_fk": {
+          "name": "episode_production_fk",
+          "tableFrom": "episode",
+          "tableTo": "production",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "production_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "episode_scope_key": {
+          "name": "episode_scope_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "episode_position_check": {
+          "name": "episode_position_check",
+          "value": "\"episode\".\"position\" >= 0"
+        },
+        "episode_duration_check": {
+          "name": "episode_duration_check",
+          "value": "\"episode\".\"target_duration_ms\" > 0"
+        },
+        "episode_aspect_ratio_check": {
+          "name": "episode_aspect_ratio_check",
+          "value": "\"episode\".\"aspect_ratio\" in ('1:1', '4:3', '3:4', '16:9', '9:16')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.ledger": {
+      "name": "ledger",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "task_id": {
+          "name": "task_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "kind": {
+          "name": "kind",
+          "type": "ledger_kind",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "idem_key": {
+          "name": "idem_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "currency": {
+          "name": "currency",
+          "type": "varchar(3)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "cost_micros": {
+          "name": "cost_micros",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "points": {
+          "name": "points",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "settled_points": {
+          "name": "settled_points",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "ledger_task_phase_key": {
+          "name": "ledger_task_phase_key",
+          "columns": [
+            {
+              "expression": "tenant_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "region",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "task_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"ledger\".\"kind\" in ('reserve', 'settle', 'refund')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "ledger_task_fk": {
+          "name": "ledger_task_fk",
+          "tableFrom": "ledger",
+          "tableTo": "node_task",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "task_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "ledger_scope_idem_key": {
+          "name": "ledger_scope_idem_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "idem_key"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "ledger_task_phase_check": {
+          "name": "ledger_task_phase_check",
+          "value": "(\"ledger\".\"task_id\" is not null) = (\"ledger\".\"kind\" in ('reserve', 'settle', 'refund'))"
+        },
+        "ledger_amount_check": {
+          "name": "ledger_amount_check",
+          "value": "\n    \"ledger\".\"currency\" in ('CNY', 'USD')\n    and \"ledger\".\"cost_micros\" between 0 and 9007199254740991\n    and \"ledger\".\"points\" between -9007199254740991 and 9007199254740991\n    and case\n      when \"ledger\".\"kind\" in ('reserve', 'expire') then \"ledger\".\"points\" <= 0\n      when \"ledger\".\"kind\" = 'settle' then \"ledger\".\"points\" = 0\n      else \"ledger\".\"points\" >= 0\n    end\n    and case\n      when \"ledger\".\"kind\" = 'settle' then \"ledger\".\"settled_points\" is not null and \"ledger\".\"settled_points\" between 0 and 9007199254740991\n      else \"ledger\".\"settled_points\" is null\n    end\n  "
+        },
+        "ledger_audit_check": {
+          "name": "ledger_audit_check",
+          "value": "\"ledger\".\"deleted_at\" is null and \"ledger\".\"updated_at\" = \"ledger\".\"created_at\""
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.look": {
+      "name": "look",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "production_id": {
+          "name": "production_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "description": {
+          "name": "description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "palette": {
+          "name": "palette",
+          "type": "varchar(500)",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "lighting": {
+          "name": "lighting",
+          "type": "varchar(500)",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "look_production_fk": {
+          "name": "look_production_fk",
+          "tableFrom": "look",
+          "tableTo": "production",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "production_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "look_scope_key": {
+          "name": "look_scope_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.node": {
+      "name": "node",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "canvas_id": {
+          "name": "canvas_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source_shot_id": {
+          "name": "source_shot_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "slot_role": {
+          "name": "slot_role",
+          "type": "shot_slot_role",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "kind": {
+          "name": "kind",
+          "type": "node_kind",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "intent": {
+          "name": "intent",
+          "type": "node_intent",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "title": {
+          "name": "title",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "text": {
+          "name": "text",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "engine_ref": {
+          "name": "engine_ref",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "params": {
+          "name": "params",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        }
+      },
+      "indexes": {
+        "node_managed_slot_key": {
+          "name": "node_managed_slot_key",
+          "columns": [
+            {
+              "expression": "canvas_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "source_shot_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "slot_role",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"node\".\"deleted_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "node_canvas_fk": {
+          "name": "node_canvas_fk",
+          "tableFrom": "node",
+          "tableTo": "canvas",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "canvas_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "node_shot_fk": {
+          "name": "node_shot_fk",
+          "tableFrom": "node",
+          "tableTo": "shot",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "source_shot_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_canvas_pk": {
+          "name": "node_canvas_pk",
+          "columns": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_managed_slot_check": {
+          "name": "node_managed_slot_check",
+          "value": "(\"node\".\"source_shot_id\" is null) = (\"node\".\"slot_role\" is null)"
+        },
+        "node_kind_intent_check": {
+          "name": "node_kind_intent_check",
+          "value": "(\"node\".\"kind\" = 'visual' and \"node\".\"intent\" in ('produce', 'import', 'derive')) or (\"node\".\"kind\" = 'prose' and \"node\".\"intent\" in ('produce', 'import', 'analyze')) or (\"node\".\"kind\" = 'sound' and \"node\".\"intent\" in ('produce', 'import', 'derive')) or (\"node\".\"kind\" = 'frame' and \"node\".\"intent\" in ('draft')) or (\"node\".\"kind\" = 'script' and \"node\".\"intent\" in ('produce', 'import', 'draft')) or (\"node\".\"kind\" = 'stage' and \"node\".\"intent\" in ('produce')) or (\"node\".\"kind\" = 'cut' and \"node\".\"intent\" in ('compose')) or (\"node\".\"kind\" = 'note' and \"node\".\"intent\" in ('draft'))"
+        },
+        "node_engine_intent_check": {
+          "name": "node_engine_intent_check",
+          "value": "\n    (\"node\".\"intent\" <> 'produce' or coalesce(jsonb_typeof(\"node\".\"engine_ref\") = 'object', false))\n    and (\"node\".\"intent\" <> 'import' or \"node\".\"engine_ref\" is null)\n  "
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node_binding": {
+      "name": "node_binding",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "canvas_id": {
+          "name": "canvas_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source_node_id": {
+          "name": "source_node_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "target_node_id": {
+          "name": "target_node_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "input_slot": {
+          "name": "input_slot",
+          "type": "varchar(100)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "position": {
+          "name": "position",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "node_binding_input_key": {
+          "name": "node_binding_input_key",
+          "columns": [
+            {
+              "expression": "canvas_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "target_node_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "input_slot",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "position",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"node_binding\".\"deleted_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "node_binding_source_fk": {
+          "name": "node_binding_source_fk",
+          "tableFrom": "node_binding",
+          "tableTo": "node",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "source_node_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "node_binding_target_fk": {
+          "name": "node_binding_target_fk",
+          "tableFrom": "node_binding",
+          "tableTo": "node",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "target_node_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_binding_position_check": {
+          "name": "node_binding_position_check",
+          "value": "\"node_binding\".\"position\" >= 0"
+        },
+        "node_binding_self_check": {
+          "name": "node_binding_self_check",
+          "value": "\"node_binding\".\"source_node_id\" <> \"node_binding\".\"target_node_id\""
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node_state": {
+      "name": "node_state",
+      "schema": "",
+      "columns": {
+        "node_id": {
+          "name": "node_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "canvas_id": {
+          "name": "canvas_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rev": {
+          "name": "rev",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "dirty": {
+          "name": "dirty",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "pinned": {
+          "name": "pinned",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "consumed": {
+          "name": "consumed",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "status": {
+          "name": "status",
+          "type": "shot_status",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'draft'"
+        },
+        "primary_artifact_id": {
+          "name": "primary_artifact_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "node_state_node_fk": {
+          "name": "node_state_node_fk",
+          "tableFrom": "node_state",
+          "tableTo": "node",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "node_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "node_state_artifact_fk": {
+          "name": "node_state_artifact_fk",
+          "tableFrom": "node_state",
+          "tableTo": "artifact",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "primary_artifact_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_state_canvas_pk": {
+          "name": "node_state_canvas_pk",
+          "columns": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "node_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_state_rev_check": {
+          "name": "node_state_rev_check",
+          "value": "\"node_state\".\"rev\" between 0 and 9007199254740991"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node_task": {
+      "name": "node_task",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "canvas_id": {
+          "name": "canvas_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "node_id": {
+          "name": "node_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "idem_key": {
+          "name": "idem_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "task_status",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'queued'"
+        },
+        "progress": {
+          "name": "progress",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "vendor_job_id": {
+          "name": "vendor_job_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "node_task_node_fk": {
+          "name": "node_task_node_fk",
+          "tableFrom": "node_task",
+          "tableTo": "node",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "node_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "node_task_run_fk": {
+          "name": "node_task_run_fk",
+          "tableFrom": "node_task",
+          "tableTo": "run",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "run_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "node_task_scope_key": {
+          "name": "node_task_scope_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "id"
+          ]
+        },
+        "node_task_scope_idem_key": {
+          "name": "node_task_scope_idem_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "idem_key"
+          ]
+        },
+        "node_task_artifact_key": {
+          "name": "node_task_artifact_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "node_id",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "node_task_progress_check": {
+          "name": "node_task_progress_check",
+          "value": "\"node_task\".\"progress\" between 0 and 100"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.place": {
+      "name": "place",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "production_id": {
+          "name": "production_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "description": {
+          "name": "description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "reference_artifact_ids": {
+          "name": "reference_artifact_ids",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "place_production_fk": {
+          "name": "place_production_fk",
+          "tableFrom": "place",
+          "tableTo": "production",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "production_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "place_scope_key": {
+          "name": "place_scope_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.production": {
+      "name": "production",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "title": {
+          "name": "title",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "production_tenant_fk": {
+          "name": "production_tenant_fk",
+          "tableFrom": "production",
+          "tableTo": "tenant",
+          "columnsFrom": [
+            "tenant_id",
+            "region"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "production_scope_key": {
+          "name": "production_scope_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.prop": {
+      "name": "prop",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "production_id": {
+          "name": "production_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "description": {
+          "name": "description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "reference_artifact_ids": {
+          "name": "reference_artifact_ids",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "prop_production_fk": {
+          "name": "prop_production_fk",
+          "tableFrom": "prop",
+          "tableTo": "production",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "production_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "prop_scope_key": {
+          "name": "prop_scope_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.run": {
+      "name": "run",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "canvas_id": {
+          "name": "canvas_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "run_status",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pending'"
+        },
+        "scope_json": {
+          "name": "scope_json",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "plan_json": {
+          "name": "plan_json",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "run_canvas_fk": {
+          "name": "run_canvas_fk",
+          "tableFrom": "run",
+          "tableTo": "canvas",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "canvas_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "run_canvas_key": {
+          "name": "run_canvas_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "canvas_id",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.shot": {
+      "name": "shot",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "episode_id": {
+          "name": "episode_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "position": {
+          "name": "position",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "title": {
+          "name": "title",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "script": {
+          "name": "script",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "storyboard": {
+          "name": "storyboard",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "dialogue": {
+          "name": "dialogue",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "shot_size": {
+          "name": "shot_size",
+          "type": "shot_size",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "shot_angle": {
+          "name": "shot_angle",
+          "type": "shot_angle",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "duration_ms": {
+          "name": "duration_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "shot_status",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'draft'"
+        },
+        "primary_artifact_id": {
+          "name": "primary_artifact_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "shot_position_key": {
+          "name": "shot_position_key",
+          "columns": [
+            {
+              "expression": "episode_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "position",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"shot\".\"deleted_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "shot_episode_fk": {
+          "name": "shot_episode_fk",
+          "tableFrom": "shot",
+          "tableTo": "episode",
+          "columnsFrom": [
+            "tenant_id",
+            "region",
+            "episode_id"
+          ],
+          "columnsTo": [
+            "tenant_id",
+            "region",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "shot_scope_key": {
+          "name": "shot_scope_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "shot_position_check": {
+          "name": "shot_position_check",
+          "value": "\"shot\".\"position\" >= 0"
+        },
+        "shot_duration_check": {
+          "name": "shot_duration_check",
+          "value": "\"shot\".\"duration_ms\" > 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.tenant": {
+      "name": "tenant",
+      "schema": "",
+      "columns": {
+        "tenant_id": {
+          "name": "tenant_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "region_code",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "varchar(200)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "tenant_region_key": {
+          "name": "tenant_region_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "tenant_id",
+            "region"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    }
+  },
+  "enums": {
+    "public.ledger_kind": {
+      "name": "ledger_kind",
+      "schema": "public",
+      "values": [
+        "reserve",
+        "settle",
+        "refund",
+        "grant",
+        "expire"
+      ]
+    },
+    "public.media_kind": {
+      "name": "media_kind",
+      "schema": "public",
+      "values": [
+        "image",
+        "video",
+        "audio",
+        "text"
+      ]
+    },
+    "public.node_intent": {
+      "name": "node_intent",
+      "schema": "public",
+      "values": [
+        "produce",
+        "import",
+        "derive",
+        "compose",
+        "analyze",
+        "draft"
+      ]
+    },
+    "public.node_kind": {
+      "name": "node_kind",
+      "schema": "public",
+      "values": [
+        "visual",
+        "prose",
+        "sound",
+        "frame",
+        "script",
+        "stage",
+        "cut",
+        "note"
+      ]
+    },
+    "public.region_code": {
+      "name": "region_code",
+      "schema": "public",
+      "values": [
+        "cn",
+        "global"
+      ]
+    },
+    "public.run_status": {
+      "name": "run_status",
+      "schema": "public",
+      "values": [
+        "pending",
+        "planning",
+        "running",
+        "paused",
+        "succeeded",
+        "partially_failed",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "public.shot_angle": {
+      "name": "shot_angle",
+      "schema": "public",
+      "values": [
+        "eye_level",
+        "high",
+        "low",
+        "birds_eye",
+        "dutch",
+        "over_shoulder",
+        "pov",
+        "profile"
+      ]
+    },
+    "public.shot_size": {
+      "name": "shot_size",
+      "schema": "public",
+      "values": [
+        "extreme_wide",
+        "wide",
+        "full",
+        "medium_full",
+        "medium",
+        "medium_close",
+        "close",
+        "extreme_close",
+        "insert"
+      ]
+    },
+    "public.shot_slot_role": {
+      "name": "shot_slot_role",
+      "schema": "public",
+      "values": [
+        "script",
+        "keyframe",
+        "motion",
+        "voice"
+      ]
+    },
+    "public.shot_status": {
+      "name": "shot_status",
+      "schema": "public",
+      "values": [
+        "draft",
+        "queued",
+        "rendering",
+        "ready",
+        "failed"
+      ]
+    },
+    "public.task_status": {
+      "name": "task_status",
+      "schema": "public",
+      "values": [
+        "queued",
+        "submitted",
+        "running",
+        "retrying",
+        "succeeded",
+        "failed",
+        "canceled",
+        "skipped"
+      ]
+    }
+  },
+  "schemas": {},
+  "sequences": {},
+  "roles": {},
+  "policies": {},
+  "views": {},
+  "_meta": {
+    "columns": {},
+    "schemas": {},
+    "tables": {}
+  }
+}

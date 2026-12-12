@@ -2,7 +2,7 @@ import { Global, HttpException, Module } from '@nestjs/common';
 import { setTimeout } from 'node:timers/promises';
 import { Queue } from 'bullmq';
 import { Redis } from 'ioredis';
-import { bootstrapSchema, createDb, createDbPool, LOCAL_TENANT_ID, PlanRepository } from '@ai-drama-studio/db';
+import { bootstrapSchema, createDb, createDbPool, LedgerRepository, LOCAL_TENANT_ID, PlanRepository } from '@ai-drama-studio/db';
 import type { Db, RepositoryScope } from '@ai-drama-studio/db';
 import { createStudioConfig, EXPORT_QUEUE, GENERATION_QUEUE, repositoryConnection } from '@ai-drama-studio/worker';
 import type { ExportDownloads, ExportWork, RunWork } from '@ai-drama-studio/worker';
@@ -74,8 +74,18 @@ export class Studio {
     }
     const scope = { tenantId, region: this.config.profile.region };
     const plan = new PlanRepository(this.db, scope);
-    if (tenantId === LOCAL_TENANT_ID && this.config.profile.mode === 'local') await plan.upsertLocalTenant();
-    else found(await plan.getTenant(), '租户');
+    if (tenantId === LOCAL_TENANT_ID && this.config.profile.mode === 'local') {
+      await plan.upsertLocalTenant();
+      await new LedgerRepository(this.db, scope).recordLedgerEntry({
+        idemKey: 'local:dev-grant',
+        kind: 'grant',
+        currency: this.config.profile.region === 'global' ? 'USD' : 'CNY',
+        computePoints: 10_000,
+        costMicros: 0n,
+      });
+    } else {
+      found(await plan.getTenant(), '租户');
+    }
     return scope;
   }
 

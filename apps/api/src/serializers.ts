@@ -21,8 +21,8 @@ export function wireShot(row: typeof shot.$inferSelect): Shot {
     durationSeconds: row.durationMs / 1000, primaryArtifactId };
 }
 
-export function wireEpisode({ id, productionId, title, targetDurationMs }: typeof episode.$inferSelect) {
-  return { id, productionId, title, targetDurationSeconds: targetDurationMs / 1000 };
+export function wireEpisode({ id, productionId, title, targetDurationMs, aspectRatio }: typeof episode.$inferSelect) {
+  return { id, productionId, title, targetDurationSeconds: targetDurationMs / 1000, aspectRatio };
 }
 
 export function wireGraph(graph: Graph) {

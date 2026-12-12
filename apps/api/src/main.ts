@@ -30,7 +30,10 @@ class HttpErrorFilter {
 const port = Number(process.env.API_PORT ?? 3000);
 if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('API_PORT 必须为有效端口号');
 
-const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter({ forceCloseConnections: true }));
+const app = await NestFactory.create<NestFastifyApplication>(
+  AppModule,
+  new FastifyAdapter({ forceCloseConnections: true, bodyLimit: 8 * 1024 * 1024 }),
+);
 app.setGlobalPrefix('api');
 app.useGlobalFilters(new HttpErrorFilter());
 app.enableShutdownHooks();

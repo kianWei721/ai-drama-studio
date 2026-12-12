@@ -1,16 +1,22 @@
 import { open } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { Body, Controller, Get, Inject, Module, Param, Patch, Req, Res, StreamableFile } from '@nestjs/common';
+import { Body, Controller, Get, Inject, Module, Param, Patch, Post, Req, Res, StreamableFile } from '@nestjs/common';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { StageRepository, blob } from '@ai-drama-studio/db';
+import { AssetRepository, StageRepository, blob } from '@ai-drama-studio/db';
 import { canonicalParamsSchema, engineRefSchema } from '@ai-drama-studio/contracts';
 import { detectBlobMediaType } from '@ai-drama-studio/adapters-region';
 import { liveScope } from '@ai-drama-studio/worker';
 import { wireNode } from '../../serializers.ts';
 import { apiError, found, parse, Studio } from '../../studio.module.ts';
+
+const uploadImageSchema = z.strictObject({
+  dataBase64: z.string().min(16).max(7_200_000),
+});
+const ALLOWED_UPLOAD_IMAGES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 const changesSchema = z.strictObject({
   canvasId: z.string().min(1), params: canonicalParamsSchema, engineRef: engineRefSchema.optional(), pinned: z.boolean().optional(),
@@ -56,6 +62,38 @@ class NodesController {
 @Controller('blobs')
 class BlobController {
   constructor(@Inject(Studio) private readonly studio: Studio) {}
+
+  @Post('upload')
+  async upload(@Req() request: FastifyRequest, @Body() body: unknown) {
+    const { dataBase64 } = parse(uploadImageSchema, body);
+    const scope = await this.studio.scope(request);
+    const stripped = dataBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/u, '').replace(/\s+/gu, '');
+    if (!/^[A-Za-z0-9+/]*={0,2}$/u.test(stripped) || stripped.length % 4 !== 0) {
+      apiError(400, 'invalid_base64', '参考图 Base64 编码无效');
+    }
+    const raw = Buffer.from(stripped, 'base64');
+    if (raw.byteLength === 0 || raw.byteLength > MAX_UPLOAD_BYTES) {
+      apiError(413, 'payload_too_large', '参考图大小必须在 1 字节至 5 MB 之间');
+    }
+    const mediaType = detectBlobMediaType(raw);
+    if (!ALLOWED_UPLOAD_IMAGES.has(mediaType)) {
+      apiError(400, 'unsupported_media_type', '仅支持 PNG、JPEG 或 WebP 格式参考图');
+    }
+    const stored = await this.studio.config.blobStore.put(raw);
+    const imported = await new AssetRepository(this.studio.db, scope).createImportedArtifact({
+      digest: stored.digest,
+      storageKey: stored.storageKey,
+      mediaKind: 'image',
+      mediaType,
+    });
+    return {
+      artifactId: imported.id,
+      digest: stored.digest,
+      mediaType,
+      bytes: stored.bytes,
+      url: '/api/blobs/' + stored.digest,
+    };
+  }
 
   @Get(':digest')
   async get(@Req() request: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply, @Param('digest') digest: string) {

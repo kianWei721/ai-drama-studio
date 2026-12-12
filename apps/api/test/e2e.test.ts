@@ -138,10 +138,71 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     assert.deepEqual(detail.shots, shots);
     assert.equal(detail.nodes.find(({ id }) => id === node.id)?.params.prompt, nodeInput.params.prompt);
 
+    const presetsRes = await json<{ presets: { id: string }[] }>('/director-presets');
+    assert.deepEqual(presetsRes.presets.map((p) => p.id), ['cinematic_close', 'lonely_wide', 'vintage_soft', 'cold_hard']);
+    const badUpload = await call('/blobs/upload', { dataBase64: Buffer.from('not-an-image').toString('base64') });
+    assert.equal(badUpload.status, 400);
+    const samplePng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const uploaded = await json<{ artifactId: string; digest: string; mediaType: string; url: string }>('/blobs/upload', {
+      dataBase64: samplePng,
+    });
+    assert.equal(uploaded.mediaType, 'image/png');
+    assert.match(uploaded.url, /^\/api\/blobs\/[0-9a-f]{64}$/);
+    const { character } = await json<{ character: { id: string } }>(path + '/characters', {
+      name: '阿明', description: '年轻船工，黑框眼镜，深蓝帆布外套',
+    });
+    const { variant } = await json<{ variant: { id: string } }>('/characters/' + character.id + '/variants', {
+      name: '雨夜常服', description: '淋湿的深蓝帆布外套', referenceArtifactIds: [uploaded.artifactId],
+    });
+    const { look } = await json<{ look: { id: string } }>(path + '/looks', {
+      name: '冷蓝雨夜', description: '写实电影感', palette: '冷蓝与暖黄路灯对比', lighting: '逆光湿润反光',
+    });
+    const assetsBundle = await json<{
+      characters: { id: string; variants: { id: string }[] }[];
+      looks: { id: string }[];
+      artifactUrls: Record<string, string>;
+    }>(path + '/assets');
+    assert.equal(assetsBundle.characters.length, 1);
+    assert.equal(assetsBundle.characters[0]?.variants[0]?.id, variant.id);
+    assert.equal(assetsBundle.looks[0]?.id, look.id);
+    assert.equal(assetsBundle.artifactUrls[uploaded.artifactId], uploaded.url);
+
+    const targetShot = shots.find(({ id }) => id === node.sourceShotId)!;
+    await json(nodeUrl, { ...nodeInput, pinned: true }, { method: 'PATCH' });
+    const patchedShot = await json<{ shot: unknown; nodes: CanvasNode[] }>('/shots/' + targetShot.id, {
+      storyboard: '暮色细雨中的渡口，阿明紧握信封望向旧船厂',
+    }, { method: 'PATCH' });
+    const updatedTargetShot = shotSchema.parse(patchedShot.shot);
+    assert.equal(updatedTargetShot.storyboard, '暮色细雨中的渡口，阿明紧握信封望向旧船厂');
+    const pinnedAfterEdit = patchedShot.nodes.find(({ id }) => id === node.id);
+    assert.equal(pinnedAfterEdit?.state.pinned, true);
+    assert.equal(pinnedAfterEdit?.state.dirty, true);
+    assert.equal(pinnedAfterEdit?.params.prompt, nodeInput.params.prompt);
+    await json(nodeUrl, { ...nodeInput, pinned: false }, { method: 'PATCH' });
+
+    const castRes = await json<{
+      referenceArtifactIds: string[];
+      engineSwitchedTo: string | null;
+      prompts: { image: string; video: string };
+      nodes: CanvasNode[];
+    }>('/shots/' + targetShot.id + '/cast', {
+      variantIds: [variant.id], lookId: look.id, presetId: 'cinematic_close',
+    });
+    assert.deepEqual(castRes.referenceArtifactIds, [uploaded.artifactId]);
+    assert.equal(castRes.engineSwitchedTo, 'cn.volc.seedream-5-5');
+    assert.match(castRes.prompts.image, /阿明/);
+    assert.match(castRes.prompts.image, /85mm/);
+    assert.match(castRes.prompts.video, /固定机位/);
+    const castKeyframe = castRes.nodes.find(({ id }) => id === node.id)!;
+    assert.deepEqual(castKeyframe.params.referenceArtifactIds, [uploaded.artifactId]);
+    assert.equal(castKeyframe.engineRef?.engineId, 'cn.volc.seedream-5-5');
+
     const selection = { canvasId: canvas.id, scopeNodeIds: [node.id] };
     const estimate = runEstimateSchema.parse(await json('/runs/estimate', selection));
-    assert.equal(estimate.totalPoints, 0);
+    assert.equal(estimate.totalPoints, 20);
     assert.equal(estimate.items[0]?.nodeId, node.id);
+    assert.equal(estimate.items[0]?.engineId, 'cn.volc.seedream-5-5');
+    assert.equal(estimate.items[0]?.referenceCount, 1);
     assert.equal((await call('/runs', { ...selection, scopeNodeIds: [], clientToken: randomUUID() })).status, 400);
     const clientToken = randomUUID();
     const submission = { ...selection, clientToken };
@@ -158,7 +219,7 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     const taskId = first.tasks[0]!.id;
     assert.equal((await db.select().from(run)).length, 1);
     assert.equal((await db.select().from(nodeTask)).length, 1);
-    assert.deepEqual((await db.select().from(ledger)).map(({ kind }) => kind), ['reserve']);
+    assert.deepEqual((await db.select().from(ledger).where(eq(ledger.taskId, taskId))).map(({ kind }) => kind), ['reserve']);
 
     const eventsResponse = await call('/runs/' + runId + '/events');
     assert.equal(eventsResponse.headers.get('content-type'), 'text/event-stream; charset=utf-8');
@@ -188,11 +249,11 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     const other = await new PlanRepository(db, { tenantId: '01J00000000000000000000002', region: 'cn' }).createTenant('隔离测试');
     const otherHeaders = { 'x-tenant-id': other.tenantId };
     assert.equal((await call(path, undefined, { headers: otherHeaders })).status, 404);
+    assert.equal((await call(path + '/assets', undefined, { headers: otherHeaders })).status, 404);
     assert.equal((await call('/runs/' + runId + '/events', undefined, { headers: otherHeaders })).status, 404);
     assert.equal((await call('/blobs/' + completed.blobDigest, undefined, { headers: otherHeaders })).status, 404);
-    const original = shots.find(({ id }) => id === node.sourceShotId)!;
-    const primary = await json<{ shot: unknown }>('/shots/' + original.id + '/primary', { nodeId: node.id, artifactId: completed.artifactId });
-    assert.deepEqual(shotSchema.parse(primary.shot), { ...original, primaryArtifactId: completed.artifactId });
+    const primary = await json<{ shot: unknown }>('/shots/' + updatedTargetShot.id + '/primary', { nodeId: node.id, artifactId: completed.artifactId });
+    assert.deepEqual(shotSchema.parse(primary.shot), { ...updatedTargetShot, primaryArtifactId: completed.artifactId });
     const exportRequest = await json<{ exportJob: unknown }>(path + '/export', {
       episodeId: episode.id, mode: 'animatic', format: 'mp4_bundle',
     });

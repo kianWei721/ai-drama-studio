@@ -1,5 +1,5 @@
 import { Inject, Injectable, Module } from '@nestjs/common';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or } from 'drizzle-orm';
 import { StageRepository, artifact } from '@ai-drama-studio/db';
 import type { Db, RepositoryScope } from '@ai-drama-studio/db';
 import { runEstimateSchema } from '@ai-drama-studio/contracts';
@@ -21,8 +21,8 @@ export class Estimates {
     const references = [...new Set(selected.flatMap(({ params }) => params.referenceArtifactIds ?? []))];
     if (references.length) {
       const rows = await db.select({ id: artifact.id }).from(artifact).where(and(liveScope(artifact, scope),
-        eq(artifact.canvasId, canvasId), eq(artifact.mediaKind, 'image'), inArray(artifact.id, references)));
-      if (rows.length !== references.length) apiError(400, 'invalid_reference', '参考图必须属于当前画布');
+        or(eq(artifact.canvasId, canvasId), isNull(artifact.canvasId)), eq(artifact.mediaKind, 'image'), inArray(artifact.id, references)));
+      if (rows.length !== references.length) apiError(400, 'invalid_reference', '参考图必须属于当前画布或项目资产库');
     }
     const items = selected.map((node) => {
       const capability = node.engineRef && capabilities.get(node.engineRef.engineId);

@@ -38,7 +38,11 @@ export class PlanRepository extends ScopedRepository {
     return row;
   }
 
-  async createEpisode(input: Pick<typeof episode.$inferInsert, 'productionId' | 'title' | 'position' | 'targetDurationMs'>) {
+  async createEpisode(
+    input: Pick<typeof episode.$inferInsert, 'productionId' | 'title' | 'position' | 'targetDurationMs'> & {
+      aspectRatio?: string;
+    },
+  ) {
     const [row] = await this.db.insert(episode).values({ ...input, ...this.scope }).returning();
     return required(row, '剧集');
   }
@@ -58,6 +62,21 @@ export class PlanRepository extends ScopedRepository {
     return this.db.insert(shot).values(shots.map(({ durationSeconds, ...fields }) => ({
       ...fields, ...this.scope, episodeId, durationMs: fields.durationMs ?? durationSeconds! * 1_000,
     }))).returning();
+  }
+
+  async getShot(id: string) {
+    const [row] = await this.db.select().from(shot)
+      .where(and(scoped(shot, this.scope), eq(shot.id, id)));
+    return row;
+  }
+
+  async updateShot(
+    id: string,
+    input: Partial<Pick<typeof shot.$inferInsert, 'title' | 'script' | 'storyboard' | 'dialogue' | 'shotSize' | 'shotAngle' | 'durationMs'>>,
+  ) {
+    const [row] = await this.db.update(shot).set(input)
+      .where(and(scoped(shot, this.scope), eq(shot.id, id))).returning();
+    return row;
   }
 
   listShots(episodeId: string) {
