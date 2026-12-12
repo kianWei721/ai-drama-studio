@@ -42,13 +42,15 @@ S3 协议 BlobStore：CN 用 OSS/TOS，Global 用 Cloudflare R2     packages/ada
 
 ## 仓库状态
 
-当前为 **立项与架构文档基线（v0.1）**。代码目录 `apps/`、`packages/` 按 `docs/04` 的里程碑逐步落地；当前仓库只包含文档与仓库级配置。
+当前为 **立项与架构文档 + Monorepo 工程骨架基线（v0.1）**：已完成权威文档 `docs/01~04`、`apps/`（`web`、`api`、`worker`）、`packages/`（`contracts`、`domain`、`adapters-engine`、`adapters-region`、`db`）与 `deploy/profiles/` 双区配置骨架，并已通过 `typecheck`、`test` 与 `build` 门禁。
 
-## 本地验证（文档基线）
+## 本地验证（Windows PowerShell 5.1）
 
 ```powershell
-# UTF-8 有效性
-node -e "const fs=require('fs');const files=['README.md','AGENTS.md','docs/01-PRODUCT-CHARTER.md','docs/02-ARCHITECTURE-CN-FIRST.md','docs/03-DOMAIN-AND-CONTRACTS.md','docs/04-MVP-ROADMAP-AND-COMPLIANCE.md'];for(const f of files){new TextDecoder('utf-8',{fatal:true}).decode(fs.readFileSync(f));console.log('OK',f);}"
+npm.cmd install
+npm.cmd run typecheck
+npm.cmd run test
+npm.cmd run build
 ```
 
 禁用词扫描命令与预期见 `AGENTS.md` §6 与 `docs/03` §3.2。

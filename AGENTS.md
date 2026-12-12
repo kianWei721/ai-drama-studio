@@ -31,7 +31,7 @@ packages/
 docs/                  01~04 权威文档
 ```
 
-当前阶段仓库只包含文档与仓库级配置；`apps/`、`packages/` 按 `docs/04` 里程碑创建，禁止提前创建空壳目录。
+当前仓库已落地 `docs/01~04`、`apps/`、`packages/` 与 `deploy/profiles/` 工程骨架；新增模块须先对齐 `docs/03` 契约并通过 `npm.cmd run typecheck` / `npm.cmd run test` / `npm.cmd run build`。
 
 ## 3. 命名铁律（违反即打回）
 
