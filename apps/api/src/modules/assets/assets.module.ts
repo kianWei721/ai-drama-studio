@@ -1,6 +1,8 @@
 import { Body, Controller, Delete, Get, Inject, Module, Param, Patch, Post, Req } from '@nestjs/common';
 import type { FastifyRequest } from 'fastify';
-import { AssetRepository, PlanRepository } from '@ai-drama-studio/db';
+import { and, eq } from 'drizzle-orm';
+import { liveScope } from '@ai-drama-studio/worker';
+import { AssetRepository, PlanRepository, character } from '@ai-drama-studio/db';
 import {
   createCharacterRequestSchema,
   createCharacterVariantRequestSchema,
@@ -199,7 +201,12 @@ class CharactersController {
   @Delete(':id')
   async remove(@Req() request: FastifyRequest, @Param('id') id: string) {
     const scope = await this.studio.scope(request);
-    found(await new AssetRepository(this.studio.db, scope).deleteCharacter(id), '角色');
+    await this.studio.transaction(async db => {
+      await db.select({ id: character.id }).from(character).where(and(liveScope(character, scope), eq(character.id, id))).for('update');
+      const repo = new AssetRepository(db, scope);
+      if ((await repo.findShotIdsUsingCharacter(id)).length) apiError(409, 'asset_in_use', '角色已绑定镜头，请先解除绑定');
+      found(await repo.deleteCharacter(id), '角色');
+    });
     return { deleted: true, id };
   }
 

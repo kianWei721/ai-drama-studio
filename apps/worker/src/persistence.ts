@@ -6,8 +6,10 @@ import {
 } from '@ai-drama-studio/db';
 import type { Db, RepositoryScope } from '@ai-drama-studio/db';
 import { blobDigest } from '@ai-drama-studio/adapters-region';
-import { runProgressEventSchema } from '@ai-drama-studio/contracts';
-import type { RunProgressEvent } from '@ai-drama-studio/contracts';
+import {
+  ASPECT_RATIOS, runProgressEventSchema, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES,
+} from '@ai-drama-studio/contracts';
+import type { AspectRatio, RunProgressEvent, RunStatus, TaskStatus } from '@ai-drama-studio/contracts';
 import type { Redis } from 'ioredis';
 import { createQueueHandlers } from './handlers.ts';
 import type { ExportJob, GenerationJob } from './handlers.ts';
@@ -21,8 +23,11 @@ export function liveScope(
   return and(eq(table.tenantId, scope.tenantId), eq(table.region, scope.region), isNull(table.deletedAt));
 }
 
-export function isTaskComplete(status: string) {
-  return ['succeeded', 'failed', 'skipped', 'canceled'].includes(status);
+const TERMINAL_TASK_SET = new Set<string>(TERMINAL_TASK_STATUSES);
+const TERMINAL_RUN_SET = new Set<string>(TERMINAL_RUN_STATUSES);
+
+export function isTaskComplete(status: string): status is TaskStatus {
+  return TERMINAL_TASK_SET.has(status);
 }
 
 export function repositoryConnection(tx: Parameters<Parameters<Db['transaction']>[0]>[0]): Db {
@@ -30,8 +35,8 @@ export function repositoryConnection(tx: Parameters<Parameters<Db['transaction']
   return tx as unknown as Db;
 }
 
-export function isRunComplete(status: string) {
-  return ['succeeded', 'failed', 'partially_failed', 'cancelled'].includes(status);
+export function isRunComplete(status: string): status is RunStatus {
+  return TERMINAL_RUN_SET.has(status);
 }
 
 export function taskEvent(task: typeof nodeTask.$inferSelect, output?: typeof artifact.$inferSelect, errorMessage?: string) {
@@ -56,17 +61,68 @@ export function createPersistentHandlers(options: {
   const { ports, blobStore } = config;
   const handlers = createQueueHandlers(ports, { blobStore, sharedEditorialSource: true, ...(watermarkFontPath && { watermarkFontPath }) });
   const tokens = createRedisRunTokenStore(redis);
-  const publish = (event: RunProgressEvent) => redis.publish(runChannel(event.runId), JSON.stringify(event));
+  async function publish(event: RunProgressEvent) {
+    // 事务提交后再缓存错误、通知客户端，Redis 故障不影响结算。
+    try {
+      if (event.taskId && event.errorMessage) {
+        await redis.set('studio:task-error:' + event.taskId, event.errorMessage, 'EX', 86400);
+      }
+      await redis.publish(runChannel(event.runId), JSON.stringify(event));
+    } catch {
+      console.warn('任务进度通知失败', event.runId);
+    }
+  }
 
-  async function execute(work: RunWork, task: typeof nodeTask.$inferSelect, frozen: typeof run.$inferSelect['planJson'][number]) {
+  async function skipDownstreamTask(work: RunWork, task: typeof nodeTask.$inferSelect, reason: string) {
+    const { scope } = work;
+    const event = await db.transaction(async (tx) => {
+      await tx.select({ id: tenant.tenantId }).from(tenant).where(liveScope(tenant, scope)).for('update');
+      const transactionalDb = repositoryConnection(tx);
+      const tasks = new ExecutionRepository(transactionalDb, scope, tokens);
+      const billing = new LedgerRepository(transactionalDb, scope);
+      const saved = await tasks.getTask(task.id);
+      if (!saved) return null;
+      if (isTaskComplete(saved.status)) {
+        const [output] = await tx.select().from(artifact).where(and(liveScope(artifact, scope), eq(artifact.taskId, saved.id)));
+        return taskEvent(saved, output);
+      }
+      const updated = await tasks.updateTaskStatus(saved.id, { status: 'skipped' });
+      const [reserve] = await tx.select().from(ledger).where(and(
+        liveScope(ledger, scope), eq(ledger.taskId, saved.id), eq(ledger.kind, 'reserve'),
+      ));
+      if (reserve) {
+        await billing.recordLedgerEntry({
+          kind: 'refund', taskId: saved.id, idemKey: hashKey({ taskId: saved.id, kind: 'refund' }),
+          currency: reserve.currency, costMicros: 0n, computePoints: -reserve.computePoints,
+        });
+      }
+      return taskEvent(updated, undefined, reason);
+    });
+    if (event) await publish(event);
+  }
+
+  async function execute(work: RunWork, task: typeof nodeTask.$inferSelect, frozen: typeof run.$inferSelect['planJson'][number]): Promise<TaskStatus> {
     const { scope } = work;
     const repository = new ExecutionRepository(db, scope, tokens);
-    if (isTaskComplete(task.status)) {
-      const [output] = await db.select().from(artifact).where(and(liveScope(artifact, scope), eq(artifact.taskId, task.id)));
-      await publish(taskEvent(task, output));
-      return;
+    // 每个任务开始前重读最新状态，若在排队期间已被取消或已结束，直接跳过而不抛错。
+    const liveTask = await repository.getTask(task.id);
+    if (!liveTask) return 'failed';
+    if (isTaskComplete(liveTask.status)) {
+      const [output] = await db.select().from(artifact).where(and(liveScope(artifact, scope), eq(artifact.taskId, liveTask.id)));
+      await publish(taskEvent(liveTask, output));
+      return liveTask.status;
     }
-    await publish(taskEvent(await repository.updateTaskStatus(task.id, { status: 'running', progress: 1 })));
+    try {
+      await publish(taskEvent(await repository.updateTaskStatus(liveTask.id, { status: 'running', progress: 1 })));
+    } catch (error) {
+      // 若与取消接口并发竞争，重读最新终态并跳过。
+      const latest = await repository.getTask(liveTask.id);
+      if (latest && isTaskComplete(latest.status)) {
+        await publish(taskEvent(latest));
+        return latest.status;
+      }
+      throw error;
+    }
     let generated: Awaited<ReturnType<typeof handlers.generation>> | undefined;
     const upstreamRevs: Record<string, number> = {};
     let errorMessage: string | undefined;
@@ -148,11 +204,11 @@ export function createPersistentHandlers(options: {
           kind: 'refund', taskId: task.id, idemKey: hashKey({ taskId: task.id, kind: 'refund' }),
           currency: reserve.currency, costMicros: 0n, computePoints: -reserve.computePoints,
         });
-        if (errorMessage) await redis.set('studio:task-error:' + task.id, errorMessage.slice(0, 500), 'EX', 86400);
       }
       return taskEvent((await tasks.getTask(task.id))!, output, errorMessage);
     });
     await publish(result);
+    return result.status as TaskStatus;
   }
 
   return {
@@ -163,13 +219,26 @@ export function createPersistentHandlers(options: {
       const graph = await new StageRepository(db, scope).getCanvas(scope.canvasId);
       if (!saved || graph?.canvas.productionId !== scope.productionId) throw new Error('执行或所属画布不存在');
       const pending = await db.select().from(nodeTask).where(and(liveScope(nodeTask, scope), eq(nodeTask.runId, runId)));
+      const batchNodeIds = new Set(pending.map((item) => item.nodeId));
+      const failedOrSkippedNodes = new Set<string>();
       while (pending.length) {
         const index = pending.findIndex((task) => !graph.bindings.some(({ sourceNodeId, targetNodeId }) =>
           targetNodeId === task.nodeId && pending.some((candidate) => candidate.nodeId === sourceNodeId)));
         if (index < 0) throw new Error('执行范围包含循环依赖');
         const [task] = pending.splice(index, 1);
-        const frozen = saved.planJson.find(({ nodeId }) => nodeId === task!.nodeId);
-        if (frozen) await execute(work, task!, frozen);
+        if (!task) continue;
+        const upstreamFailed = graph.bindings.some(({ sourceNodeId, targetNodeId }) =>
+          targetNodeId === task.nodeId && batchNodeIds.has(sourceNodeId) && failedOrSkippedNodes.has(sourceNodeId));
+        if (upstreamFailed) {
+          await skipDownstreamTask(work, task, '同批次上游节点未成功，已跳过本节点并全额退款');
+          failedOrSkippedNodes.add(task.nodeId);
+          continue;
+        }
+        const frozen = saved.planJson.find(({ nodeId }) => nodeId === task.nodeId);
+        if (frozen) {
+          const finalStatus = await execute(work, task, frozen);
+          if (finalStatus !== 'succeeded') failedOrSkippedNodes.add(task.nodeId);
+        }
       }
       const [latest] = await db.select().from(run).where(and(liveScope(run, scope), eq(run.id, runId)));
       if (latest && isRunComplete(latest.status)) await publish(completedEvent(latest));
@@ -196,7 +265,6 @@ export function createPersistentHandlers(options: {
               currency: reserve.currency, costMicros: 0n, computePoints: -reserve.computePoints,
             });
           }
-          await redis.set('studio:task-error:' + item.id, reason, 'EX', 86400);
           events.push(taskEvent(updated, undefined, reason));
         }
         const [latest] = await tx.select().from(run).where(and(liveScope(run, scope), eq(run.id, runId)));
@@ -238,9 +306,14 @@ export function createPersistentHandlers(options: {
           durationSeconds: shot.durationMs / 1000, storageKey, mediaKind: output?.mediaKind === 'video' ? 'video' : 'image',
         });
       }
+      const aspectRatio: AspectRatio = (ASPECT_RATIOS as readonly string[]).includes(episode.aspectRatio)
+        ? (episode.aspectRatio as AspectRatio)
+        : '16:9';
       let bundle: Awaited<ReturnType<typeof handlers.export>>;
       try {
-        bundle = await handlers.export({ scope, mode, clips, format: 'mp4_bundle', idemKey: exportId, projectTitle: production.title });
+        bundle = await handlers.export({
+          scope, mode, clips, format: 'mp4_bundle', idemKey: exportId, projectTitle: production.title, aspectRatio,
+        });
       } catch (error) {
         console.error('FFmpeg 导出失败', error instanceof Error ? error.name : '未知异常');
         throw new Error('导出文件生成失败，请检查素材和 FFmpeg 配置');

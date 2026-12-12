@@ -221,10 +221,27 @@ export const runEstimateItemSchema = z.strictObject({
 });
 export type RunEstimateItem = z.infer<typeof runEstimateItemSchema>;
 
+export const TERMINAL_RUN_STATUSES = ['succeeded', 'partially_failed', 'failed', 'cancelled'] as const;
+export const TERMINAL_TASK_STATUSES = ['succeeded', 'failed', 'canceled', 'skipped'] as const;
+export const MEMBERSHIP_ROLES = ['owner', 'editor', 'reviewer'] as const;
+export const membershipRoleSchema = z.enum(MEMBERSHIP_ROLES);
+export type MembershipRole = z.infer<typeof membershipRoleSchema>;
+
+export const ASPECT_RATIOS = ['1:1', '4:3', '3:4', '16:9', '9:16'] as const;
+export type AspectRatio = (typeof ASPECT_RATIOS)[number];
+export const ASPECT_RATIO_DIMENSIONS: Readonly<Record<AspectRatio, { readonly width: number; readonly height: number }>> = {
+  '16:9': { width: 1280, height: 720 },
+  '9:16': { width: 720, height: 1280 },
+  '1:1': { width: 720, height: 720 },
+  '4:3': { width: 960, height: 720 },
+  '3:4': { width: 720, height: 960 },
+};
+
 export const runEstimateSchema = z.strictObject({
   currency: currencySchema,
   totalPoints: z.int().nonnegative(),
   totalCostMicros: microsSchema,
+  quoteDigest: z.string().regex(/^[0-9a-f]{64}$/),
   items: z.array(runEstimateItemSchema),
 });
 export type RunEstimate = z.infer<typeof runEstimateSchema>;
@@ -233,6 +250,7 @@ export const createRunRequestSchema = z.strictObject({
   canvasId: idSchema,
   scopeNodeIds: z.array(idSchema).min(1).max(200),
   clientToken: z.string().trim().min(8).max(128),
+  quoteDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 export type CreateRunRequest = z.infer<typeof createRunRequestSchema>;
 
@@ -353,3 +371,26 @@ export const bindShotCastRequestSchema = z.strictObject({
   presetId: directorPresetIdSchema.nullable().optional(),
 });
 export type BindShotCastRequest = z.infer<typeof bindShotCastRequestSchema>;
+
+export const SHOT_CAST_ITEM_KINDS = ['character_variant', 'prop'] as const;
+export type ShotCastItemKind = (typeof SHOT_CAST_ITEM_KINDS)[number];
+
+export const registerRequestSchema = z.strictObject({
+  email: z.string().trim().email().max(254),
+  password: z.string().min(8).max(128),
+  displayName: z.string().trim().min(1).max(120),
+  tenantName: z.string().trim().min(1).max(200).optional(),
+});
+export type RegisterRequest = z.infer<typeof registerRequestSchema>;
+
+export const loginRequestSchema = z.strictObject({
+  email: z.string().trim().email().max(254),
+  password: z.string().min(1).max(128),
+});
+export type LoginRequest = z.infer<typeof loginRequestSchema>;
+
+export const devTopupRequestSchema = z.strictObject({
+  computePoints: z.int().min(1).max(100_000),
+  idemKey: z.string().trim().min(4).max(128),
+});
+export type DevTopupRequest = z.infer<typeof devTopupRequestSchema>;

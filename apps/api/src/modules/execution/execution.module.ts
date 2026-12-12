@@ -1,10 +1,10 @@
 import { PassThrough } from 'node:stream';
 import { Body, Controller, Get, Inject, Module, Param, Post, Req, Res, StreamableFile } from '@nestjs/common';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { ExecutionRepository, artifact, canvas, createRedisRunTokenStore, nodeTask, run, tenant } from '@ai-drama-studio/db';
-import { createRunRequestSchema, exportJobSchema, runProgressEventSchema } from '@ai-drama-studio/contracts';
+import { TERMINAL_RUN_STATUSES, createRunRequestSchema, exportJobSchema, runProgressEventSchema } from '@ai-drama-studio/contracts';
 import type { RunProgressEvent } from '@ai-drama-studio/contracts';
 import { completedEvent, hashKey, isRunComplete, isTaskComplete, liveScope, runChannel, taskEvent } from '@ai-drama-studio/worker';
 import type { ExportWork } from '@ai-drama-studio/worker';
@@ -35,6 +35,7 @@ class RunController {
     if (request.headers['idempotency-key'] !== undefined && request.headers['idempotency-key'] !== digest) {
       apiError(400, 'invalid_idempotency_key', '请求幂等头与请求内容不一致');
     }
+    if (!input.quoteDigest) apiError(400, 'quote_changed', '请先获取报价');
     const receiptKey = 'studio:run-receipt:' + hashKey({ ...scope, clientToken });
     const { run: saved, tasks, productionId } = await this.studio.transaction(async (db) => {
       // 按租户、画布顺序加锁，与冻结和结算共用锁顺序。
@@ -52,7 +53,19 @@ class RunController {
         }
       }
       const { estimate, selected, graph } = await this.estimates.prepare(db, scope, canvasId, scopeNodeIds);
-      const runScopeDigest = hashKey(scopeNodeIds);
+      if (estimate.quoteDigest !== input.quoteDigest) apiError(409, 'quote_changed', '报价已变化，请重新确认');
+      // 同租户相同范围的并发提交复用活动任务。终态后新令牌允许重试失败或取消的节点。
+      const [active] = await db.select().from(run).where(and(liveScope(run, scope),
+        notInArray(run.status, [...TERMINAL_RUN_STATUSES]))).limit(1);
+      if (active) {
+        if (active.canvasId !== canvasId || hashKey(active.scopeJson) !== hashKey(scopeNodeIds)
+          || active.planJson.some(p => selected.find(n => n.id === p.nodeId)?.state.rev !== p.rev)) {
+          apiError(409, 'run_active', '当前工作区已有运行中的任务');
+        }
+        const tasks = await db.select().from(nodeTask).where(and(liveScope(nodeTask, scope), eq(nodeTask.runId, active.id)));
+        return { run: active, tasks, productionId };
+      }
+      const runScopeDigest = hashKey({ scopeNodeIds, clientToken });
       const rows = estimate.items.map((item) => {
         const node = selected.find(({ id }) => id === item.nodeId)!;
         const params = Object.fromEntries(Object.entries(node.params).sort(([a], [b]) => a.localeCompare(b)));
@@ -70,12 +83,6 @@ class RunController {
           },
         };
       });
-      const active = await db.select({ nodeId: nodeTask.nodeId, idemKey: nodeTask.idemKey }).from(nodeTask)
-        .where(and(liveScope(nodeTask, scope), eq(nodeTask.canvasId, canvasId), inArray(nodeTask.nodeId, scopeNodeIds),
-          inArray(nodeTask.status, ['queued', 'submitted', 'running', 'retrying'])));
-      if (active.some((task) => rows.find(({ nodeId }) => nodeId === task.nodeId)?.idemKey !== task.idemKey)) {
-        apiError(409, 'node_busy', '执行范围包含其他任务正在处理的节点');
-      }
       const repository = new ExecutionRepository(db, scope, createRedisRunTokenStore(this.studio.redis));
       try {
         return { ...await repository.createRun({ ...input, scopeNodeIds, tasks: rows }), productionId };
@@ -88,19 +95,23 @@ class RunController {
     // 必须先提交数据库，再保存回执和投队列。相同请求可补投相同作业。
     await this.studio.redis.set(receiptKey, JSON.stringify({ digest, runId: saved.id }), 'EX', 600);
     if (!isRunComplete(saved.status)) {
-      const job = await this.studio.generation.add('generation', {
+      await this.studio.generation.add('generation', {
         scope: { ...scope, productionId, canvasId }, runId: saved.id,
       }, { jobId: saved.id, attempts: 3, backoff: { type: 'exponential', delay: 1000 } });
-      if (await job.isFailed()) {
-        try {
-          await job.retry('failed', { resetAttemptsMade: true, resetAttemptsStarted: true });
-        } catch (error) {
-          if (await job.isFailed()) throw error;
-        }
-      }
     }
     return { run: { id: saved.id, status: saved.status }, tasks: tasks.map(({ id, nodeId, status, progress }) =>
       ({ id, nodeId, status, progress })) };
+  }
+
+  @Post(':runId/cancel')
+  async cancel(@Req() request: FastifyRequest, @Param('runId') runId: string) {
+    const scope = await this.studio.scope(request);
+    const repo = new ExecutionRepository(this.studio.db, scope, createRedisRunTokenStore(this.studio.redis));
+    const result = found(await repo.cancelQueuedTasks(runId, taskId => hashKey({ taskId, kind: 'refund' })), '执行');
+    const events = result.canceledTasks.map(task => taskEvent(task));
+    if (isRunComplete(result.run.status)) events.push(completedEvent(result.run));
+    await Promise.allSettled(events.map(event => this.studio.redis.publish(runChannel(runId), JSON.stringify(event))));
+    return { run: { id: runId, status: result.run.status }, canceledCount: result.canceledTasks.length };
   }
 
   @Get(':runId/events')

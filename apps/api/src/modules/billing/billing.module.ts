@@ -1,11 +1,12 @@
-import { Inject, Injectable, Module } from '@nestjs/common';
+import { Body, Controller, Get, Post, Req, Inject, Injectable, Module } from '@nestjs/common';
 import { and, eq, inArray, isNull, or } from 'drizzle-orm';
-import { StageRepository, artifact } from '@ai-drama-studio/db';
+import type { FastifyRequest } from "fastify";
+import { LedgerRepository, StageRepository, artifact } from '@ai-drama-studio/db';
 import type { Db, RepositoryScope } from '@ai-drama-studio/db';
-import { runEstimateSchema } from '@ai-drama-studio/contracts';
+import { devTopupRequestSchema, runEstimateSchema } from '@ai-drama-studio/contracts';
 import { estimateShotCost } from '@ai-drama-studio/domain';
-import { MOTION_ENGINE, liveScope } from '@ai-drama-studio/worker';
-import { apiError, found, Studio } from '../../studio.module.ts';
+import { MOTION_ENGINE, hashKey, liveScope } from '@ai-drama-studio/worker';
+import { apiError, parse, found, Studio } from '../../studio.module.ts';
 
 @Injectable()
 export class Estimates {
@@ -17,7 +18,7 @@ export class Estimates {
     if (selection.size !== scopeNodeIds.length) apiError(400, 'duplicate_scope', '执行范围包含重复节点');
     const byId = new Map(graph.nodes.map((node) => [node.id, node]));
     const capabilities = new Map(this.studio.config.ports.vendorAdapterRegistry.list().map((entry) => [entry.engineId, entry]));
-    const selected = scopeNodeIds.map((id) => found(byId.get(id), '范围节点'));
+    const selected = [...scopeNodeIds].sort().map((id) => found(byId.get(id), '范围节点'));
     const references = [...new Set(selected.flatMap(({ params }) => params.referenceArtifactIds ?? []))];
     if (references.length) {
       const rows = await db.select({ id: artifact.id }).from(artifact).where(and(liveScope(artifact, scope),
@@ -40,6 +41,8 @@ export class Estimates {
       return { nodeId: node.id, engineId: capability.engineId, referenceCount, ...price };
     });
     const estimate = runEstimateSchema.parse({
+      quoteDigest: hashKey({ scope, canvasId, items, revisions: selected.map(n => [n.id, n.state.rev, n.params,
+        graph.bindings.filter(b => b.targetNodeId === n.id).map(b => [b.sourceNodeId, byId.get(b.sourceNodeId)?.state.rev]).sort()]) }),
       currency: items[0]?.currency ?? 'CNY', items,
       totalPoints: items.reduce((total, row) => total + row.computePoints, 0),
       totalCostMicros: items.reduce((total, row) => total + row.costMicros, 0),
@@ -48,5 +51,32 @@ export class Estimates {
   }
 }
 
-@Module({ providers: [Estimates], exports: [Estimates] })
+@Controller('billing')
+class BillingController {
+  constructor(@Inject(Studio) private readonly studio: Studio) {}
+
+  @Get('balance')
+  async balance(@Req() request: FastifyRequest) {
+    return new LedgerRepository(this.studio.db, await this.studio.scope(request)).getBalanceSummary();
+  }
+
+  @Get('ledger')
+  async ledger(@Req() request: FastifyRequest) {
+    const repo = new LedgerRepository(this.studio.db, await this.studio.scope(request));
+    return { entries: await repo.listPublicEntries(), ...await repo.getBalanceSummary() };
+  }
+
+  @Post('dev-topup')
+  async topup(@Req() request: FastifyRequest, @Body() body: unknown) {
+    if (!this.studio.localBypassAllowed) apiError(404, 'not_found', '接口不存在');
+    const input = parse(devTopupRequestSchema, body);
+    const repo = new LedgerRepository(this.studio.db, await this.studio.scope(request));
+    const { currency } = await repo.getBalanceSummary();
+    await repo.recordLedgerEntry({ kind: 'grant', computePoints: input.computePoints, costMicros: 0n,
+      idemKey: hashKey({ topup: input.idemKey }), currency });
+    return repo.getBalanceSummary();
+  }
+}
+
+@Module({ controllers: [BillingController], providers: [Estimates], exports: [Estimates] })
 export class BillingModule {}

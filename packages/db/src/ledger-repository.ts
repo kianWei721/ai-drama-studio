@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { CURRENCIES } from '@ai-drama-studio/contracts';
 import type { Currency } from '@ai-drama-studio/contracts';
 import type { DbTransaction } from './database.ts';
@@ -92,5 +92,53 @@ export class LedgerRepository extends ScopedRepository {
       await lockTenant(tx, this.scope);
       return appendLedgerEntry(tx, this.scope, input);
     });
+  }
+
+  async getBalanceSummary() {
+    const [summary] = await this.db.select({
+      currency: sql<string | null>`min(${ledger.currency})`,
+      balance: sql<string>`coalesce(sum(${ledger.computePoints}), 0)::text`,
+    }).from(ledger).where(scoped(ledger, this.scope));
+
+    const [frozenRow] = await this.db.select({
+      frozen: sql<string>`coalesce(sum(-${ledger.computePoints}), 0)::text`,
+    }).from(ledger).where(and(
+      scoped(ledger, this.scope),
+      eq(ledger.kind, 'reserve'),
+      sql`not exists (
+        select 1 from ledger l2
+        where l2.tenant_id = ${ledger.tenantId}
+          and l2.region = ${ledger.region}
+          and l2.task_id = ${ledger.taskId}
+          and l2.kind in ('settle', 'refund')
+      )`,
+    ));
+
+    const defaultCurrency: Currency = this.scope.region === 'global' ? 'USD' : 'CNY';
+    return {
+      currency: (summary?.currency as Currency | null) ?? defaultCurrency,
+      balance: Number(summary?.balance ?? '0'),
+      frozen: Number(frozenRow?.frozen ?? '0'),
+    };
+  }
+
+  async listPublicEntries(limit = 50) {
+    const capped = Math.max(1, Math.min(200, Math.trunc(limit)));
+    const rows = await this.db.select({
+      id: ledger.id,
+      kind: ledger.kind,
+      points: ledger.computePoints,
+      settledPoints: ledger.settledPoints,
+      currency: ledger.currency,
+      taskId: ledger.taskId,
+      createdAt: ledger.createdAt,
+    }).from(ledger)
+      .where(scoped(ledger, this.scope))
+      .orderBy(desc(ledger.createdAt))
+      .limit(capped);
+    return rows.map((row) => ({
+      ...row,
+      createdAt: row.createdAt.toISOString(),
+    }));
   }
 }

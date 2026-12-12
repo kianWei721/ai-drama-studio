@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ExecutionScope, MediaKind } from '@ai-drama-studio/contracts';
+import type { AspectRatio, ExecutionScope, MediaKind } from '@ai-drama-studio/contracts';
 import type { GeneratedOutput, GenerationRequest } from '@ai-drama-studio/adapters-engine';
 import { blobDigest, detectBlobMediaType } from '@ai-drama-studio/adapters-region';
 import type { BlobStore, ComplianceDecision, LabelOutput, RegionPorts } from '@ai-drama-studio/adapters-region';
@@ -14,6 +14,7 @@ export type ExportJob = {
   idemKey: string;
   projectTitle: string;
   mode: 'animatic' | 'render';
+  aspectRatio?: AspectRatio;
   clips: readonly (Omit<ExportClip, 'sourcePath' | 'hasAudio'> & { storageKey: string })[];
   format: 'mp4_bundle';
 };
@@ -80,6 +81,7 @@ export function createQueueHandlers(ports: RegionPorts, options: {
           clips,
           outputDir: directory,
           blobStore: options.blobStore,
+          ...(job.aspectRatio ? { aspectRatio: job.aspectRatio } : {}),
           ...(options.sharedEditorialSource && { sharedEditorialSource: true }),
           ...(options.watermarkFontPath ? { watermarkFontPath: options.watermarkFontPath } : {}),
         });

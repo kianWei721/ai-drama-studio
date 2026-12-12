@@ -13,12 +13,15 @@ import { promisify } from 'node:util';
 import { eq } from 'drizzle-orm';
 import { Redis } from 'ioredis';
 import {
-  createDb, createDbPool, LOCAL_TENANT_ID, PlanRepository, artifact, ledger, nodeState, nodeTask, run,
+  createDb, createDbPool, LOCAL_TENANT_ID, AuthRepository, artifact, ledger, nodeState, nodeTask, run,
 } from '@ai-drama-studio/db';
 import {
   engineCapabilitySchema, exportJobSchema, runEstimateSchema, runProgressEventSchema, shotSchema,
 } from '@ai-drama-studio/contracts';
-import { DEFAULT_DATABASE_URL, DEFAULT_REDIS_URL, hashKey, KEYFRAME_ENGINE } from '@ai-drama-studio/worker';
+import {
+  DEFAULT_DATABASE_URL, DEFAULT_REDIS_URL, hashKey, KEYFRAME_ENGINE, UnrecoverableError,
+  createPersistentHandlers, createStudioConfig, createWorkerRuntime,
+} from '@ai-drama-studio/worker';
 import type { RunProgressEvent } from '@ai-drama-studio/contracts';
 import type { CanvasNode } from '@ai-drama-studio/domain';
 
@@ -72,7 +75,7 @@ async function readEvents(response: Response) {
   }
 }
 
-test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { timeout: 110_000 }, async () => {
+test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { timeout: 110_000 }, async (t) => {
   const databaseUrl = process.env.TEST_DATABASE_URL ?? DEFAULT_DATABASE_URL;
   const redisUrl = process.env.TEST_REDIS_URL ?? DEFAULT_REDIS_URL;
   const admin = createDbPool(databaseUrl);
@@ -86,7 +89,7 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
   const env = {
     ...process.env, DATABASE_URL: url.href, REDIS_URL: redisUrl,
     BLOB_STORE_DIR: storage, BULLMQ_PREFIX: name, USE_MOCK_ENGINES: 'true', REGION: 'cn', APP_MODE: 'local',
-    API_HOST: '127.0.0.1', API_PORT: '0',
+    API_HOST: '127.0.0.1', API_PORT: '0', REGISTRATION_BONUS_POINTS: '500',
   };
   try {
     await admin.query('create database "' + name + '"');
@@ -116,6 +119,46 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       production: { id: string }; episode: { id: string }; canvas: { id: string };
     }>('/productions', { title: '渡口的信', targetDurationSeconds: 9, aspectRatio: '16:9' });
     const path = '/productions/' + production.id;
+    const credentials = { email: randomUUID() + '@example.test', password: randomUUID() };
+    const browser = { headers: { 'x-studio-client': 'web', origin: base } };
+    const registered = await call('/auth/register', { ...credentials, displayName: '审片测试' }, browser);
+    assert.ok(registered.ok, '注册测试用户失败');
+    const account = await registered.json() as { tenant: { id: string }; user: { id: string }; role: string };
+    const cookie = registered.headers.get('set-cookie') ?? '';
+    const otherHeaders = { cookie: cookie.split(';')[0]!, 'x-tenant-id': LOCAL_TENANT_ID, origin: base };
+
+    await t.test('已登录用户按会话隔离，跨站写入被拒，角色变更立即生效', async () => {
+      assert.match(cookie, /HttpOnly/i);
+      assert.match(cookie, /SameSite=Lax/i);
+      assert.equal(account.role, 'owner');
+      assert.ok(!('token' in account));
+      const me = await json<{ tenantId: string; balance: { balance: number } }>('/auth/me', undefined, { headers: otherHeaders });
+      assert.equal(me.tenantId, account.tenant.id);
+      assert.equal(me.balance.balance, 500);
+      assert.equal((await call(path, undefined, { headers: otherHeaders })).status, 404);
+      const input = { title: '独立租户', targetDurationSeconds: 9, aspectRatio: '9:16' };
+      const crossSite = { ...otherHeaders, origin: 'https://example.invalid' };
+      assert.equal((await call('/productions', input, { headers: crossSite })).status, 403);
+      const own = await json<{ production: { id: string } }>('/productions', input, { headers: otherHeaders });
+      const forged = { headers: { 'x-tenant-id': account.tenant.id } };
+      assert.equal((await call('/productions/' + own.production.id, undefined, forged)).status, 404);
+      await new AuthRepository(db, 'cn').addMembership(account.tenant.id, account.user.id, 'reviewer');
+      assert.equal((await call('/productions/' + own.production.id, undefined, { headers: otherHeaders })).status, 200);
+      for (const route of ['/productions', '/runs', '/billing/dev-topup']) {
+        assert.equal((await call(route, input, { headers: otherHeaders })).status, 403);
+      }
+      assert.equal((await call('/auth/login', { ...credentials, password: randomUUID() }, browser)).status, 401);
+      const login = await call('/auth/login', credentials, browser);
+      assert.ok(login.ok);
+      const session = { cookie: login.headers.get('set-cookie')!.split(';')[0]!, origin: base };
+      assert.equal((await json<{ role: string }>('/auth/me', undefined, { headers: session })).role, 'reviewer');
+      await json('/auth/logout', {}, { headers: session });
+      assert.equal((await call('/productions', undefined, { headers: session })).status, 401);
+      const script = await json<{ token: string }>('/auth/login', credentials);
+      const bearer = { headers: { authorization: 'Bearer ' + script.token } };
+      assert.equal((await json<{ tenantId: string }>('/auth/me', undefined, bearer)).tenantId, account.tenant.id);
+    });
+
     const split = await json<{ shots: unknown[]; nodes: CanvasNode[]; bindings: unknown[] }>(path + '/split', {
       storyText: '阿明在渡口捡到一封信。他跟着邮戳来到旧船厂。', targetDurationSeconds: 9,
     });
@@ -200,6 +243,7 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     // 验证绑定角色后编辑镜头文案不会抹掉已组装的角色/风格/预设提示词与参考图。
     const editedAfterCast = await json<{ shot: unknown; nodes: CanvasNode[] }>('/shots/' + targetShot.id, {
       dialogue: '阿明：这封信是谁寄来的？',
+      storyboard: '远处灯塔忽然熄灭，阿明低头看信',
     }, { method: 'PATCH' });
     const finalTargetShot = shotSchema.parse(editedAfterCast.shot);
     const keyframeAfterDialogue = editedAfterCast.nodes.find(({ id }) => id === node.id)!;
@@ -207,28 +251,113 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     assert.match(keyframeAfterDialogue.params.prompt ?? '', /阿明/);
     assert.match(keyframeAfterDialogue.params.prompt ?? '', /85mm/);
 
+    await t.test('镜头重拼保留角色预设和参考图，已绑定角色不可删除', async () => {
+      const { casts } = await json<{
+        casts: { shotId: string; variantIds: string[]; lookId: string | null; presetId: string | null }[];
+      }>(path);
+      const binding = casts.find((entry) => entry.shotId === targetShot.id);
+      assert.deepEqual(binding?.variantIds, [variant.id]);
+      assert.equal(binding?.lookId, look.id);
+      assert.equal(binding?.presetId, 'cinematic_close');
+      assert.match(keyframeAfterDialogue.params.prompt ?? '', /灯塔忽然熄灭/);
+      assert.match(keyframeAfterDialogue.params.prompt ?? '', /冷蓝/);
+      const blocked = await call('/characters/' + character.id, undefined, { method: 'DELETE' });
+      assert.equal(blocked.status, 409);
+      assert.equal((await blocked.json() as { code: string }).code, 'asset_in_use');
+    });
+
     const selection = { canvasId: canvas.id, scopeNodeIds: [node.id] };
-    const estimate = runEstimateSchema.parse(await json('/runs/estimate', selection));
+    type Receipt = { run: { id: string }; tasks: { id: string; nodeId: string }[] };
+    const otherNode = split.nodes.find((item) => item.slotRole === 'motion' && item.sourceShotId === targetShot.id)!;
+    const batch = { canvasId: canvas.id, scopeNodeIds: [otherNode.id, node.id] };
+    const quote = async (scope: typeof selection) => runEstimateSchema.parse(await json('/runs/estimate', scope));
+    const balance = () => json<{ balance: number; frozen: number }>('/billing/balance');
+    async function assertFullyRefunded(taskId: string) {
+      const entries = await db.select().from(ledger).where(eq(ledger.taskId, taskId));
+      assert.deepEqual(entries.map(({ kind }) => kind).sort(), ['refund', 'reserve']);
+      assert.equal(entries.reduce((sum, row) => sum + row.computePoints, 0), 0);
+      assert.equal((await db.select().from(artifact).where(eq(artifact.taskId, taskId))).length, 0);
+    }
+
+    await t.test('真实队列不可重试错误仅执行一次并在首次失败时全额退款', async () => {
+      const before = await balance();
+      const single = { canvasId: canvas.id, scopeNodeIds: [otherNode.id] };
+      const { quoteDigest } = await quote(single);
+      const work = await json<Receipt>('/runs', { ...single, quoteDigest, clientToken: randomUUID() });
+      const redis = new Redis(redisUrl, { maxRetriesPerRequest: 1 });
+      const handlers = createPersistentHandlers({ db, redis, config: createStudioConfig(env) });
+      let attempts = 0;
+      // 只替换执行步骤，保留真实队列失败监听器、事务与退款逻辑。
+      const runtime = createWorkerRuntime({
+        redisUrl, prefix: name,
+        handlers: {
+          ...handlers,
+          async generation() {
+            attempts++;
+            throw new UnrecoverableError('测试不可恢复异常');
+          },
+        },
+      });
+      try {
+        await runtime.ready();
+        const stream = await readEvents(await call('/runs/' + work.run.id + '/events'));
+        assert.equal(stream.at(-1)?.status, 'failed');
+      } finally {
+        await runtime.close();
+        redis.disconnect();
+      }
+      assert.equal(attempts, 1);
+      await assertFullyRefunded(work.tasks[0]!.id);
+      assert.deepEqual(await balance(), before);
+    });
+
+    await t.test('无 Worker 时并发取消同一批次只退一次并主动推送结束事件', async () => {
+      const before = await balance();
+      const { quoteDigest, totalPoints } = await quote(batch);
+      const work = await json<Receipt>('/runs', { ...batch, quoteDigest, clientToken: randomUUID() });
+      assert.equal(work.tasks.length, 2);
+      const held = await balance();
+      assert.equal(held.frozen, totalPoints);
+      assert.equal(held.balance, before.balance - totalPoints);
+      const route = '/runs/' + work.run.id;
+      const live = readEvents(await call(route + '/events'));
+      void live.catch(() => {});
+      const cancel = () => json(route + '/cancel', {});
+      await Promise.all([cancel(), cancel()]);
+      const stream = await live;
+      assert.equal(stream.at(-1)?.status, 'cancelled');
+      for (const task of work.tasks) {
+        assert.ok(stream.some((event) => event.taskId === task.id && event.status === 'canceled'));
+        await assertFullyRefunded(task.id);
+      }
+      assert.deepEqual(await balance(), before);
+    });
+
+    const previousRuns = await db.select().from(run);
+    const estimate = await quote(selection);
     assert.equal(estimate.totalPoints, 20);
     assert.equal(estimate.items[0]?.nodeId, node.id);
     assert.equal(estimate.items[0]?.engineId, 'cn.volc.seedream-5-5');
     assert.equal(estimate.items[0]?.referenceCount, 1);
     assert.equal((await call('/runs', { ...selection, scopeNodeIds: [], clientToken: randomUUID() })).status, 400);
     const clientToken = randomUUID();
-    const submission = { ...selection, clientToken };
+    assert.equal((await call('/runs', { ...selection, clientToken })).status, 400);
+    const submission = { ...selection, clientToken, quoteDigest: estimate.quoteDigest };
+    const changed = await call('/runs', { ...submission, quoteDigest: 'f'.repeat(64) });
+    assert.equal(changed.status, 409);
+    assert.equal((await changed.json() as { code: string }).code, 'quote_changed');
     const headers = { 'Idempotency-Key': hashKey({ canvasId: canvas.id, clientToken, scopeNodeIds: [node.id] }) };
-    const createRun = () => json<{ run: { id: string }; tasks: { id: string }[] }>('/runs', submission, { headers });
+    const createRun = () => json<Receipt>('/runs', submission, { headers });
     const first = await createRun();
     await createRun().then((response) => assert.deepEqual(response, first));
     await createRun().then((response) => assert.deepEqual(response, first));
     const replayed = await json<typeof first>('/runs', { ...submission, clientToken: randomUUID() });
     assert.deepEqual(replayed, first);
-    const otherNode = split.nodes.find(({ slotRole }) => slotRole === 'motion')!;
     assert.equal((await call('/runs', { ...submission, scopeNodeIds: [otherNode.id] })).status, 409);
     const runId = first.run.id;
     const taskId = first.tasks[0]!.id;
-    assert.equal((await db.select().from(run)).length, 1);
-    assert.equal((await db.select().from(nodeTask)).length, 1);
+    assert.equal((await db.select().from(run)).length, previousRuns.length + 1);
+    assert.equal((await db.select().from(nodeTask).where(eq(nodeTask.runId, runId))).length, 1);
     assert.deepEqual((await db.select().from(ledger).where(eq(ledger.taskId, taskId))).map(({ kind }) => kind), ['reserve']);
 
     const eventsResponse = await call('/runs/' + runId + '/events');
@@ -253,11 +382,22 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     assert.equal(state?.status, 'ready');
     assert.ok(state?.consumed);
 
+    await t.test('版本历史按画布与租户隔离，公开流水展示已结算点数并隐藏内部成本', async () => {
+      const route = '/nodes/' + node.id + '/artifacts';
+      assert.equal((await call(route)).status, 400);
+      const history = route + '?canvasId=' + canvas.id;
+      const { artifacts } = await json<{ artifacts: { id: string; rev: number }[] }>(history);
+      assert.equal(artifacts[0]?.id, completed.artifactId);
+      assert.equal(artifacts[0]?.rev, state.rev);
+      assert.equal((await call(history, undefined, { headers: otherHeaders })).status, 404);
+      const statement = await json<{ entries: { taskId: string; kind: string; settledPoints: number }[] }>('/billing/ledger');
+      assert.doesNotMatch(JSON.stringify(statement), /costMicros|cost_micros|idemKey/);
+      assert.equal(statement.entries.find((row) => row.taskId === taskId && row.kind === 'settle')?.settledPoints, 20);
+    });
+
     const image = await call('/blobs/' + completed.blobDigest, undefined, { headers: { 'x-tenant-id': LOCAL_TENANT_ID } });
     assert.equal(image.headers.get('content-type'), 'image/png');
     assert.ok((await image.arrayBuffer()).byteLength > 0);
-    const other = await new PlanRepository(db, { tenantId: '01J00000000000000000000002', region: 'cn' }).createTenant('隔离测试');
-    const otherHeaders = { 'x-tenant-id': other.tenantId };
     assert.equal((await call(path, undefined, { headers: otherHeaders })).status, 404);
     assert.equal((await call(path + '/assets', undefined, { headers: otherHeaders })).status, 404);
     assert.equal((await call('/runs/' + runId + '/events', undefined, { headers: otherHeaders })).status, 404);
@@ -300,12 +440,20 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     assert.equal((await partial.arrayBuffer()).byteLength, 16);
 
     await json(nodeUrl, { ...nodeInput, params: { prompt: '出售身份证号码' } }, { method: 'PATCH' });
-    const rejected = await json<typeof first>('/runs', { ...submission, clientToken: randomUUID() });
+    const beforeFailure = await balance();
+    const stale = await call('/runs', { ...submission, clientToken: randomUUID() });
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json() as { code: string }).code, 'quote_changed');
+    const rejected = await json<Receipt>('/runs', { ...batch, quoteDigest: (await quote(batch)).quoteDigest, clientToken: randomUUID() });
     const failure = await readEvents(await call('/runs/' + rejected.run.id + '/events'));
     assert.equal(failure.at(-1)?.status, 'failed');
-    const rejectedTaskId = rejected.tasks[0]!.id;
-    assert.deepEqual((await db.select().from(ledger).where(eq(ledger.taskId, rejectedTaskId))).map(({ kind }) => kind).sort(), ['refund', 'reserve']);
-    assert.equal((await db.select().from(artifact).where(eq(artifact.taskId, rejectedTaskId))).length, 0);
+    // 上游失败时，即使已有旧首帧也不能沿用旧图继续扣费。
+    for (const task of rejected.tasks) {
+      const expected = task.nodeId === node.id ? 'failed' : 'skipped';
+      assert.ok(failure.some((event) => event.taskId === task.id && event.status === expected));
+      await assertFullyRefunded(task.id);
+    }
+    assert.deepEqual(await balance(), beforeFailure);
   } finally {
     await Promise.all(children.map(async (child) => {
       if (child.exitCode === null && child.signalCode === null && child.pid !== undefined) {

@@ -1,3 +1,4 @@
+import { WorkspaceControls } from './workspace-controls.tsx';
 import { StrictMode, Suspense, lazy, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { StoryStudio } from './story-studio.tsx';
@@ -70,6 +71,7 @@ function Workspace() {
           <button type="button" aria-pressed={view === 'canvas'} onClick={() => setView('canvas')}>Pro Canvas</button>
         </nav>
         <ConnectionBadge />
+        <WorkspaceControls />
       </header>
       <Notices />
       <main>
@@ -83,6 +85,8 @@ function Workspace() {
 const host = document.getElementById('root');
 if (!host) throw new Error('缺少工作台挂载点');
 
-createRoot(host).render(
+const root = createRoot(host);
+import.meta.hot?.dispose(() => root.unmount());
+root.render(
   <StrictMode><Workspace /></StrictMode>,
 );

@@ -3,13 +3,13 @@ import type { FastifyRequest } from 'fastify';
 import { and, asc, eq, inArray, notInArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-  AssetRepository, PlanRepository, StageRepository, canvas, episode, node, nodeBinding, nodeState, run, shot,
+  AssetRepository, PlanRepository, StageRepository, artifact, character, canvas, episode, node, nodeBinding, nodeState, run, shot, shotCast, shotCastItem,
 } from '@ai-drama-studio/db';
 import type { Db, RepositoryScope } from '@ai-drama-studio/db';
 import { blobDigest } from '@ai-drama-studio/adapters-region';
 import type { GeneratedOutput } from '@ai-drama-studio/adapters-engine';
 import {
-  bindShotCastRequestSchema, canonicalParamsSchema, exportRequestSchema, shotSchema,
+  TERMINAL_RUN_STATUSES, bindShotCastRequestSchema, canonicalParamsSchema, exportRequestSchema, shotSchema,
   splitStoryRequestSchema, updateShotRequestSchema,
 } from '@ai-drama-studio/contracts';
 import type { Binding, Shot } from '@ai-drama-studio/contracts';
@@ -29,7 +29,7 @@ const splitOutput = z.strictObject({
   shots: shotSchema.pick({ title: true, script: true, storyboard: true, dialogue: true, shotSize: true,
     shotAngle: true, durationSeconds: true }).array(),
 });
-const primaryInput = z.strictObject({ nodeId: z.string().min(1), artifactId: shotSchema.shape.id });
+const primaryInput = z.strictObject({ nodeId: z.string().min(1), artifactId: shotSchema.shape.id.nullable() });
 
 async function loadProduction(db: Db, scope: RepositoryScope, id: string) {
   const plan = new PlanRepository(db, scope);
@@ -43,6 +43,13 @@ async function loadProduction(db: Db, scope: RepositoryScope, id: string) {
 @Controller('productions')
 class ProductionController {
   constructor(@Inject(Studio) private readonly studio: Studio) {}
+
+  @Get()
+  async list(@Req() request: FastifyRequest) {
+    const scope = await this.studio.scope(request);
+    const rows = await new PlanRepository(this.studio.db, scope).listProductions();
+    return { productions: rows.map(({ id, title }) => ({ id, title })) };
+  }
 
   @Post()
   async create(@Req() request: FastifyRequest, @Body() body: unknown) {
@@ -69,10 +76,23 @@ class ProductionController {
     const scope = await this.studio.scope(request);
     const result = await loadProduction(this.studio.db, scope, id);
     const graph = found(await new StageRepository(this.studio.db, scope).getCanvas(result.canvas.id), '画布');
+    const shots = (await result.plan.listShots(result.episode.id)).map(wireShot);
+    const casts = await new AssetRepository(this.studio.db, scope).listShotCasts(shots.map(s => s.id));
+    const fixedIds = shots.flatMap(s => s.primaryArtifactId ? [s.primaryArtifactId] : []);
+    const outputs = await this.studio.db.select({ mediaKind: artifact.mediaKind, nodeId: artifact.nodeId, artifactId: artifact.id, blobDigest: artifact.blobDigest })
+      .from(artifact).where(and(liveScope(artifact, scope), eq(artifact.canvasId, result.canvas.id),
+        inArray(artifact.id, fixedIds.concat(graph.nodes.flatMap(n => n.state.primaryArtifactId ? [n.state.primaryArtifactId] : [])))));
+    const [active] = await this.studio.db.select().from(run).where(and(liveScope(run, scope),
+      eq(run.canvasId, result.canvas.id), notInArray(run.status, [...TERMINAL_RUN_STATUSES]))).limit(1);
     return {
+      casts, artifacts: Object.fromEntries(outputs.flatMap(o => {
+        const current = graph.nodes.find(n => n.id === o.nodeId)?.state.primaryArtifactId === o.artifactId;
+        return [[o.artifactId, o], ...(current ? [[o.nodeId, o]] : [])];
+      })),
+      activeRun: active ? { runId: active.id, scopeNodeIds: active.scopeJson, status: active.status, demo: false } : null,
       production: { id, title: result.production.title }, episode: wireEpisode(result.episode),
       canvas: { id: result.canvas.id, productionId: id, episodeId: result.episode.id },
-      shots: (await result.plan.listShots(result.episode.id)).map(wireShot), ...wireGraph(graph),
+      shots, ...wireGraph(graph),
     };
   }
 
@@ -126,7 +146,7 @@ class ProductionController {
       const [locked] = await db.select().from(canvas).where(and(liveScope(canvas, scope), eq(canvas.id, canvasId))).for('update');
       found(locked, '画布');
       const [active] = await db.select({ id: run.id }).from(run).where(and(liveScope(run, scope), eq(run.canvasId, canvasId),
-        notInArray(run.status, ['succeeded', 'partially_failed', 'failed', 'cancelled']))).limit(1);
+        notInArray(run.status, [...TERMINAL_RUN_STATUSES]))).limit(1);
       if (active) apiError(409, 'run_active', '请等待当前执行完成后重新拆镜');
       const plan = new PlanRepository(db, scope);
       const previous = await plan.listShots(result.episode.id);
@@ -146,6 +166,9 @@ class ProductionController {
             or(inArray(nodeBinding.sourceNodeId, ids), inArray(nodeBinding.targetNodeId, ids))));
           await db.update(nodeState).set({ deletedAt }).where(and(liveScope(nodeState, scope), eq(nodeState.canvasId, canvasId),
             inArray(nodeState.nodeId, ids)));
+        }
+        for (const table of [shotCastItem, shotCast]) {
+          await db.update(table).set({ deletedAt }).where(and(liveScope(table, scope), inArray(table.shotId, previousIds)));
         }
         await db.update(shot).set({ deletedAt }).where(and(liveScope(shot, scope), inArray(shot.id, previousIds)));
       }
@@ -197,6 +220,62 @@ class ProductionController {
   }
 }
 
+// 用两个独立的摘要片段区分首帧和视频，单独手改其中一个不会影响另一个。
+function promptDigest(image: string, video: string) {
+  return hashKey(image.slice(0, 8000)).slice(0, 32) + hashKey(video.slice(0, 8000)).slice(0, 32);
+}
+
+async function prepareCast(db: Db, scope: RepositoryScope, productionId: string, input: z.infer<typeof bindShotCastRequestSchema>) {
+  const assets = new AssetRepository(db, scope);
+  // 删除角色与绑定使用同一行锁，防止校验后角色被并发删除。
+  await db.select({ id: character.id }).from(character)
+    .where(and(liveScope(character, scope), eq(character.productionId, productionId))).orderBy(asc(character.id)).for('update');
+  const variants = await assets.listVariantsByIds(input.variantIds);
+  if (variants.length !== new Set(input.variantIds).size) {
+    apiError(400, 'invalid_variant', '存在无效或不属于当前租户的角色变体');
+  }
+  const chars = await assets.listCharacters(productionId);
+  const charMap = new Map(chars.map((c) => [c.id, c]));
+  const cast: CastSubject[] = [];
+  const refIds: string[] = [];
+  for (const v of variants.sort((a, b) => input.variantIds.indexOf(a.id) - input.variantIds.indexOf(b.id))) {
+    const c = charMap.get(v.characterId);
+    if (!c) apiError(400, 'invalid_variant', '角色变体不属于当前作品');
+    cast.push({
+      characterName: c.name,
+      characterDescription: c.description,
+      variantName: v.name,
+      variantDescription: v.description,
+    });
+    refIds.push(...v.referenceArtifactIds);
+  }
+  const selectedLook = input.lookId ? found(await assets.getLook(input.lookId), '风格') : null;
+  if (selectedLook && selectedLook.productionId !== productionId) apiError(400, 'invalid_look', '风格不属于当前作品');
+  const selectedPlace = input.placeId ? found(await assets.getPlace(input.placeId), '场景') : null;
+  if (selectedPlace && selectedPlace.productionId !== productionId) apiError(400, 'invalid_place', '场景不属于当前作品');
+  const selectedProps = input.propIds?.length ? await assets.listPropsByIds(input.propIds) : [];
+  if (input.propIds?.length && selectedProps.length !== new Set(input.propIds).size) {
+    apiError(400, 'invalid_prop', '存在无效或不属于当前租户的道具');
+  }
+  if (selectedProps.some((p) => p.productionId !== productionId)) apiError(400, 'invalid_prop', '道具不属于当前作品');
+  if (selectedPlace) refIds.push(...selectedPlace.referenceArtifactIds);
+  for (const item of selectedProps) refIds.push(...item.referenceArtifactIds);
+  const uniqueRefIds = [...new Set(refIds)].slice(0, 8);
+
+  return (wiredShot: Shot) => {
+    const imagePrompt = composeShotPrompt({
+      shot: wiredShot, cast, look: selectedLook, place: selectedPlace, props: selectedProps,
+      presetId: input.presetId ?? null, mediaKind: 'image',
+    });
+    const videoPrompt = composeShotPrompt({
+      shot: wiredShot, cast, look: selectedLook, place: selectedPlace, props: selectedProps,
+      presetId: input.presetId ?? null, mediaKind: 'video', isDraftVideo: true,
+    });
+
+    return { imagePrompt, videoPrompt, uniqueRefIds };
+  };
+}
+
 @Controller('shots')
 class ShotsController {
   constructor(@Inject(Studio) private readonly studio: Studio) {}
@@ -215,8 +294,10 @@ class ShotsController {
       const canvasRow = found(stageRow, '画布');
       const [active] = await db.select({ id: run.id }).from(run)
         .where(and(liveScope(run, scope), eq(run.canvasId, canvasRow.id),
-          notInArray(run.status, ['succeeded', 'partially_failed', 'failed', 'cancelled']))).limit(1);
+          notInArray(run.status, [...TERMINAL_RUN_STATUSES]))).limit(1);
       if (active) apiError(409, 'run_active', '请等待当前执行完成后再编辑镜头');
+      const assets = new AssetRepository(db, scope);
+      const binding = await assets.getShotCast(shotId);
       const updatedRow = found(await plan.updateShot(shotId, {
         ...(input.title !== undefined && { title: input.title }),
         ...(input.script !== undefined && { script: input.script }),
@@ -227,6 +308,12 @@ class ShotsController {
         ...(input.durationSeconds !== undefined && { durationMs: input.durationSeconds * 1000 }),
       }), '镜头');
       const wiredShot = wireShot(updatedRow);
+      const compose = binding && await prepareCast(db, scope, ep.productionId, binding);
+      const next = compose?.(wiredShot);
+      if (binding && next) {
+        const { imagePrompt, videoPrompt } = next;
+        await assets.saveShotCast(shotId, { ...binding, promptDigest: promptDigest(imagePrompt, videoPrompt) });
+      }
       const stageRepo = new StageRepository(db, scope);
       const graph = found(await stageRepo.getCanvas(canvasRow.id), '画布');
       const existingNodes = graph.nodes.map(wireNode);
@@ -239,15 +326,20 @@ class ShotsController {
         if (nextNode.sourceShotId !== shotId) continue;
         const prev = existingNodes.find((n) => n.id === nextNode.id);
         if (!prev) continue;
+        const key = prev.slotRole === 'keyframe' ? 'imagePrompt' : prev.slotRole === 'motion' ? 'videoPrompt' : null;
+        const offset = key === 'imagePrompt' ? 0 : 32;
+        const managed = key && next && binding?.promptDigest?.slice(offset, offset + 32)
+          === hashKey(prev.params.prompt ?? '').slice(0, 32);
+        const promptChanged = managed && next[key].slice(0, 8000) !== prev.params.prompt;
         if (prev.state.pinned) {
-          if (nextNode.state.dirty && !prev.state.dirty) {
+          if ((promptChanged || nextNode.state.dirty) && !prev.state.dirty) {
             await db.update(nodeState).set({ dirty: true })
               .where(and(liveScope(nodeState, scope), eq(nodeState.canvasId, canvasRow.id), eq(nodeState.nodeId, nextNode.id)));
           }
-          updatedManaged.push(nextNode);
+          updatedManaged.push(promptChanged ? { ...prev, state: { ...prev.state, dirty: true } } : nextNode);
           continue;
         }
-        if (prev.text !== nextNode.text || prev.title !== nextNode.title || prev.state.rev !== nextNode.state.rev) {
+        if (promptChanged || prev.text !== nextNode.text || prev.title !== nextNode.title || prev.state.rev !== nextNode.state.rev) {
           const prevDefaultPrompt = prev.text.trim().slice(0, 8000);
           const hasCustomPrompt = (prev.slotRole === 'keyframe' || prev.slotRole === 'motion')
             && (
@@ -256,7 +348,7 @@ class ShotsController {
             );
           const nextParams = canonicalParamsSchema.parse({
             ...nextNode.params,
-            ...(nextNode.engineRef && !hasCustomPrompt
+            ...(managed ? { prompt: next[key].slice(0, 8000) } : nextNode.engineRef && !hasCustomPrompt
               ? { prompt: nextNode.text.trim().slice(0, 8000) || undefined }
               : {}),
           });
@@ -305,48 +397,15 @@ class ShotsController {
       const canvasRow = found(stageRow, '画布');
       const [active] = await db.select({ id: run.id }).from(run)
         .where(and(liveScope(run, scope), eq(run.canvasId, canvasRow.id),
-          notInArray(run.status, ['succeeded', 'partially_failed', 'failed', 'cancelled']))).limit(1);
+          notInArray(run.status, [...TERMINAL_RUN_STATUSES]))).limit(1);
       if (active) apiError(409, 'run_active', '请等待当前执行完成后再绑定角色与预设');
-      const variants = await assets.listVariantsByIds(input.variantIds);
-      if (variants.length !== new Set(input.variantIds).size) {
-        apiError(400, 'invalid_variant', '存在无效或不属于当前租户的角色变体');
-      }
-      const chars = await assets.listCharacters(ep.productionId);
-      const charMap = new Map(chars.map((c) => [c.id, c]));
-      const cast: CastSubject[] = [];
-      const refIds: string[] = [];
-      for (const v of variants) {
-        const c = charMap.get(v.characterId);
-        if (!c) apiError(400, 'invalid_variant', '角色变体不属于当前作品');
-        cast.push({
-          characterName: c.name,
-          characterDescription: c.description,
-          variantName: v.name,
-          variantDescription: v.description,
-        });
-        refIds.push(...v.referenceArtifactIds);
-      }
-      const selectedLook = input.lookId ? found(await assets.getLook(input.lookId), '风格') : null;
-      if (selectedLook && selectedLook.productionId !== ep.productionId) apiError(400, 'invalid_look', '风格不属于当前作品');
-      const selectedPlace = input.placeId ? found(await assets.getPlace(input.placeId), '场景') : null;
-      if (selectedPlace && selectedPlace.productionId !== ep.productionId) apiError(400, 'invalid_place', '场景不属于当前作品');
-      const selectedProps = input.propIds?.length ? await assets.listPropsByIds(input.propIds) : [];
-      if (input.propIds?.length && selectedProps.length !== new Set(input.propIds).size) {
-        apiError(400, 'invalid_prop', '存在无效或不属于当前租户的道具');
-      }
-      if (selectedProps.some((p) => p.productionId !== ep.productionId)) apiError(400, 'invalid_prop', '道具不属于当前作品');
-      if (selectedPlace) refIds.push(...selectedPlace.referenceArtifactIds);
-      for (const item of selectedProps) refIds.push(...item.referenceArtifactIds);
-      const uniqueRefIds = [...new Set(refIds)].slice(0, 8);
-
-      const wiredShot = wireShot(current);
-      const imagePrompt = composeShotPrompt({
-        shot: wiredShot, cast, look: selectedLook, place: selectedPlace, props: selectedProps,
-        presetId: input.presetId ?? null, mediaKind: 'image',
-      });
-      const videoPrompt = composeShotPrompt({
-        shot: wiredShot, cast, look: selectedLook, place: selectedPlace, props: selectedProps,
-        presetId: input.presetId ?? null, mediaKind: 'video', isDraftVideo: true,
+      const wiredShot = wireShot(found(await plan.getShot(shotId), '镜头'));
+      const compose = await prepareCast(db, scope, ep.productionId, input);
+      const { imagePrompt, videoPrompt, uniqueRefIds } = compose(wiredShot);
+      await assets.saveShotCast(shotId, {
+        variantIds: [...new Set(input.variantIds)], propIds: [...new Set(input.propIds)],
+        presetId: input.presetId ?? null, placeId: input.placeId ?? null, lookId: input.lookId ?? null,
+        promptDigest: promptDigest(imagePrompt, videoPrompt),
       });
 
       const stageRepo = new StageRepository(db, scope);

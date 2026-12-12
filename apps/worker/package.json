@@ -12,6 +12,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "reconcile": "node dist/reconcile-cli.js",
     "start": "node --use-env-proxy dist/main.js",
     "test": "node --conditions=source --test test/*.test.ts"
   },

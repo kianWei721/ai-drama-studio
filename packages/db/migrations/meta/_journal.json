@@ -15,6 +15,13 @@
       "when": 1797071662900,
       "tag": "0001_m2_assets_and_aspect",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797075706957,
+      "tag": "0002_m3_auth_and_cast",
+      "breakpoints": true
     }
   ]
 }
