@@ -10,6 +10,8 @@
   "dependencies": {
     "@ai-drama-studio/contracts": "0.1.0",
     "@ai-drama-studio/adapters-region": "0.1.0",
-    "@ai-drama-studio/adapters-engine": "0.1.0"
+    "@ai-drama-studio/adapters-engine": "0.1.0",
+    "bullmq": "^5.61.0",
+    "ioredis": "^5.8.0"
   }
 }
