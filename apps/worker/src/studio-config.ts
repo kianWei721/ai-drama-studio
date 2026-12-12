@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
@@ -12,6 +13,7 @@ import type { ExecutionScope, Shot, ShotBudget } from '@ai-drama-studio/contract
 import { createBlobReferenceResolver } from './reference-images.ts';
 
 const runFile = promisify(execFile);
+const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 export const DEFAULT_DATABASE_URL = 'postgresql://postgres:postgres@127.0.0.1:15432/ai_drama_studio';
 export const DEFAULT_REDIS_URL = 'redis://127.0.0.1:16379';
 export const SPLIT_ENGINE = 'cn.zhipu.glm-5-3-flash';
@@ -66,9 +68,19 @@ export async function mockMedia(mediaKind: 'image' | 'video', aspectRatio?: stri
 
 export function createStudioConfig(env: NodeJS.ProcessEnv = process.env) {
   const profile = readRuntimeProfile(env);
-  const blobRoot = env.BLOB_STORE_DIR ?? env.BLOB_ROOT ?? fileURLToPath(new URL('../../../.local-blobs', import.meta.url));
+  const rawBlobRoot = env.BLOB_STORE_DIR?.trim() || env.BLOB_ROOT?.trim();
+  const blobRoot = rawBlobRoot ? resolve(REPO_ROOT, rawBlobRoot) : resolve(REPO_ROOT, '.local-blobs');
   const blobStore = new LocalFsBlobStore(blobRoot);
   const mock = env.USE_MOCK_ENGINES === 'true' || env.MOCK_VENDOR === '1';
+  if (mock && profile.mode !== 'local') {
+    throw new Error('生产模式禁止启用模拟引擎');
+  }
+  const databaseUrl = env.DATABASE_URL?.trim() || (profile.mode === 'local' ? DEFAULT_DATABASE_URL : '');
+  const redisUrl = env.REDIS_URL?.trim() || (profile.mode === 'local' ? DEFAULT_REDIS_URL : '');
+  if (!databaseUrl || !redisUrl) {
+    throw new Error('生产模式必须显式配置 DATABASE_URL 与 REDIS_URL');
+  }
+
   const adapters: VendorAdapter[] = [];
   if (profile.region === 'cn') {
     const outputStore = blobStore;
@@ -83,15 +95,15 @@ export function createStudioConfig(env: NodeJS.ProcessEnv = process.env) {
         apiKey: env.ARK_API_KEY, outputStore, resolveReference, ...(env.ARK_MODEL && { model: env.ARK_MODEL }),
       }));
     }
-    const registered = new Set(adapters.map(({ capability }) => capability.engineId));
-    for (const capability of CN_LAUNCH_CAPABILITIES) {
-      if (registered.has(capability.engineId)) continue;
-      adapters.push(new MockVendorAdapter(capability, outputStore, (request: GenerationRequest) => {
-        if (capability.mediaKind === 'text') {
-          return Buffer.from(JSON.stringify({ shots: mockShots(request.params.prompt ?? '', request.shotBudget) }));
-        }
-        return mockMedia(capability.mediaKind, request.params.aspectRatio);
-      }));
+    if (mock) {
+      for (const capability of CN_LAUNCH_CAPABILITIES) {
+        adapters.push(new MockVendorAdapter(capability, outputStore, (request: GenerationRequest) => {
+          if (capability.mediaKind === 'text') {
+            return Buffer.from(JSON.stringify({ shots: mockShots(request.params.prompt ?? '', request.shotBudget) }));
+          }
+          return mockMedia(capability.mediaKind, request.params.aspectRatio);
+        }));
+      }
     }
   }
   const ports = profile.region === 'cn' ? createCnPorts(adapters, {
@@ -100,8 +112,8 @@ export function createStudioConfig(env: NodeJS.ProcessEnv = process.env) {
   }) : createGlobalPorts();
   return {
     profile, ports, blobStore, blobRoot,
-    databaseUrl: env.DATABASE_URL ?? DEFAULT_DATABASE_URL,
-    redisUrl: env.REDIS_URL ?? DEFAULT_REDIS_URL,
+    databaseUrl,
+    redisUrl,
     queuePrefix: env.BULLMQ_PREFIX ?? 'bull',
   };
 }
