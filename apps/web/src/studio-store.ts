@@ -1,80 +1,888 @@
 import { create } from 'zustand';
-import type { Binding, CanonicalParams, Shot, ShotSlotRole } from '@ai-drama-studio/contracts';
-import { projectShotToNodes } from '@ai-drama-studio/domain';
+import { runStatusSchema, splitStoryRequestSchema } from '@ai-drama-studio/contracts';
+import type {
+  Binding, CanonicalParams, EngineCapability, EngineRef, ExportJob, ExportRequest,
+  MediaKind, RegionCode, RunEstimate, RunProgressEvent, RunStatus, Shot, ShotSize,
+  ShotSlotRole, ShotStatus, TaskStatus,
+} from '@ai-drama-studio/contracts';
+import { computeDirty, estimateShotCost, projectShotToNodes } from '@ai-drama-studio/domain';
 import type { CanvasNode } from '@ai-drama-studio/domain';
+import {
+  ApiError, checkHealth, createExport, createProduction, createRun, estimateRun,
+  getExport, getProduction, listEngines, patchNodeParams, setShotPrimary, splitStory,
+  subscribeRunEvents,
+} from './api-client.ts';
 
-export const shots: [Shot, ...Shot[]] = [
+const ULID_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+
+function ulid(): string {
+  let clock = Date.now();
+  let timePart = '';
+  for (let index = 0; index < 10; index += 1) {
+    timePart = ULID_ALPHABET.charAt(clock % 32) + timePart;
+    clock = Math.floor(clock / 32);
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') globalThis.crypto.getRandomValues(bytes);
+  else for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256);
+  let randomPart = '';
+  for (const byte of bytes) randomPart += ULID_ALPHABET.charAt(byte % 32);
+  return timePart + randomPart;
+}
+
+export type ConnectionState = 'probing' | 'online' | 'demo';
+export type NodeArtifact = { artifactId: string | null; blobDigest: string | null };
+export type ActiveRun = { runId: string; status: RunStatus; scopeNodeIds: string[]; demo: boolean };
+export type ToastTone = 'info' | 'success' | 'error';
+export type Toast = { id: number; message: string; tone: ToastTone };
+export type ExportMode = ExportRequest['mode'];
+
+export const SHOT_STATUS_LABELS: Record<ShotStatus, string> = {
+  draft: '待生成', queued: '排队中', rendering: '生成中', ready: '已就绪', failed: '失败',
+};
+
+const PROGRESS_TO_SHOT_STATUS: Record<string, ShotStatus> = {
+  pending: 'queued', planning: 'rendering', queued: 'queued', submitted: 'rendering',
+  running: 'rendering', retrying: 'rendering', paused: 'queued', succeeded: 'ready',
+  failed: 'failed', canceled: 'failed', cancelled: 'failed', skipped: 'failed',
+};
+
+function progressToShotStatus(status: TaskStatus | RunStatus): ShotStatus {
+  return PROGRESS_TO_SHOT_STATUS[status] ?? 'rendering';
+}
+
+export function isRunInFlight(run: ActiveRun | null): boolean {
+  return run !== null && (run.status === 'pending' || run.status === 'planning' || run.status === 'running' || run.status === 'paused');
+}
+
+export function canRunNode(node: CanvasNode | undefined): boolean {
+  return !!node && node.intent === 'produce' && !!node.engineRef && !node.state.pinned;
+}
+
+export function shotBudgetFor(targetDurationSeconds: number): { minShots: number; maxShots: number } {
+  const minShots = Math.max(1, Math.round(targetDurationSeconds / 5));
+  const maxShots = Math.max(minShots + 1, Math.round(targetDurationSeconds / (10 / 3)));
+  return { minShots, maxShots };
+}
+
+export function mediaKindForNode(node: CanvasNode): MediaKind {
+  if (node.slotRole === 'keyframe') return 'image';
+  if (node.slotRole === 'motion') return 'video';
+  if (node.slotRole === 'voice') return 'audio';
+  if (node.kind === 'sound') return 'audio';
+  if (node.kind === 'prose' || node.kind === 'script' || node.kind === 'note') return 'text';
+  return 'image';
+}
+
+const DEMO_ENGINES: EngineCapability[] = [
   {
-    id: 'demo-station', episodeId: 'demo', position: 0, title: '雨后的站台',
-    script: '夜雨刚停。许意在站台等一班已经停运的末车。',
-    storyboard: '空站台，路灯在积水里拉出一条倒影。镜头沿铁轨缓慢推近。',
-    dialogue: '广播：本站运营已经结束。',
-    shotSize: 'wide', shotAngle: 'eye_level', durationSeconds: 5, status: 'draft', primaryArtifactId: null,
+    engineId: 'cn.zhipu.glm-5-3-flash', regions: ['cn'], mediaKind: 'text', maxReferenceCount: 1,
+    pricing: { currency: 'CNY', computePoints: 0, costMicros: 0, referenceSurcharge: [] },
   },
   {
-    id: 'demo-envelope', episodeId: 'demo', position: 1, title: '没有署名的信',
-    script: '许意看到长椅上搁着一封没有署名的信。',
-    storyboard: '俯拍深绿色长椅，牛皮纸信封边缘留着雨滴。',
-    dialogue: '许意：这是谁留下的？',
-    shotSize: 'close', shotAngle: 'birds_eye', durationSeconds: 4, status: 'draft', primaryArtifactId: null,
+    engineId: 'cn.zhipu.cogview-3-flash', regions: ['cn'], mediaKind: 'image', maxReferenceCount: 4,
+    pricing: {
+      currency: 'CNY', computePoints: 0, costMicros: 0,
+      referenceSurcharge: [
+        { upTo: 2, computePoints: 0, costMicros: 0 },
+        { upTo: 4, computePoints: 0, costMicros: 0 },
+      ],
+    },
   },
   {
-    id: 'demo-light', episodeId: 'demo', position: 2, title: '远处的灯',
-    script: '隧道尽头亮起一盏灯，许意把信握在手里。',
-    storyboard: '远处的光沿铁轨逼近，镜头切到人物侧脸。',
-    dialogue: '',
-    shotSize: 'medium', shotAngle: 'low', durationSeconds: 6, status: 'draft', primaryArtifactId: null,
+    engineId: 'cn.zhipu.cogvideox-flash', regions: ['cn'], mediaKind: 'video', maxReferenceCount: 2,
+    pricing: {
+      currency: 'CNY', computePoints: 0, costMicros: 0,
+      referenceSurcharge: [{ upTo: 2, computePoints: 0, costMicros: 0 }],
+    },
   },
 ];
 
+const DEMO_SHOT_SIZES: ShotSize[] = ['wide', 'medium_close', 'medium', 'close'];
+const DEMO_SHOT_ANGLES: Shot['shotAngle'][] = ['eye_level', 'low', 'high', 'over_shoulder'];
+
+function demoShotSeeds(): Array<Pick<Shot, 'title' | 'script' | 'storyboard' | 'dialogue' | 'shotSize' | 'shotAngle' | 'durationSeconds'>> {
+  return [
+    {
+      title: '雨后的站台',
+      script: '夜雨刚停。许意在站台等一班已经停运的末车。',
+      storyboard: '空站台，路灯在积水里拉出一条倒影。镜头沿铁轨缓慢推近。',
+      dialogue: '广播：本站运营已经结束。',
+      shotSize: 'wide', shotAngle: 'eye_level', durationSeconds: 5,
+    },
+    {
+      title: '没有署名的信',
+      script: '许意看到长椅上搁着一封没有署名的信。',
+      storyboard: '俯拍深绿色长椅，牛皮纸信封边缘留着雨滴。',
+      dialogue: '许意：这是谁留下的？',
+      shotSize: 'close', shotAngle: 'birds_eye', durationSeconds: 4,
+    },
+    {
+      title: '远处的灯',
+      script: '隧道尽头亮起一盏灯，许意把信握在手里。',
+      storyboard: '远处的光沿铁轨逼近，镜头切到人物侧脸。',
+      dialogue: '',
+      shotSize: 'medium', shotAngle: 'low', durationSeconds: 6,
+    },
+  ];
+}
+
+function demoBindingsFor(shots: readonly Shot[], nodes: readonly CanvasNode[]): Binding[] {
+  return shots.flatMap((shot) => {
+    const ids = new Map<ShotSlotRole, string>();
+    for (const node of nodes) {
+      if (node.sourceShotId === shot.id && node.slotRole) ids.set(node.slotRole, node.id);
+    }
+    const ports = [['script', 'keyframe', 'story'], ['keyframe', 'motion', 'image'], ['voice', 'motion', 'audio']] as const;
+    return ports.flatMap(([source, target, inputSlot]) => {
+      const sourceNodeId = ids.get(source);
+      const targetNodeId = ids.get(target);
+      return sourceNodeId && targetNodeId ? [{ sourceNodeId, targetNodeId, inputSlot, position: 0 }] : [];
+    });
+  });
+}
+
+function projectWorkspace(shots: readonly Shot[], engines: readonly EngineCapability[]): { nodes: CanvasNode[]; bindings: Binding[] } {
+  const keyframeEngine = engines.find((engine) => engine.mediaKind === 'image');
+  const motionEngine = engines.find((engine) => engine.mediaKind === 'video');
+  const engineRefs = {
+    ...(keyframeEngine ? { keyframe: { engineId: keyframeEngine.engineId } } : {}),
+    ...(motionEngine ? { motion: { engineId: motionEngine.engineId } } : {}),
+  };
+  const nodes = shots.reduce<CanvasNode[]>((acc, shot) => projectShotToNodes(shot, acc, engineRefs), []);
+  return { nodes, bindings: demoBindingsFor(shots, nodes) };
+}
+
+function updateShotStatus(shots: Shot[], node: CanvasNode | undefined, status: ShotStatus): Shot[] {
+  return shots.map((shot) => shot.id === node?.sourceShotId ? { ...shot, status } : shot);
+}
+
+function upstreamRevs(nodeId: string, nodes: readonly CanvasNode[], bindings: readonly Binding[]) {
+  return Object.fromEntries(bindings.filter((binding) => binding.targetNodeId === nodeId)
+    .flatMap(({ sourceNodeId }) => {
+      const upstream = nodes.find((node) => node.id === sourceNodeId);
+      return upstream ? [[sourceNodeId, upstream.state.rev] as const] : [];
+    }));
+}
+
+function mergeNode(nodes: CanvasNode[], updated: CanvasNode): CanvasNode[] {
+  return nodes.map((node) => (node.id === updated.id ? updated : node));
+}
+
+function errorText(error: unknown): string {
+  if (error instanceof ApiError) return error.message;
+  if (error instanceof Error && error.message) return error.message;
+  return '请求失败，请稍后重试';
+}
+
+function splitStoryText(text: string, count: number): string[] {
+  const trimmed = text.trim();
+  const sentences = trimmed.split(/(?<=[。！？!?；;\n])/u).map((part) => part.trim()).filter(Boolean);
+  const clauses = trimmed.split(/(?<=[。！？!?；;，,、\n])/u).map((part) => part.trim()).filter(Boolean);
+  const units = clauses.length > sentences.length ? clauses : sentences;
+  if (units.length >= count) {
+    return Array.from({ length: count }, (_, index) => {
+      const start = Math.floor((index * units.length) / count);
+      const end = Math.max(start + 1, Math.floor(((index + 1) * units.length) / count));
+      return units.slice(start, end).join('');
+    });
+  }
+  return Array.from({ length: count }, (_, index) => {
+    const first = units[index % units.length] ?? trimmed;
+    const second = units[(index + 1) % units.length] ?? '';
+    return second && second !== first ? `${first}${second}` : first;
+  });
+}
+
+function distributeSeconds(totalSeconds: number, count: number): number[] {
+  const base = Math.max(1, Math.floor(totalSeconds / count));
+  const durations = new Array<number>(count).fill(base);
+  let remainder = totalSeconds - base * count;
+  for (let index = 0; remainder > 0; index = (index + 1) % count) {
+    durations[index] = (durations[index] ?? base) + 1;
+    remainder -= 1;
+  }
+  return durations;
+}
+
+function createDemoShots(episodeId: string): Shot[] {
+  return demoShotSeeds().map((seed, index) => ({
+    id: ulid(), episodeId, position: index, ...seed, status: 'draft' as const, primaryArtifactId: null,
+  }));
+}
+
+const demoEpisodeId = ulid();
+const demoCanvasId = ulid();
+const demoProductionId = ulid();
+const initialDemoShots = createDemoShots(demoEpisodeId);
+const initialDemoWorkspace = projectWorkspace(initialDemoShots, DEMO_ENGINES);
+
 type StudioState = {
+  connection: ConnectionState;
+  region: RegionCode | null;
+  runtimeMode: 'local' | 'production' | null;
   view: 'story' | 'canvas';
   preview: 'animatic' | 'render';
-  shot: Shot;
+  productionId: string | null;
+  episodeId: string | null;
+  canvasId: string | null;
+  productionTitle: string;
+  shots: Shot[];
   nodes: CanvasNode[];
-  bindings: readonly Binding[];
+  bindings: Binding[];
+  engines: EngineCapability[];
+  selectedShotId: string | null;
   selectedNodeId: string | null;
-  setView(view: StudioState['view']): void;
-  setPreview(preview: StudioState['preview']): void;
-  selectShot(shot: Shot): void;
-  openCanvas(shot: Shot): void;
+  artifacts: Record<string, NodeArtifact>;
+  estimate: RunEstimate | null;
+  estimateScope: string[];
+  estimateLabel: string;
+  activeRun: ActiveRun | null;
+  exportJob: ExportJob | null;
+  toast: Toast | null;
+  errorBanner: string | null;
+  busy: boolean;
+  busyLabel: string;
+  bootstrap(): Promise<void>;
+  reconnect(): Promise<void>;
+  setView(view: 'story' | 'canvas'): void;
+  setPreview(preview: 'animatic' | 'render'): void;
+  selectShot(shotId: string): void;
+  openCanvas(shotId: string): void;
   selectNode(nodeId: string | null): void;
-  saveParams(nodeId: string, params: CanonicalParams): void;
+  createAndSplitStory(title: string, storyText: string, targetDurationSeconds: number): Promise<void>;
+  saveParams(nodeId: string, params: CanonicalParams): Promise<boolean>;
+  selectNodeEngine(nodeId: string, engineId: string): Promise<void>;
+  toggleNodePin(nodeId: string): Promise<void>;
+  requestEstimate(scopeNodeIds: string[], label: string): Promise<void>;
+  cancelEstimate(): void;
+  confirmEstimate(): Promise<void>;
+  promoteNodeToShotPrimary(shotId: string, nodeId: string): Promise<void>;
+  triggerExport(mode: ExportMode): Promise<void>;
+  refreshProduction(): Promise<void>;
+  clearError(): void;
+  showToast(message: string, tone?: ToastTone): void;
 };
 
-const demoNodes = shots.flatMap((shot) => projectShotToNodes(shot, []));
-const demoBindings = shots.flatMap((shot) => {
-  const ids = new Map<ShotSlotRole, string>();
-  for (const node of demoNodes) {
-    if (node.sourceShotId === shot.id && node.slotRole) ids.set(node.slotRole, node.id);
-  }
-  const inputs = [['script', 'keyframe', 'story'], ['keyframe', 'motion', 'image'], ['voice', 'motion', 'audio']] as const;
-  return inputs.flatMap(([source, target, inputSlot]) => {
-    const sourceNodeId = ids.get(source);
-    const targetNodeId = ids.get(target);
-    return sourceNodeId && targetNodeId ? [{ sourceNodeId, targetNodeId, inputSlot, position: 0 }] : [];
-  });
-});
+let bootStarted = false;
+let demoRunTimers: number[] = [];
+let demoExportTimers: number[] = [];
+let exportPollTimer: number | null = null;
+let sseClose: (() => void) | null = null;
+let toastSeed = 0;
+let estimateClientToken: string | null = null;
+let reconnectWorkspace: Pick<StudioState, 'productionId' | 'artifacts' | 'exportJob'> | null = null;
 
-export const useStudioStore = create<StudioState>()((set) => ({
-  view: 'story',
-  preview: 'animatic',
-  shot: shots[0],
-  nodes: demoNodes,
-  bindings: demoBindings,
-  selectedNodeId: null,
-  setView: (view) => set({ view }),
-  setPreview: (preview) => set({ preview }),
-  selectShot: (shot) => set({ shot, selectedNodeId: null }),
-  openCanvas: (shot) => set(({ nodes }) => ({
-    shot,
-    view: 'canvas',
-    selectedNodeId: nodes.find((node) => node.sourceShotId === shot.id && node.slotRole === 'motion')?.id ?? null,
-  })),
-  selectNode: (selectedNodeId) => set({ selectedNodeId }),
-  saveParams: (nodeId, params) => set(({ nodes }) => ({
-    nodes: nodes.map((node) => node.id === nodeId && !node.state.pinned ? {
-      ...node, params, state: { ...node.state, rev: node.state.rev + 1, dirty: true, status: 'draft' },
-    } : node),
-  })),
-}));
+const clearedEstimate = { estimate: null, estimateScope: [], estimateLabel: '' };
+
+function isBackendUnavailable(error: unknown): boolean {
+  return error instanceof ApiError
+    && (error.code === 'network_error' || error.code === 'http_500' || [502, 503, 504].includes(error.status));
+}
+
+function estimateLocally(nodes: readonly CanvasNode[], engines: readonly EngineCapability[], scopeNodeIds: readonly string[]): RunEstimate {
+  const items = scopeNodeIds.flatMap((nodeId) => {
+    const node = nodes.find((entry) => entry.id === nodeId);
+    if (!node) return [];
+    const engineId = node.engineRef?.engineId ?? 'logical.generic.default';
+    const capability = engines.find((engine) => engine.engineId === engineId);
+    const referenceCount = node.params.referenceArtifactIds?.length ?? 0;
+    if (!capability) return [{ nodeId, engineId, referenceCount, computePoints: 0, costMicros: 0, currency: 'CNY' as const }];
+    const cost = estimateShotCost(capability, referenceCount);
+    return [{ nodeId, engineId, referenceCount, ...cost }];
+  });
+  return {
+    currency: items[0]?.currency ?? 'CNY',
+    totalPoints: items.reduce((sum, item) => sum + item.computePoints, 0),
+    totalCostMicros: items.reduce((sum, item) => sum + item.costMicros, 0),
+    items,
+  };
+}
+
+export const useStudioStore = create<StudioState>()((set, get) => {
+  function showToast(message: string, tone: ToastTone = 'info') {
+    toastSeed += 1;
+    const id = toastSeed;
+    set({ toast: { id, message, tone } });
+    window.setTimeout(() => {
+      if (get().toast?.id === id) set({ toast: null });
+    }, 4_200);
+  }
+
+  function fail(error: unknown) {
+    const { connection, productionId, artifacts, exportJob } = get();
+    if (connection === 'online' && isBackendUnavailable(error)) {
+      reconnectWorkspace = { productionId, artifacts, exportJob };
+      clearTransient();
+      set({
+        connection: 'demo', region: 'cn', runtimeMode: 'local', engines: DEMO_ENGINES,
+        productionId: demoProductionId, episodeId: demoEpisodeId, canvasId: demoCanvasId,
+        productionTitle: '末班车', shots: initialDemoShots, ...initialDemoWorkspace,
+        selectedShotId: initialDemoShots[0]?.id ?? null, selectedNodeId: null,
+        artifacts: {}, ...clearedEstimate, activeRun: null, exportJob: null, view: 'story',
+        busy: false, busyLabel: '', errorBanner: '后端连接中断，已切换到本地演示。在线请求的结果请在重新连接后确认。',
+      });
+      return;
+    }
+    set({ busy: false, busyLabel: '', errorBanner: errorText(error) });
+  }
+
+  function canEditWorkspace(): boolean {
+    const { connection, busy } = get();
+    return connection !== 'probing' && !busy;
+  }
+
+  function requireCanvas(): boolean {
+    if (get().canvasId) return true;
+    showToast('请先创建作品并完成拆镜', 'error');
+    return false;
+  }
+
+  function clearTransient() {
+    demoRunTimers.forEach((timer) => window.clearTimeout(timer));
+    demoRunTimers = [];
+    demoExportTimers.forEach((timer) => window.clearTimeout(timer));
+    demoExportTimers = [];
+    sseClose?.();
+    sseClose = null;
+    if (exportPollTimer !== null) {
+      window.clearTimeout(exportPollTimer);
+      exportPollTimer = null;
+    }
+  }
+
+  async function updateNode(
+    node: CanvasNode,
+    edit: { params: CanonicalParams; engineRef?: EngineRef | undefined; pinned?: boolean },
+    busyLabel: string,
+    message: string,
+  ): Promise<boolean> {
+    const { canvasId, connection, activeRun } = get();
+    if (!canEditWorkspace() || !canvasId || isRunInFlight(activeRun)) return false;
+    set({ busy: true, busyLabel, errorBanner: null });
+    try {
+      const { params, engineRef, pinned } = edit;
+      let updated: CanvasNode;
+      if (connection === 'online') {
+        ({ node: updated } = await patchNodeParams(node.id, {
+          canvasId, params, ...(engineRef && { engineRef }), ...(pinned !== undefined && { pinned }),
+        }));
+      } else if (pinned !== undefined) {
+        const dirty = node.state.dirty || computeDirty(node.state, upstreamRevs(node.id, get().nodes, get().bindings));
+        updated = { ...node, state: { ...node.state, pinned, dirty } };
+      } else {
+        const state = node.state.pinned
+          ? { ...node.state, dirty: true }
+          : { ...node.state, rev: node.state.rev + 1, dirty: true, status: 'draft' as const };
+        updated = { ...node, params, ...(engineRef && { engineRef }), state };
+      }
+      set((state) => ({
+        nodes: mergeNode(state.nodes, updated),
+        shots: updated.state.status === node.state.status
+          ? state.shots
+          : updateShotStatus(state.shots, updated, updated.state.status),
+        ...clearedEstimate, busy: false, busyLabel: '',
+      }));
+      showToast(message, 'success');
+      return true;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
+  function markNodeStatus(nodeId: string, status: ShotStatus) {
+    set((state) => {
+      const nodes = state.nodes.map((node) =>
+        node.id === nodeId ? { ...node, state: { ...node.state, status } } : node);
+      return { nodes, shots: updateShotStatus(state.shots, nodes.find((node) => node.id === nodeId), status) };
+    });
+  }
+
+  function finishDemoNode(nodeId: string) {
+    const artifactId = ulid();
+    set((state) => {
+      const updated = state.nodes.map((node) => {
+        if (node.id !== nodeId) return node;
+        const rev = node.state.rev + 1;
+        return {
+          ...node,
+          state: {
+            ...node.state, rev, dirty: false, status: 'ready' as const,
+            consumed: { rev, upstreamRevs: upstreamRevs(nodeId, state.nodes, state.bindings) }, primaryArtifactId: artifactId,
+          },
+        };
+      });
+      const downstreamIds = new Set(state.bindings.filter((binding) => binding.sourceNodeId === nodeId)
+        .map((binding) => binding.targetNodeId));
+      const nodes = updated.map((node) => downstreamIds.has(node.id)
+        ? { ...node, state: { ...node.state, dirty: computeDirty(node.state, upstreamRevs(node.id, updated, state.bindings)) } }
+        : node);
+      return {
+        nodes,
+        shots: updateShotStatus(state.shots, nodes.find((node) => node.id === nodeId), 'ready'),
+        artifacts: { ...state.artifacts, [nodeId]: { artifactId, blobDigest: null } },
+      };
+    });
+  }
+
+  function simulateDemoRun(scopeNodeIds: readonly string[]) {
+    demoRunTimers.forEach((timer) => window.clearTimeout(timer));
+    demoRunTimers = [];
+    const runId = ulid();
+    set({ activeRun: { runId, status: 'running', scopeNodeIds: [...scopeNodeIds], demo: true } });
+    const step = 700;
+    scopeNodeIds.forEach((nodeId, index) => {
+      markNodeStatus(nodeId, 'queued');
+      demoRunTimers.push(window.setTimeout(() => markNodeStatus(nodeId, 'rendering'), step * (1 + index * 2)));
+      demoRunTimers.push(window.setTimeout(() => finishDemoNode(nodeId), step * (2 + index * 2)));
+    });
+    demoRunTimers.push(window.setTimeout(() => {
+      set((state) => ({
+        activeRun: state.activeRun?.runId === runId ? { ...state.activeRun, status: 'succeeded' } : state.activeRun,
+      }));
+      showToast('演示模式已完成模拟生成：连接后端后可产出真实文件', 'info');
+    }, step * (scopeNodeIds.length * 2 + 2)));
+  }
+
+  function startDemoExport(job: ExportJob) {
+    demoExportTimers.forEach((timer) => window.clearTimeout(timer));
+    demoExportTimers = [];
+    demoExportTimers.push(window.setTimeout(() => {
+      if (get().exportJob?.exportId !== job.exportId) return;
+      set({ exportJob: { ...job, status: 'running' } });
+    }, 800));
+    demoExportTimers.push(window.setTimeout(() => {
+      if (get().exportJob?.exportId !== job.exportId) return;
+      set({ exportJob: { ...job, status: 'succeeded' } });
+      showToast('演示模式导出完成：未连接后端，没有真实文件产出', 'info');
+    }, 2_400));
+  }
+
+  function startExportPolling(exportId: string) {
+    let attempts = 0;
+    const poll = async () => {
+      const current = get().exportJob;
+      if (current?.exportId !== exportId) return;
+      attempts += 1;
+      if (attempts > 150) {
+        set({ errorBanner: '导出状态查询超时，请稍后重试或检查后端' });
+        return;
+      }
+      try {
+        const { error, ...result } = await getExport(exportId);
+        if (get().exportJob?.exportId !== exportId) return;
+        if (result.exportId !== exportId) throw new ApiError('后端返回了其他导出任务的状态', 'invalid_response');
+        const job = { ...current, ...result, errorMessage: result.errorMessage ?? (typeof error === 'string' ? error : error?.message) };
+        set({ exportJob: job });
+        if (job.status === 'succeeded') {
+          showToast('导出完成：MP4 / FCPXML / SRT 已就绪', 'success');
+          return;
+        }
+        if (job.status === 'failed') {
+          set({ errorBanner: job.errorMessage ?? '导出失败' });
+          return;
+        }
+        exportPollTimer = window.setTimeout(() => void poll(), 2_000);
+      } catch (error) {
+        if (get().exportJob?.exportId !== exportId) return;
+        if (isBackendUnavailable(error) && !get().busy && !isRunInFlight(get().activeRun)) {
+          fail(error);
+          return;
+        }
+        exportPollTimer = window.setTimeout(() => void poll(), 3_000);
+      }
+    };
+    void poll();
+  }
+
+  function handleProgressEvent(event: RunProgressEvent) {
+    const activeRun = get().activeRun;
+    if (!activeRun || activeRun.runId !== event.runId) return;
+    if (event.eventType === 'run.completed') {
+      const status = runStatusSchema.safeParse(event.status);
+      if (!status.success || isRunInFlight({ ...activeRun, status: status.data })) return;
+      sseClose?.();
+      sseClose = null;
+      const runStatus = status.data;
+      set((state) => ({
+        activeRun: state.activeRun?.runId === event.runId
+          ? { ...state.activeRun, status: runStatus }
+          : state.activeRun,
+      }));
+      showToast(
+        runStatus === 'succeeded' ? '本轮生成完成' : event.errorMessage ?? `本轮生成结束：${runStatus}`,
+        runStatus === 'succeeded' ? 'success' : 'info',
+      );
+      void get().refreshProduction();
+      return;
+    }
+    if (!event.nodeId) return;
+    const nodeId = event.nodeId;
+    const shotStatus = progressToShotStatus(event.status);
+    set((state) => {
+      const node = state.nodes.find((entry) => entry.id === nodeId);
+      if (!node) return state;
+      const previous = state.artifacts[nodeId];
+      const artifactId = event.artifactId ?? previous?.artifactId ?? node.state.primaryArtifactId;
+      const blobDigest = event.blobDigest ?? (artifactId === previous?.artifactId ? previous.blobDigest : null);
+      const updated = { ...node, state: { ...node.state, status: shotStatus, primaryArtifactId: artifactId } };
+      return {
+        nodes: mergeNode(state.nodes, updated),
+        shots: updateShotStatus(state.shots, updated, shotStatus),
+        artifacts: artifactId || blobDigest ? { ...state.artifacts, [nodeId]: { artifactId, blobDigest } } : state.artifacts,
+        ...(event.errorMessage && shotStatus === 'failed' ? { errorBanner: event.errorMessage } : {}),
+      };
+    });
+  }
+
+  return {
+    connection: 'probing',
+    region: null,
+    runtimeMode: null,
+    view: 'story',
+    preview: 'animatic',
+    productionId: demoProductionId,
+    episodeId: demoEpisodeId,
+    canvasId: demoCanvasId,
+    productionTitle: '末班车',
+    shots: initialDemoShots,
+    nodes: initialDemoWorkspace.nodes,
+    bindings: initialDemoWorkspace.bindings,
+    engines: DEMO_ENGINES,
+    selectedShotId: initialDemoShots[0]?.id ?? null,
+    selectedNodeId: null,
+    artifacts: {},
+    ...clearedEstimate,
+    activeRun: null,
+    exportJob: null,
+    toast: null,
+    errorBanner: null,
+    busy: false,
+    busyLabel: '',
+
+    bootstrap: async () => {
+      if (bootStarted) return;
+      bootStarted = true;
+      try {
+        const health = await checkHealth();
+        const engines = await listEngines();
+        const lastWorkspace = reconnectWorkspace;
+        const detail = lastWorkspace?.productionId ? await getProduction(lastWorkspace.productionId).catch((error: unknown) => {
+          if (error instanceof ApiError && error.status === 404) return null;
+          throw error;
+        }) : null;
+        const exportJob = detail ? lastWorkspace?.exportJob ?? null : null;
+        const artifacts = Object.fromEntries(detail?.nodes.flatMap((node) => {
+          const artifact = lastWorkspace?.artifacts[node.id];
+          return artifact && node.state.primaryArtifactId === artifact.artifactId ? [[node.id, artifact] as const] : [];
+        }) ?? []);
+        clearTransient();
+        reconnectWorkspace = null;
+        set({
+          connection: 'online',
+          region: health.region,
+          runtimeMode: health.mode,
+          engines,
+          productionId: detail?.production.id ?? null,
+          episodeId: detail?.episode.id ?? null,
+          canvasId: detail?.canvas.id ?? null,
+          productionTitle: detail?.production.title ?? '未命名作品',
+          shots: detail?.shots ?? [],
+          nodes: detail?.nodes ?? [],
+          bindings: detail?.bindings ?? [],
+          selectedShotId: detail?.shots[0]?.id ?? null,
+          selectedNodeId: null,
+          artifacts,
+          ...clearedEstimate,
+          activeRun: null,
+          exportJob,
+          errorBanner: null,
+          busy: false,
+          busyLabel: '',
+        });
+        if (exportJob?.status === 'queued' || exportJob?.status === 'running') startExportPolling(exportJob.exportId);
+      } catch {
+        set({
+          connection: 'demo',
+          region: 'cn',
+          runtimeMode: 'local',
+          engines: DEMO_ENGINES,
+          errorBanner: null,
+        });
+        showToast('后端服务不可用，已启用本地演示模式', 'info');
+      }
+    },
+
+    reconnect: async () => {
+      if (!canEditWorkspace() || isRunInFlight(get().activeRun)) return;
+      bootStarted = false;
+      set({ connection: 'probing' });
+      await get().bootstrap();
+    },
+
+    setView: (view) => set({ view }),
+    setPreview: (preview) => set({ preview }),
+    selectShot: (shotId) => set({ selectedShotId: shotId, selectedNodeId: null }),
+    openCanvas: (shotId) => set((state) => ({
+      view: 'canvas',
+      selectedShotId: shotId,
+      selectedNodeId: state.nodes.find((node) => node.sourceShotId === shotId && node.slotRole === 'motion')?.id ?? null,
+    })),
+    selectNode: (selectedNodeId) => set({ selectedNodeId }),
+
+    createAndSplitStory: async (title, storyText, targetDurationSeconds) => {
+      if (!canEditWorkspace() || isRunInFlight(get().activeRun)) return;
+      const trimmedTitle = title.trim() || '未命名作品';
+      const input = splitStoryRequestSchema.safeParse({ storyText, targetDurationSeconds });
+      if (!input.success) {
+        showToast('请输入 10 至 10000 字的故事，目标时长为 8 至 180 秒', 'error');
+        return;
+      }
+      set({ busy: true, busyLabel: 'AI 拆镜中', errorBanner: null });
+      if (get().connection === 'online') {
+        try {
+          const created = await createProduction({ title: trimmedTitle, targetDurationSeconds });
+          const split = await splitStory(created.production.id, input.data);
+          clearTransient();
+          set({
+            productionId: created.production.id,
+            episodeId: created.episode.id,
+            canvasId: created.canvas.id,
+            productionTitle: created.production.title || trimmedTitle,
+            shots: split.shots,
+            nodes: split.nodes,
+            bindings: split.bindings,
+            selectedShotId: split.shots[0]?.id ?? null,
+            selectedNodeId: null,
+            artifacts: {},
+            ...clearedEstimate,
+            activeRun: null,
+            exportJob: null,
+            busy: false,
+            busyLabel: '',
+            view: 'story',
+          });
+          showToast(`已拆出 ${split.shots.length} 个镜头（预算 ${split.budget.minShots}~${split.budget.maxShots} 镜）`, 'success');
+        } catch (error) {
+          fail(error);
+        }
+        return;
+      }
+      const { minShots, maxShots } = shotBudgetFor(targetDurationSeconds);
+      const count = Math.min(maxShots, Math.max(minShots, Math.round((minShots + maxShots) / 2)));
+      const chunks = splitStoryText(input.data.storyText, count);
+      const durations = distributeSeconds(targetDurationSeconds, count);
+      const episodeId = ulid();
+      const nextShots: Shot[] = chunks.map((chunk, index) => ({
+        id: ulid(),
+        episodeId,
+        position: index,
+        title: chunk.length > 14 ? `${chunk.slice(0, 14)}…` : chunk || `镜头 ${index + 1}`,
+        script: chunk,
+        storyboard: `${chunk}（本地演示生成，未调用真实模型）`,
+        dialogue: '',
+        shotSize: DEMO_SHOT_SIZES[index % DEMO_SHOT_SIZES.length] ?? 'medium',
+        shotAngle: DEMO_SHOT_ANGLES[index % DEMO_SHOT_ANGLES.length] ?? 'eye_level',
+        durationSeconds: durations[index] ?? 3,
+        status: 'draft',
+        primaryArtifactId: null,
+      }));
+      const engines = get().engines.length ? get().engines : DEMO_ENGINES;
+      const workspace = projectWorkspace(nextShots, engines);
+      clearTransient();
+      set({
+        productionId: ulid(),
+        episodeId,
+        canvasId: ulid(),
+        productionTitle: trimmedTitle,
+        shots: nextShots,
+        nodes: workspace.nodes,
+        bindings: workspace.bindings,
+        selectedShotId: nextShots[0]?.id ?? null,
+        selectedNodeId: null,
+        artifacts: {},
+        ...clearedEstimate,
+        activeRun: null,
+        exportJob: null,
+        busy: false,
+        busyLabel: '',
+        view: 'story',
+      });
+      showToast(`本地演示模式已拆出 ${count} 个镜头（目标 ${targetDurationSeconds} 秒）`, 'success');
+    },
+
+    saveParams: async (nodeId, params) => {
+      const node = get().nodes.find((entry) => entry.id === nodeId);
+      if (!node) return false;
+      return updateNode(node, { params, engineRef: node.engineRef }, '保存参数', '参数已保存');
+    },
+
+    selectNodeEngine: async (nodeId, engineId) => {
+      const { nodes, engines } = get();
+      const node = nodes.find((entry) => entry.id === nodeId);
+      if (!node || node.engineRef?.engineId === engineId) return;
+      if (!engines.some((engine) => engine.engineId === engineId && engine.mediaKind === mediaKindForNode(node))) return;
+      await updateNode(node, { params: node.params, engineRef: { engineId } }, '切换引擎', `已切换引擎：${engineId}`);
+    },
+
+    toggleNodePin: async (nodeId) => {
+      const node = get().nodes.find((entry) => entry.id === nodeId);
+      if (!node) return;
+      const pinned = !node.state.pinned;
+      await updateNode(node, { params: node.params, engineRef: node.engineRef, pinned },
+        pinned ? '锁定节点' : '解锁节点', pinned ? '已锁定当前版本' : '节点已解锁');
+    },
+
+    requestEstimate: async (scopeNodeIds, label) => {
+      const { connection, canvasId, nodes, engines, activeRun } = get();
+      if (!canEditWorkspace() || isRunInFlight(activeRun) || !requireCanvas()) return;
+      if (scopeNodeIds.length === 0 || scopeNodeIds.some((id) => !canRunNode(nodes.find((node) => node.id === id)))) {
+        showToast('请选择已配置引擎且未锁定的生成节点', 'error');
+        return;
+      }
+      set({ ...clearedEstimate, busy: true, busyLabel: '报价中', errorBanner: null });
+      try {
+        const estimate = connection === 'online' && canvasId
+          ? await estimateRun({ canvasId, scopeNodeIds })
+          : estimateLocally(nodes, engines, scopeNodeIds);
+        estimateClientToken = ulid();
+        set({ estimate, estimateScope: [...scopeNodeIds], estimateLabel: label, busy: false, busyLabel: '' });
+      } catch (error) {
+        fail(error);
+      }
+    },
+
+    cancelEstimate: () => { if (!get().busy) set(clearedEstimate); },
+
+    confirmEstimate: async () => {
+      const { activeRun, connection, canvasId, estimate, estimateScope: scopeNodeIds } = get();
+      if (!canEditWorkspace() || !estimate || !estimateClientToken || !scopeNodeIds.length
+          || isRunInFlight(activeRun) || !requireCanvas()) return;
+      set({ busy: true, busyLabel: '提交生成', errorBanner: null });
+      if (connection === 'online' && canvasId) {
+        try {
+          const { run } = await createRun({
+            canvasId,
+            scopeNodeIds,
+            clientToken: estimateClientToken,
+          });
+          sseClose?.();
+          const nextRun = { runId: run.id, status: run.status, scopeNodeIds, demo: false };
+          set({
+            activeRun: nextRun, ...clearedEstimate, busy: false, busyLabel: '',
+          });
+          if (isRunInFlight(nextRun)) {
+            scopeNodeIds.forEach((id) => markNodeStatus(id, 'queued'));
+            sseClose = subscribeRunEvents(run.id, handleProgressEvent, (error) => {
+              if (get().activeRun?.runId !== run.id) return;
+              sseClose?.();
+              sseClose = null;
+              set({ activeRun: null });
+              if (error instanceof TypeError) fail(new ApiError('生成进度连接中断', 'network_error', true));
+              else if (isBackendUnavailable(error)) fail(error);
+              else set({ errorBanner: '生成进度连接中断，任务结果暂未确认。' });
+              void get().refreshProduction();
+            });
+            showToast('生成已提交', 'success');
+          } else {
+            void get().refreshProduction();
+          }
+        } catch (error) {
+          fail(error);
+        }
+        return;
+      }
+      simulateDemoRun(scopeNodeIds);
+      set({ ...clearedEstimate, busy: false, busyLabel: '' });
+      showToast('演示模式：正在模拟生成进度', 'info');
+    },
+
+    promoteNodeToShotPrimary: async (shotId, nodeId) => {
+      if (!canEditWorkspace() || isRunInFlight(get().activeRun)) return;
+      const { nodes, artifacts, connection } = get();
+      const node = nodes.find((entry) => entry.id === nodeId);
+      const artifactId = artifacts[nodeId]?.artifactId ?? node?.state.primaryArtifactId ?? null;
+      if (!node || node.sourceShotId !== shotId || !artifactId) {
+        showToast('该节点暂无产物，无法设为本镜主产物', 'error');
+        return;
+      }
+      set({ busy: true, busyLabel: '回写主产物' });
+      if (connection === 'online') {
+        try {
+          const { shot } = await setShotPrimary(shotId, { nodeId, artifactId });
+          set((state) => ({
+            shots: state.shots.map((entry) => (entry.id === shot.id ? shot : entry)),
+            busy: false,
+            busyLabel: '',
+          }));
+          showToast(`已将「${node.title}」设为本镜主产物（仅回写指针）`, 'success');
+        } catch (error) {
+          fail(error);
+        }
+        return;
+      }
+      set((state) => ({
+        shots: state.shots.map((entry) => (entry.id === shotId ? { ...entry, primaryArtifactId: artifactId } : entry)),
+        busy: false,
+        busyLabel: '',
+      }));
+      showToast(`已将「${node.title}」设为本镜主产物（仅回写指针）`, 'success');
+    },
+
+    triggerExport: async (mode) => {
+      if (!canEditWorkspace() || isRunInFlight(get().activeRun)) return;
+      const { episodeId, productionId, connection, exportJob, shots } = get();
+      if (!episodeId || !productionId || shots.length === 0) {
+        showToast('请先创建作品并完成拆镜后再导出', 'error');
+        return;
+      }
+      if (exportJob && (exportJob.status === 'queued' || exportJob.status === 'running')) {
+        showToast('已有导出任务进行中，请稍候', 'info');
+        return;
+      }
+      set({ busy: true, busyLabel: '提交导出', errorBanner: null });
+      if (connection === 'online' && productionId) {
+        try {
+          const { exportJob: created } = await createExport(productionId, { episodeId, mode, format: 'mp4_bundle' });
+          set({ exportJob: created, busy: false, busyLabel: '' });
+          if (created.status === 'queued' || created.status === 'running') startExportPolling(created.exportId);
+        } catch (error) {
+          fail(error);
+        }
+        return;
+      }
+      const job: ExportJob = {
+        exportId: ulid(), episodeId, mode, status: 'queued', createdAt: new Date().toISOString(),
+      };
+      set({ exportJob: job, busy: false, busyLabel: '' });
+      startDemoExport(job);
+    },
+
+    refreshProduction: async () => {
+      const { productionId, connection, shots, nodes, activeRun } = get();
+      if (!productionId || connection !== 'online') return;
+      try {
+        const detail = await getProduction(productionId);
+        set((state) => {
+          if (state.productionId !== productionId || state.shots !== shots || state.nodes !== nodes || state.activeRun !== activeRun) return state;
+          return {
+            productionTitle: detail.production.title || state.productionTitle,
+            shots: detail.shots,
+            nodes: detail.nodes,
+            bindings: detail.bindings,
+            selectedShotId: state.selectedShotId && detail.shots.some((shot) => shot.id === state.selectedShotId)
+              ? state.selectedShotId
+              : detail.shots[0]?.id ?? null,
+            selectedNodeId: detail.nodes.some((node) => node.id === state.selectedNodeId) ? state.selectedNodeId : null,
+          };
+        });
+      } catch {
+        // 刷新失败不覆盖当前工作区，下一次 SSE 或手动操作会再次同步。
+      }
+    },
+
+    clearError: () => set({ errorBanner: null }),
+    showToast,
+  };
+});

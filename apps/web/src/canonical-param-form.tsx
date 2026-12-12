@@ -3,20 +3,22 @@ import type { FormEvent } from 'react';
 import { canonicalParamsSchema } from '@ai-drama-studio/contracts';
 import type { CanonicalParams } from '@ai-drama-studio/contracts';
 
-export function CanonicalParamForm({ params, pinned, onSave }: {
+export function CanonicalParamForm({ params, pinned, disabled, onSave }: {
   params: CanonicalParams;
   pinned: boolean;
-  onSave(params: CanonicalParams): void;
+  disabled: boolean;
+  onSave(params: CanonicalParams): Promise<boolean>;
 }) {
   const [status, setStatus] = useState('');
+  const [saving, setSaving] = useState(false);
 
-  function submit(event: FormEvent<HTMLFormElement>) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const entries = [...form.entries()].flatMap<[string, string | number | string[]]>(([key, value]) => {
       if (typeof value !== 'string' || !value.trim()) return [];
       const raw = value.trim();
-      if (key === 'referenceArtifactIds') return [[key, raw.split(',').map((id) => id.trim())]];
+      if (key === 'referenceArtifactIds') return [[key, raw.split(',').map((id) => id.trim()).filter(Boolean)]];
       if (['durationSeconds', 'seed', 'frameRate', 'steps'].includes(key)) return [[key, Number(raw)]];
       return [[key, raw]];
     });
@@ -25,13 +27,21 @@ export function CanonicalParamForm({ params, pinned, onSave }: {
       setStatus(`请检查参数 ${result.error.issues.map((issue) => issue.path.join('.')).join('、')}`);
       return;
     }
-    onSave(result.data);
-    setStatus('参数已保存到当前工作台');
+    setSaving(true);
+    setStatus('保存中…');
+    try {
+      const ok = await onSave(result.data);
+      setStatus(ok ? '参数已保存' : '保存失败，请查看错误提示');
+    } catch {
+      setStatus('保存失败，请重试');
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
     <form onSubmit={submit}>
-      <fieldset disabled={pinned}>
+      <fieldset disabled={disabled || saving}>
         <legend>生成参数</legend>
         <label>提示词<textarea name="prompt" rows={3} maxLength={8000} defaultValue={params.prompt} /></label>
         <label>反向提示词<textarea name="negativePrompt" rows={2} maxLength={2000} defaultValue={params.negativePrompt} /></label>
@@ -53,9 +63,10 @@ export function CanonicalParamForm({ params, pinned, onSave }: {
           <label>步数<input name="steps" type="number" min={1} max={200} defaultValue={params.steps} /></label>
         </div>
         <label>参考产物标识<input name="referenceArtifactIds" placeholder="用逗号分隔" defaultValue={params.referenceArtifactIds?.join(', ')} /></label>
-        <button className="primary" type="submit">保存参数</button>
+        <button className="primary" type="submit" disabled={saving}>{saving ? '保存中…' : '保存参数'}</button>
       </fieldset>
-      <p className="form-status" role="status">{pinned ? '节点已固定' : status}</p>
+      {pinned && <p className="form-status">节点已锁定：保存参数不会递增 rev，也不会触发重算。</p>}
+      <p className="form-status" role="status">{status}</p>
     </form>
   );
 }
