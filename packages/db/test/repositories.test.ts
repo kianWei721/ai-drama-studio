@@ -1,0 +1,217 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { after, before, describe, test } from 'node:test';
+import { Redis } from 'ioredis';
+import { and, eq } from 'drizzle-orm';
+import {
+  bootstrapSchema, createDb, createDbPool, createRedisRunTokenStore, ExecutionRepository,
+  LedgerRepository, LOCAL_TENANT_ID, PlanRepository, StageRepository,
+  blob, ledger, nodeTask, run,
+} from '../src/index.ts';
+import type { Db, RepositoryScope, RunSubmission, RunTokenStore } from '../src/index.ts';
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+const redisUrl = process.env.TEST_REDIS_URL;
+const scope = { tenantId: LOCAL_TENANT_ID, region: 'cn' } as const;
+const other = { tenantId: '01J00000000000000000000002', region: 'global' } as const;
+const engineRef = { engineId: 'logical.video.default' };
+const idem = (value: string) => createHash('sha256').update(value).digest('hex');
+
+describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redisUrl }, () => {
+  const databaseName = 'm1_test_' + randomUUID().replaceAll('-', '');
+  let admin: ReturnType<typeof createDbPool> | undefined;
+  let pool: ReturnType<typeof createDbPool>;
+  let redis: Redis | undefined;
+  let db: Db;
+  let tokens: RunTokenStore;
+  let created = false;
+
+  before(async () => {
+    assert.ok(databaseUrl && redisUrl, '需要同时配置 TEST_DATABASE_URL 与 TEST_REDIS_URL');
+    admin = createDbPool(databaseUrl);
+    await admin.query(`create database "${databaseName}"`);
+    created = true;
+    const connection = new URL(databaseUrl);
+    connection.pathname = '/' + databaseName;
+    pool = createDbPool(connection.href);
+    redis = new Redis(redisUrl, { connectTimeout: 5_000, maxRetriesPerRequest: 0, retryStrategy: () => null });
+    const adapter = createRedisRunTokenStore(redis);
+    // 每次测试运行独立命名空间，允许复用本地 Redis。
+    tokens = {
+      setIfAbsent: (key, value, ttl) => adapter.setIfAbsent(`${databaseName}:${key}`, value, ttl),
+      get: (key) => adapter.get(`${databaseName}:${key}`),
+    };
+    assert.equal(await redis.ping(), 'PONG');
+    await Promise.all([bootstrapSchema(pool), bootstrapSchema(pool), bootstrapSchema(pool)]);
+    db = createDb(pool);
+    const plan = new PlanRepository(db, scope);
+    const tenants = await Promise.all([plan.upsertLocalTenant(), plan.upsertLocalTenant(), plan.upsertLocalTenant()]);
+    assert.ok(tenants.every(({ tenantId }) => tenantId === LOCAL_TENANT_ID));
+    await new PlanRepository(db, other).createTenant('另一单元');
+  });
+
+  after(async () => {
+    redis?.disconnect();
+    await pool?.end();
+    if (admin) {
+      try {
+        if (created) await admin.query(`drop database "${databaseName}"`);
+      } finally {
+        await admin.end();
+      }
+    }
+  });
+
+  async function fixture(context: RepositoryScope, suffix: string) {
+    const plan = new PlanRepository(db, context);
+    const stage = new StageRepository(db, context);
+    const execution = new ExecutionRepository(db, context, tokens);
+    const billing = new LedgerRepository(db, context);
+    const production = await plan.createProduction('本地试演');
+    const episode = await plan.createEpisode({ productionId: production.id, title: '第一集', position: 0 });
+    const [shot] = await plan.createShots(episode.id, [{
+      title: '起景', durationMs: 4_001, position: 0, shotSize: 'wide', shotAngle: 'eye_level',
+    }]);
+    assert.ok(shot);
+    const canvas = await stage.createCanvas({ productionId: production.id, title: '现场' });
+    await stage.saveNodesAndBindings(canvas.id, [{
+      id: 'input', kind: 'prose', intent: 'import', title: '文本',
+    }, {
+      id: 'render', sourceShotId: shot.id, slotRole: 'motion', kind: 'visual', intent: 'produce', title: '镜头', engineRef,
+    }], [{ sourceNodeId: 'input', targetNodeId: 'render', inputSlot: 'prompt', position: 0 }]);
+    const request: RunSubmission = {
+      canvasId: canvas.id, scopeNodeIds: ['render'], clientToken: `test-client-${suffix}`,
+      tasks: [{ nodeId: 'render', idemKey: idem(`render-${suffix}`) }],
+    };
+    return { plan, stage, execution, billing, production, episode, shot, canvas, request };
+  }
+
+  test('并发引导得到十五张业务表，并启用指针外键和追加流水触发器', async () => {
+    const result = await pool.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public' order by tablename");
+    assert.deepEqual(result.rows.map(({ tablename }) => tablename), [
+      'artifact', 'blob', 'canvas', 'character', 'character_variant', 'episode', 'ledger', 'node', 'node_binding',
+      'node_state', 'node_task', 'production', 'run', 'shot', 'tenant',
+    ]);
+    assert.equal(Math.floor(Number((await pool.query('show server_version_num')).rows[0].server_version_num) / 10_000), 16);
+    assert.match(await redis!.info('server'), /redis_version:7\./);
+    await assert.rejects(pool.query('truncate ledger'), { code: '55000' });
+    await assert.rejects(pool.query('update ledger set points = 0'), { code: '55000' });
+    await assert.rejects(pool.query('delete from ledger'), { code: '55000' });
+
+    const project = await fixture(scope, 'invariants');
+    assert.match(project.production.id, /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+    assert.equal((await project.plan.listShots(project.episode.id))[0]?.durationMs, 4_001);
+    await assert.rejects(pool.query('update shot set primary_artifact_id = $1 where id = $2', ['missing', project.shot.id]),
+      { code: '23503', constraint: 'shot_primary_artifact_fk' });
+  });
+
+  test('图保存拒绝非法组合和成环，锁定期间禁止参数覆盖，租户和区域都参与隔离', async () => {
+    const project = await fixture(scope, 'graph');
+    const { canvas, stage } = project;
+    const wrongRegion = { ...scope, region: 'global' } as const;
+    assert.equal(await new StageRepository(db, wrongRegion).getCanvas(canvas.id), undefined);
+    assert.equal(await new PlanRepository(db, { tenantId: other.tenantId, region: scope.region }).getProduction(project.production.id), undefined);
+    await assert.rejects(stage.saveNodesAndBindings(canvas.id, [{
+      id: 'invalid', kind: 'frame', intent: 'produce', title: '非法',
+    }], []), /非法/);
+    await assert.rejects(stage.saveNodesAndBindings(canvas.id, [{
+      id: 'rolled-back', kind: 'prose', intent: 'import', title: '事务回滚',
+    }], [{ sourceNodeId: 'render', targetNodeId: 'input', inputSlot: 'prompt', position: 0 }]), /形成环/);
+    assert.deepEqual((await stage.getCanvas(canvas.id))?.nodes.map(({ id }) => id).sort(), ['input', 'render']);
+    const edited = await stage.updateNodeParams(canvas.id, 'render', { params: { durationSeconds: 4 } });
+    assert.equal(edited.state.rev, 1);
+    assert.equal(edited.state.dirty, true);
+    await stage.updateNodeParams(canvas.id, 'render', { pinned: true });
+    await assert.rejects(stage.updateNodeParams(canvas.id, 'render', { params: {}, pinned: false }), /已锁定/);
+    await assert.rejects(project.execution.createRun(project.request), /已锁定/);
+  });
+
+  test('并发和连续重投命中三层幂等，任务、执行和冻结各一行', async () => {
+    const { execution, request, billing } = await fixture(scope, 'idempotency');
+    const reserve = { idemKey: idem('reserve-free'), computePoints: 0, currency: 'CNY', costMicros: 0n } as const;
+    const submission = { ...request, tasks: [{ ...request.tasks[0]!, reserve }] };
+    const [first, second, third] = await Promise.all(Array.from({ length: 3 }, () => execution.createRun(submission)));
+    assert.ok(first && second && third && first.tasks[0]);
+    assert.deepEqual(second, first);
+    assert.deepEqual(third, first);
+    assert.deepEqual(await execution.createRun({ ...submission, clientToken: 'new-client-token' }), first);
+    await assert.rejects(execution.createRun({
+      ...submission, clientToken: 'conflicting-client',
+      tasks: [{ ...submission.tasks[0]!, reserve: { ...reserve, computePoints: -1 } }],
+    }), /账本幂等键/);
+    const taskId = first.tasks[0].id;
+    const record = { ...reserve, kind: 'reserve', taskId } as const;
+    const [a, b, c] = await Promise.all(Array.from({ length: 3 }, () => billing.recordLedgerEntry(record)));
+    assert.deepEqual(a, b);
+    assert.deepEqual(a, c);
+    assert.deepEqual(await billing.recordLedgerEntry(record), a);
+    const token = `${databaseName}:run:${idem(JSON.stringify(['cn', LOCAL_TENANT_ID, request.clientToken]))}`;
+    assert.ok(await redis!.ttl(token) > 0);
+    await assert.rejects(execution.createRun({ ...submission, tasks: [{ ...submission.tasks[0]!, idemKey: idem('new-task') }] }), /幂等令牌/);
+    assert.equal((await db.select().from(nodeTask).where(eq(nodeTask.idemKey, submission.tasks[0]!.idemKey))).length, 1);
+    assert.equal((await db.select().from(run).where(eq(run.canvasId, request.canvasId))).length, 1);
+    assert.equal((await db.select().from(ledger).where(eq(ledger.idemKey, reserve.idemKey))).length, 1);
+    await assert.rejects(billing.recordLedgerEntry({ ...record, computePoints: -0.5 }), RangeError);
+  });
+
+  test('余额不足回滚任务与执行，结算和退款使用同一冻结流水', async () => {
+    const { execution, request, billing } = await fixture(scope, 'billing');
+    const money = { currency: 'CNY', costMicros: 0n } as const;
+    const submission = { ...request, tasks: [{
+      ...request.tasks[0]!, reserve: { ...money, idemKey: idem('freeze'), computePoints: -8 },
+    }] };
+    await assert.rejects(execution.createRun(submission), /积分不足/);
+    assert.equal((await db.select().from(run).where(eq(run.canvasId, request.canvasId))).length, 0);
+    await billing.recordLedgerEntry({ ...money, kind: 'grant', idemKey: idem('grant'), computePoints: 10 });
+    const { tasks: [task] } = await execution.createRun(submission);
+    assert.ok(task);
+    const settlement = {
+      ...money, kind: 'settle', idemKey: idem('settle'), taskId: task.id, computePoints: 0, settledPoints: 5, costMicros: 900n,
+    } as const;
+    await assert.rejects(billing.recordLedgerEntry(settlement), /成功后才能结算/);
+    await execution.updateTaskStatus(task.id, { status: 'succeeded', progress: 100 });
+    await billing.recordLedgerEntry(settlement);
+    await assert.rejects(billing.recordLedgerEntry({
+      ...money, kind: 'refund', idemKey: idem('refund'), taskId: task.id, computePoints: 8,
+    }), /未使用部分/);
+    await billing.recordLedgerEntry({ ...money, kind: 'refund', idemKey: idem('refund'), taskId: task.id, computePoints: 3 });
+    const entries = await db.select().from(ledger).where(eq(ledger.tenantId, scope.tenantId));
+    assert.equal(entries.reduce((total, { computePoints }) => total + computePoints, 0), 5);
+  });
+
+  test('产物重投不重复加引用，相同摘要和幂等键在不同租户各自独立', async () => {
+    const a = await fixture(scope, 'artifact');
+    const b = await fixture(other, 'artifact');
+    const [first, second] = await Promise.all([a.execution.createRun(a.request), b.execution.createRun(b.request)]);
+    const taskA = first.tasks[0];
+    const taskB = second.tasks[0];
+    assert.ok(taskA && taskB);
+    const blobDigest = idem('same-file');
+    const output = { blobDigest, mediaKind: 'video', mediaType: 'video/mp4', storageKey: 'object/a', rev: 0, upstreamRevs: { input: 0 } } as const;
+    await a.execution.updateTaskStatus(taskA.id, { status: 'running', progress: 25, vendorJobId: 'vendor:sample:1' });
+    const [assetA, replay, assetB] = await Promise.all([
+      a.execution.persistTaskOutput(taskA.id, output), a.execution.persistTaskOutput(taskA.id, output),
+      b.execution.persistTaskOutput(taskB.id, { ...output, storageKey: 'object/b' }),
+    ]);
+    assert.equal(assetA.id, replay.id);
+    assert.notEqual(assetA.id, assetB.id);
+    const sameDigest = await db.select().from(blob).where(eq(blob.digest, blobDigest));
+    assert.deepEqual(sameDigest.map(({ storageKey, refCount }) => [storageKey, refCount]).sort(), [['object/a', 1], ['object/b', 1]]);
+    const node = (await a.stage.getCanvas(a.canvas.id))?.nodes.find(({ id }) => id === 'render');
+    assert.deepEqual(node?.state.consumed, { rev: 1, upstreamRevs: { input: 0 } });
+    assert.equal(node?.state.dirty, false);
+    assert.equal(node?.state.primaryArtifactId, assetA.id);
+    assert.equal((await a.execution.getTask(taskA.id))?.vendorJobId, 'vendor:sample:1');
+    assert.equal((await db.select().from(run).where(and(eq(run.id, first.run.id), eq(run.status, 'succeeded')))).length, 1);
+    await assert.rejects(a.plan.setShotPrimaryArtifact(a.shot.id, 'render', assetB.id), /不存在/);
+    assert.equal((await a.plan.setShotPrimaryArtifact(a.shot.id, 'render', assetA.id)).primaryArtifactId, assetA.id);
+    await a.stage.updateNodeParams(a.canvas.id, 'input', { params: { prompt: '修改' } });
+    assert.equal((await a.stage.getCanvas(a.canvas.id))?.nodes.find(({ id }) => id === 'render')?.state.dirty, true);
+
+    const newTask = await a.execution.createRun({
+      ...a.request, clientToken: 'rerender-client', tasks: [{ nodeId: 'render', idemKey: idem('rerender') }],
+    });
+    await a.execution.persistTaskOutput(newTask.tasks[0]!.id, { ...output, rev: 1, upstreamRevs: { input: 1 } });
+    assert.equal((await db.select().from(blob).where(and(eq(blob.digest, blobDigest), eq(blob.tenantId, scope.tenantId))))[0]?.refCount, 2);
+  });
+});

@@ -1,11 +1,20 @@
 -- 在初始表迁移之后、应用访问数据库之前执行。
 BEGIN;
 
-ALTER TABLE shot ADD CONSTRAINT shot_primary_artifact_fk
-  FOREIGN KEY (tenant_id, region, primary_artifact_id)
-  REFERENCES artifact (tenant_id, region, id);
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'shot'::regclass AND conname = 'shot_primary_artifact_fk'
+  ) THEN
+    ALTER TABLE shot ADD CONSTRAINT shot_primary_artifact_fk
+      FOREIGN KEY (tenant_id, region, primary_artifact_id)
+      REFERENCES artifact (tenant_id, region, id);
+  END IF;
+END;
+$$;
 
-CREATE FUNCTION reject_ledger_mutation() RETURNS trigger
+CREATE OR REPLACE FUNCTION reject_ledger_mutation() RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
@@ -13,7 +22,7 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER ledger_append_only
+CREATE OR REPLACE TRIGGER ledger_append_only
   BEFORE UPDATE OR DELETE OR TRUNCATE ON ledger
   FOR EACH STATEMENT EXECUTE FUNCTION reject_ledger_mutation();
 
