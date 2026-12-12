@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
   ExecutionRepository, LedgerRepository, PlanRepository, StageRepository, artifact, blob, ledger, nodeTask, run, tenant,
@@ -91,10 +91,12 @@ export function createPersistentHandlers(options: {
       }
       const referenceIds = params.referenceArtifactIds ?? [];
       const references = referenceIds.length ? await db.select().from(artifact).where(and(
-        liveScope(artifact, scope), eq(artifact.canvasId, task.canvasId), eq(artifact.mediaKind, 'image'),
+        liveScope(artifact, scope),
+        or(eq(artifact.canvasId, task.canvasId), isNull(artifact.canvasId)),
+        eq(artifact.mediaKind, 'image'),
         inArray(artifact.id, referenceIds),
       )) : [];
-      if (references.length !== new Set(referenceIds).size) throw new Error('参考图不属于当前画布或已不可用');
+      if (references.length !== new Set(referenceIds).size) throw new Error('参考图不属于当前租户画布或已不可用');
       for (const reference of references) {
         if (reference.nodeId && reference.rev !== null) upstreamRevs[reference.nodeId] = reference.rev;
       }
@@ -171,6 +173,37 @@ export function createPersistentHandlers(options: {
       }
       const [latest] = await db.select().from(run).where(and(liveScope(run, scope), eq(run.id, runId)));
       if (latest && isRunComplete(latest.status)) await publish(completedEvent(latest));
+    },
+    async onGenerationFailed(work: RunWork, error: Error) {
+      const { scope, runId } = work;
+      const reason = (error.message || '队列执行失败').slice(0, 500);
+      const events: RunProgressEvent[] = [];
+      const finalRun = await db.transaction(async (tx) => {
+        await tx.select({ id: tenant.tenantId }).from(tenant).where(liveScope(tenant, scope)).for('update');
+        const transactionalDb = repositoryConnection(tx);
+        const tasks = new ExecutionRepository(transactionalDb, scope, tokens);
+        const billing = new LedgerRepository(transactionalDb, scope);
+        const rows = await tx.select().from(nodeTask).where(and(liveScope(nodeTask, scope), eq(nodeTask.runId, runId)));
+        for (const item of rows) {
+          if (isTaskComplete(item.status)) continue;
+          const updated = await tasks.updateTaskStatus(item.id, { status: 'failed' });
+          const [reserve] = await tx.select().from(ledger).where(and(
+            liveScope(ledger, scope), eq(ledger.taskId, item.id), eq(ledger.kind, 'reserve'),
+          ));
+          if (reserve) {
+            await billing.recordLedgerEntry({
+              kind: 'refund', taskId: item.id, idemKey: hashKey({ taskId: item.id, kind: 'refund' }),
+              currency: reserve.currency, costMicros: 0n, computePoints: -reserve.computePoints,
+            });
+          }
+          await redis.set('studio:task-error:' + item.id, reason, 'EX', 86400);
+          events.push(taskEvent(updated, undefined, reason));
+        }
+        const [latest] = await tx.select().from(run).where(and(liveScope(run, scope), eq(run.id, runId)));
+        return latest;
+      });
+      for (const ev of events) await publish(ev);
+      if (finalRun && isRunComplete(finalRun.status)) await publish(completedEvent(finalRun));
     },
     async export(work: ExportWork) {
       const { scope, episodeId, mode, exportId } = work;

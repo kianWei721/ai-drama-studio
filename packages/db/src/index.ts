@@ -2,6 +2,7 @@ export * from './schema.ts';
 export { bootstrapSchema, createDb, createDbPool } from './database.ts';
 export type { Db } from './database.ts';
 export { PlanRepository, LOCAL_TENANT_ID } from './plan-repository.ts';
+export { AssetRepository } from './asset-repository.ts';
 export { StageRepository } from './stage-repository.ts';
 export { ExecutionRepository } from './execution-repository.ts';
 export type { RunSubmission, RunTokenStore } from './execution-repository.ts';

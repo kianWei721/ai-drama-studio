@@ -1,16 +1,24 @@
-import { Body, Controller, Get, HttpException, Inject, Module, Param, Post, Req } from '@nestjs/common';
+import { Body, Controller, Get, HttpException, Inject, Module, Param, Patch, Post, Req } from '@nestjs/common';
 import type { FastifyRequest } from 'fastify';
-import { and, asc, eq, inArray, notInArray, or } from 'drizzle-orm';
+import { and, asc, eq, inArray, notInArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { PlanRepository, StageRepository, canvas, episode, node, nodeBinding, nodeState, run, shot } from '@ai-drama-studio/db';
+import {
+  AssetRepository, PlanRepository, StageRepository, canvas, episode, node, nodeBinding, nodeState, run, shot,
+} from '@ai-drama-studio/db';
 import type { Db, RepositoryScope } from '@ai-drama-studio/db';
 import { blobDigest } from '@ai-drama-studio/adapters-region';
 import type { GeneratedOutput } from '@ai-drama-studio/adapters-engine';
-import { canonicalParamsSchema, exportRequestSchema, shotSchema, splitStoryRequestSchema } from '@ai-drama-studio/contracts';
+import {
+  bindShotCastRequestSchema, canonicalParamsSchema, exportRequestSchema, shotSchema,
+  splitStoryRequestSchema, updateShotRequestSchema,
+} from '@ai-drama-studio/contracts';
 import type { Binding, Shot } from '@ai-drama-studio/contracts';
-import { computeShotBudget, normalizeShotDurations, projectShotToNodes } from '@ai-drama-studio/domain';
+import {
+  composeShotPrompt, computeShotBudget, normalizeShotDurations, projectShotToNodes,
+} from '@ai-drama-studio/domain';
+import type { CastSubject } from '@ai-drama-studio/domain';
 import { KEYFRAME_ENGINE, MOTION_ENGINE, SPLIT_ENGINE, hashKey, liveScope, mockShots } from '@ai-drama-studio/worker';
-import { wireEpisode, wireGraph, wireShot } from '../../serializers.ts';
+import { wireEpisode, wireGraph, wireNode, wireShot } from '../../serializers.ts';
 import { apiError, found, parse, Studio } from '../../studio.module.ts';
 
 const productionInput = z.strictObject({
@@ -44,10 +52,11 @@ class ProductionController {
       const plan = new PlanRepository(db, scope);
       const production = await plan.createProduction(input.title);
       const createdEpisode = await plan.createEpisode({
-        productionId: production.id, title: '第 1 集', position: 0, targetDurationMs: input.targetDurationSeconds * 1000,
+        productionId: production.id, title: '第 1 集', position: 0,
+        targetDurationMs: input.targetDurationSeconds * 1000,
+        aspectRatio: input.aspectRatio ?? '16:9',
       });
       const stage = await new StageRepository(db, scope).createCanvas({ productionId: production.id, title: input.title });
-      if (input.aspectRatio) await this.studio.redis.set('studio:canvas-aspect:' + stage.id, input.aspectRatio);
       return {
         production: { id: production.id, title: production.title }, episode: wireEpisode(createdEpisode),
         canvas: { id: stage.id, productionId: production.id, episodeId: createdEpisode.id },
@@ -112,7 +121,7 @@ class ProductionController {
       ...draft, durationMs: durationSeconds,
     })), input.targetDurationSeconds, { minMs: minSeconds, maxMs: Math.floor(budget.maxShotDurationMs / 1000) });
     const canvasId = result.canvas.id;
-    const aspectRatio = canonicalParamsSchema.shape.aspectRatio.safeParse(await this.studio.redis.get('studio:canvas-aspect:' + canvasId) ?? '16:9');
+    const aspectRatio = canonicalParamsSchema.shape.aspectRatio.safeParse(result.episode.aspectRatio);
     return this.studio.transaction(async (db) => {
       const [locked] = await db.select().from(canvas).where(and(liveScope(canvas, scope), eq(canvas.id, canvasId))).for('update');
       found(locked, '画布');
@@ -191,6 +200,237 @@ class ProductionController {
 @Controller('shots')
 class ShotsController {
   constructor(@Inject(Studio) private readonly studio: Studio) {}
+
+  @Patch(':shotId')
+  async update(@Req() request: FastifyRequest, @Param('shotId') shotId: string, @Body() body: unknown) {
+    const input = parse(updateShotRequestSchema, body);
+    const scope = await this.studio.scope(request);
+    return this.studio.transaction(async (db) => {
+      const plan = new PlanRepository(db, scope);
+      const current = found(await plan.getShot(shotId), '镜头');
+      const ep = found(await plan.getEpisode(current.episodeId), '剧集');
+      const [stageRow] = await db.select().from(canvas)
+        .where(and(liveScope(canvas, scope), eq(canvas.productionId, ep.productionId)))
+        .orderBy(asc(canvas.createdAt)).limit(1).for('update');
+      const canvasRow = found(stageRow, '画布');
+      const [active] = await db.select({ id: run.id }).from(run)
+        .where(and(liveScope(run, scope), eq(run.canvasId, canvasRow.id),
+          notInArray(run.status, ['succeeded', 'partially_failed', 'failed', 'cancelled']))).limit(1);
+      if (active) apiError(409, 'run_active', '请等待当前执行完成后再编辑镜头');
+      const updatedRow = found(await plan.updateShot(shotId, {
+        ...(input.title !== undefined && { title: input.title }),
+        ...(input.script !== undefined && { script: input.script }),
+        ...(input.storyboard !== undefined && { storyboard: input.storyboard }),
+        ...(input.dialogue !== undefined && { dialogue: input.dialogue }),
+        ...(input.shotSize !== undefined && { shotSize: input.shotSize }),
+        ...(input.shotAngle !== undefined && { shotAngle: input.shotAngle }),
+        ...(input.durationSeconds !== undefined && { durationMs: input.durationSeconds * 1000 }),
+      }), '镜头');
+      const wiredShot = wireShot(updatedRow);
+      const stageRepo = new StageRepository(db, scope);
+      const graph = found(await stageRepo.getCanvas(canvasRow.id), '画布');
+      const existingNodes = graph.nodes.map(wireNode);
+      const projected = projectShotToNodes(wiredShot, existingNodes, {
+        keyframe: { engineId: KEYFRAME_ENGINE },
+        motion: { engineId: MOTION_ENGINE },
+      });
+      const updatedManaged: typeof projected = [];
+      for (const nextNode of projected) {
+        if (nextNode.sourceShotId !== shotId) continue;
+        const prev = existingNodes.find((n) => n.id === nextNode.id);
+        if (!prev) continue;
+        if (prev.state.pinned) {
+          if (nextNode.state.dirty && !prev.state.dirty) {
+            await db.update(nodeState).set({ dirty: true })
+              .where(and(liveScope(nodeState, scope), eq(nodeState.canvasId, canvasRow.id), eq(nodeState.nodeId, nextNode.id)));
+          }
+          updatedManaged.push(nextNode);
+          continue;
+        }
+        if (prev.text !== nextNode.text || prev.title !== nextNode.title || prev.state.rev !== nextNode.state.rev) {
+          const prevDefaultPrompt = prev.text.trim().slice(0, 8000);
+          const hasCustomPrompt = (prev.slotRole === 'keyframe' || prev.slotRole === 'motion')
+            && (
+              (prev.params.referenceArtifactIds?.length ?? 0) > 0
+              || (!!prev.params.prompt && prev.params.prompt !== prevDefaultPrompt)
+            );
+          const nextParams = canonicalParamsSchema.parse({
+            ...nextNode.params,
+            ...(nextNode.engineRef && !hasCustomPrompt
+              ? { prompt: nextNode.text.trim().slice(0, 8000) || undefined }
+              : {}),
+          });
+          const [bumped] = await db.update(nodeState)
+            .set({ rev: sql`${nodeState.rev} + 1`, dirty: true, status: 'draft' })
+            .where(and(
+              liveScope(nodeState, scope),
+              eq(nodeState.canvasId, canvasRow.id),
+              eq(nodeState.nodeId, nextNode.id),
+              eq(nodeState.pinned, false),
+            ))
+            .returning({ rev: nodeState.rev });
+          if (!bumped) {
+            await db.update(nodeState).set({ dirty: true })
+              .where(and(liveScope(nodeState, scope), eq(nodeState.canvasId, canvasRow.id), eq(nodeState.nodeId, nextNode.id)));
+            updatedManaged.push({ ...prev, state: { ...prev.state, pinned: true, dirty: true } });
+            continue;
+          }
+          await db.update(node).set({ title: nextNode.title, text: nextNode.text, params: nextParams })
+            .where(and(liveScope(node, scope), eq(node.canvasId, canvasRow.id), eq(node.id, nextNode.id)));
+          updatedManaged.push({
+            ...nextNode,
+            params: nextParams,
+            state: { ...nextNode.state, rev: Number(bumped.rev), dirty: true, status: 'draft' },
+          });
+        } else {
+          updatedManaged.push(prev);
+        }
+      }
+      return { shot: wiredShot, nodes: updatedManaged };
+    });
+  }
+
+  @Post(':shotId/cast')
+  async bindCast(@Req() request: FastifyRequest, @Param('shotId') shotId: string, @Body() body: unknown) {
+    const input = parse(bindShotCastRequestSchema, body);
+    const scope = await this.studio.scope(request);
+    return this.studio.transaction(async (db) => {
+      const plan = new PlanRepository(db, scope);
+      const assets = new AssetRepository(db, scope);
+      const current = found(await plan.getShot(shotId), '镜头');
+      const ep = found(await plan.getEpisode(current.episodeId), '剧集');
+      const [stageRow] = await db.select().from(canvas)
+        .where(and(liveScope(canvas, scope), eq(canvas.productionId, ep.productionId)))
+        .orderBy(asc(canvas.createdAt)).limit(1).for('update');
+      const canvasRow = found(stageRow, '画布');
+      const [active] = await db.select({ id: run.id }).from(run)
+        .where(and(liveScope(run, scope), eq(run.canvasId, canvasRow.id),
+          notInArray(run.status, ['succeeded', 'partially_failed', 'failed', 'cancelled']))).limit(1);
+      if (active) apiError(409, 'run_active', '请等待当前执行完成后再绑定角色与预设');
+      const variants = await assets.listVariantsByIds(input.variantIds);
+      if (variants.length !== new Set(input.variantIds).size) {
+        apiError(400, 'invalid_variant', '存在无效或不属于当前租户的角色变体');
+      }
+      const chars = await assets.listCharacters(ep.productionId);
+      const charMap = new Map(chars.map((c) => [c.id, c]));
+      const cast: CastSubject[] = [];
+      const refIds: string[] = [];
+      for (const v of variants) {
+        const c = charMap.get(v.characterId);
+        if (!c) apiError(400, 'invalid_variant', '角色变体不属于当前作品');
+        cast.push({
+          characterName: c.name,
+          characterDescription: c.description,
+          variantName: v.name,
+          variantDescription: v.description,
+        });
+        refIds.push(...v.referenceArtifactIds);
+      }
+      const selectedLook = input.lookId ? found(await assets.getLook(input.lookId), '风格') : null;
+      if (selectedLook && selectedLook.productionId !== ep.productionId) apiError(400, 'invalid_look', '风格不属于当前作品');
+      const selectedPlace = input.placeId ? found(await assets.getPlace(input.placeId), '场景') : null;
+      if (selectedPlace && selectedPlace.productionId !== ep.productionId) apiError(400, 'invalid_place', '场景不属于当前作品');
+      const selectedProps = input.propIds?.length ? await assets.listPropsByIds(input.propIds) : [];
+      if (input.propIds?.length && selectedProps.length !== new Set(input.propIds).size) {
+        apiError(400, 'invalid_prop', '存在无效或不属于当前租户的道具');
+      }
+      if (selectedProps.some((p) => p.productionId !== ep.productionId)) apiError(400, 'invalid_prop', '道具不属于当前作品');
+      if (selectedPlace) refIds.push(...selectedPlace.referenceArtifactIds);
+      for (const item of selectedProps) refIds.push(...item.referenceArtifactIds);
+      const uniqueRefIds = [...new Set(refIds)].slice(0, 8);
+
+      const wiredShot = wireShot(current);
+      const imagePrompt = composeShotPrompt({
+        shot: wiredShot, cast, look: selectedLook, place: selectedPlace, props: selectedProps,
+        presetId: input.presetId ?? null, mediaKind: 'image',
+      });
+      const videoPrompt = composeShotPrompt({
+        shot: wiredShot, cast, look: selectedLook, place: selectedPlace, props: selectedProps,
+        presetId: input.presetId ?? null, mediaKind: 'video', isDraftVideo: true,
+      });
+
+      const stageRepo = new StageRepository(db, scope);
+      const graph = found(await stageRepo.getCanvas(canvasRow.id), '画布');
+      const registry = this.studio.config.ports.vendorAdapterRegistry;
+      const imageCaps = registry.list('image');
+      const canResolveImage = (engineId: string) => {
+        try {
+          return !!registry.resolve({ engineId }, 'image');
+        } catch {
+          return false;
+        }
+      };
+      const targets = graph.nodes.filter((n) => n.sourceShotId === shotId && (n.slotRole === 'keyframe' || n.slotRole === 'motion'));
+      const updatedNodes = [];
+      let effectiveRefIds = uniqueRefIds;
+      let engineSwitchedTo: string | null = null;
+      let warning: string | null = null;
+
+      for (const target of targets) {
+        if (target.state.pinned) {
+          await db.update(nodeState).set({ dirty: true })
+            .where(and(liveScope(nodeState, scope), eq(nodeState.canvasId, canvasRow.id), eq(nodeState.nodeId, target.id)));
+          const refreshed = wireNode(target);
+          updatedNodes.push({ ...refreshed, state: { ...refreshed.state, dirty: true } });
+          continue;
+        }
+        const nextPrompt = target.slotRole === 'keyframe' ? imagePrompt : videoPrompt;
+        let nextEngineRef = target.engineRef ?? undefined;
+        let targetRefIds: string[] | undefined;
+
+        if (target.slotRole === 'keyframe') {
+          const currentCap = imageCaps.find((c) => c.engineId === target.engineRef?.engineId);
+          const currentMax = currentCap?.maxReferenceCount ?? 0;
+          if (uniqueRefIds.length > currentMax) {
+            const preferredOrder = ['cn.volc.seedream-5-5', 'cn.volc.seedream-4-0', 'cn.volc.seedream-5-0-pro'];
+            const eligible = imageCaps
+              .filter((c) => c.maxReferenceCount >= uniqueRefIds.length && canResolveImage(c.engineId))
+              .sort((a, b) => {
+                const ia = preferredOrder.indexOf(a.engineId);
+                const ib = preferredOrder.indexOf(b.engineId);
+                return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+              });
+            const upgraded = eligible[0];
+            if (upgraded) {
+              nextEngineRef = { engineId: upgraded.engineId };
+              engineSwitchedTo = upgraded.engineId;
+              effectiveRefIds = uniqueRefIds.slice(0, upgraded.maxReferenceCount);
+            } else {
+              effectiveRefIds = uniqueRefIds.slice(0, currentMax);
+              warning = '当前已配置的图片引擎不支持参考图输入，已注入角色外貌提示词；配置支持参考图的引擎后可启用参考图一致性';
+            }
+          }
+          targetRefIds = effectiveRefIds;
+        }
+
+        const nextParams = canonicalParamsSchema.parse({
+          ...target.params,
+          prompt: nextPrompt.slice(0, 8000),
+          ...(targetRefIds !== undefined ? { referenceArtifactIds: targetRefIds } : {}),
+        });
+        try {
+          const saved = await stageRepo.updateNodeParams(canvasRow.id, target.id, {
+            params: nextParams,
+            ...(nextEngineRef && nextEngineRef.engineId !== target.engineRef?.engineId ? { engineRef: nextEngineRef } : {}),
+          });
+          updatedNodes.push(wireNode(saved));
+        } catch (error) {
+          if (error instanceof Error && error.message === '已锁定节点禁止覆盖内容') {
+            apiError(409, 'pinned_node', error.message);
+          }
+          throw error;
+        }
+      }
+      return {
+        shotId,
+        referenceArtifactIds: effectiveRefIds,
+        engineSwitchedTo,
+        warning,
+        prompts: { image: imagePrompt, video: videoPrompt },
+        nodes: updatedNodes,
+      };
+    });
+  }
 
   @Post(':shotId/primary')
   async primary(@Req() request: FastifyRequest, @Param('shotId') shotId: string, @Body() body: unknown) {

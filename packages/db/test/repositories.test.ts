@@ -4,7 +4,7 @@ import { after, before, describe, test } from 'node:test';
 import { Redis } from 'ioredis';
 import { and, eq } from 'drizzle-orm';
 import {
-  bootstrapSchema, createDb, createDbPool, createRedisRunTokenStore, ExecutionRepository,
+  AssetRepository, bootstrapSchema, createDb, createDbPool, createRedisRunTokenStore, ExecutionRepository,
   LedgerRepository, LOCAL_TENANT_ID, PlanRepository, StageRepository,
   blob, ledger, nodeTask, run,
 } from '../src/index.ts';
@@ -86,17 +86,40 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     return { plan, stage, execution, billing, production, episode, shot, canvas, request };
   }
 
-  test('并发引导得到十五张业务表，并启用指针外键和追加流水触发器', async () => {
+  test('并发引导得到十八张业务表，并启用指针外键、追加流水触发器与 M2 资产仓储', async () => {
     const result = await pool.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public' order by tablename");
     assert.deepEqual(result.rows.map(({ tablename }) => tablename), [
-      'artifact', 'blob', 'canvas', 'character', 'character_variant', 'episode', 'ledger', 'node', 'node_binding',
-      'node_state', 'node_task', 'production', 'run', 'shot', 'tenant',
+      'artifact', 'blob', 'canvas', 'character', 'character_variant', 'episode', 'ledger', 'look', 'node',
+      'node_binding', 'node_state', 'node_task', 'place', 'production', 'prop', 'run', 'shot', 'tenant',
     ]);
     assert.equal(Math.floor(Number((await pool.query('show server_version_num')).rows[0].server_version_num) / 10_000), 16);
     assert.match(await redis!.info('server'), /redis_version:7\./);
     await assert.rejects(pool.query('truncate ledger'), { code: '55000' });
     await assert.rejects(pool.query('update ledger set points = 0'), { code: '55000' });
     await assert.rejects(pool.query('delete from ledger'), { code: '55000' });
+
+    const plan = new PlanRepository(db, scope);
+    const assets = new AssetRepository(db, scope);
+    const prod = await plan.createProduction('M2 角色圣经');
+    const ep = await plan.createEpisode({ productionId: prod.id, title: '竖屏第1集', position: 0, aspectRatio: '9:16' });
+    assert.equal(ep.aspectRatio, '9:16');
+    const imported = await assets.createImportedArtifact({
+      digest: idem('ref-portrait'), storageKey: `${idem('ref-portrait').slice(0, 2)}/${idem('ref-portrait')}`,
+      mediaKind: 'image', mediaType: 'image/png',
+    });
+    const char = await assets.createCharacter(prod.id, { name: '林砚', description: '银色细框眼镜' });
+    const variant = await assets.createCharacterVariant(char.id, {
+      name: '深灰风衣', description: '长款风衣配黑高领', referenceArtifactIds: [imported.id],
+    });
+    const lk = await assets.createLook(prod.id, { name: '冷灰胶片', description: '写实摄影', palette: '冷灰', lighting: '侧逆光' });
+    const pl = await assets.createPlace(prod.id, { name: '站台', description: '雨夜积水', referenceArtifactIds: [] });
+    const pr = await assets.createProp(prod.id, { name: '信封', description: '牛皮纸', referenceArtifactIds: [] });
+    assert.equal((await assets.listCharacters(prod.id)).length, 1);
+    assert.deepEqual((await assets.listVariantsByIds([variant.id]))[0]?.referenceArtifactIds, [imported.id]);
+    assert.equal((await assets.listLooks(prod.id))[0]?.id, lk.id);
+    assert.equal((await assets.listPlaces(prod.id))[0]?.id, pl.id);
+    assert.equal((await assets.listProps(prod.id))[0]?.id, pr.id);
+    assert.equal((await new AssetRepository(db, other).listCharacters(prod.id)).length, 0);
 
     const project = await fixture(scope, 'invariants');
     assert.match(project.production.id, /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);

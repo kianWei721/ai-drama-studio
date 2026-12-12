@@ -2,7 +2,7 @@ import { Global, HttpException, Module } from '@nestjs/common';
 import { setTimeout } from 'node:timers/promises';
 import { Queue } from 'bullmq';
 import { Redis } from 'ioredis';
-import { bootstrapSchema, createDb, createDbPool, LOCAL_TENANT_ID, PlanRepository } from '@ai-drama-studio/db';
+import { bootstrapSchema, createDb, createDbPool, LedgerRepository, LOCAL_TENANT_ID, PlanRepository } from '@ai-drama-studio/db';
 import type { Db, RepositoryScope } from '@ai-drama-studio/db';
 import { createStudioConfig, EXPORT_QUEUE, GENERATION_QUEUE, repositoryConnection } from '@ai-drama-studio/worker';
 import type { ExportDownloads, ExportWork, RunWork } from '@ai-drama-studio/worker';
@@ -32,6 +32,7 @@ export class Studio {
   });
   readonly generation = new Queue<RunWork>(GENERATION_QUEUE, { connection: this.redis, prefix: this.config.queuePrefix });
   readonly exports = new Queue<ExportWork, ExportDownloads>(EXPORT_QUEUE, { connection: this.redis, prefix: this.config.queuePrefix });
+  private localTenantSeedPromise: Promise<void> | null = null;
 
   constructor() {
     this.redis.on('error', (error) => console.error(error.message));
@@ -39,7 +40,30 @@ export class Studio {
   }
 
   async onModuleInit() {
-    if (this.config.profile.mode === 'local') await bootstrapSchema(this.pool);
+    if (this.config.profile.mode === 'local') {
+      await bootstrapSchema(this.pool);
+      await this.ensureLocalTenantSeeded();
+    }
+  }
+
+  private ensureLocalTenantSeeded(): Promise<void> {
+    if (!this.localTenantSeedPromise) {
+      const localScope: RepositoryScope = { tenantId: LOCAL_TENANT_ID, region: this.config.profile.region };
+      this.localTenantSeedPromise = (async () => {
+        await new PlanRepository(this.db, localScope).upsertLocalTenant();
+        await new LedgerRepository(this.db, localScope).recordLedgerEntry({
+          idemKey: 'local:dev-grant',
+          kind: 'grant',
+          currency: this.config.profile.region === 'global' ? 'USD' : 'CNY',
+          computePoints: 10_000,
+          costMicros: 0n,
+        });
+      })().catch((error) => {
+        this.localTenantSeedPromise = null;
+        throw error;
+      });
+    }
+    return this.localTenantSeedPromise;
   }
 
   async dbHealth() {
@@ -74,8 +98,11 @@ export class Studio {
     }
     const scope = { tenantId, region: this.config.profile.region };
     const plan = new PlanRepository(this.db, scope);
-    if (tenantId === LOCAL_TENANT_ID && this.config.profile.mode === 'local') await plan.upsertLocalTenant();
-    else found(await plan.getTenant(), '租户');
+    if (tenantId === LOCAL_TENANT_ID && this.config.profile.mode === 'local') {
+      await this.ensureLocalTenantSeeded();
+    } else {
+      found(await plan.getTenant(), '租户');
+    }
     return scope;
   }
 

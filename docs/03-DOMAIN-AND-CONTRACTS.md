@@ -2,10 +2,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档状态 | v0.1 · 契约基线（已定稿） |
+| 文档状态 | v0.2 · M1+M2 契约基线（含资产库与导演预设增量） |
 | 决策效力 | **本文是命名的唯一权威**。文档之间、代码与文档之间冲突时，以本文为准 |
 | 适用范围 | API、数据库、事件、区域端口、UI 参数契约 |
-| 最后更新 | 2026-12-11 |
+| 最后更新 | 2026-12-12 |
 
 ---
 
@@ -119,17 +119,18 @@ membership(tenant_id, user_id, role, seat_type)
 ### 3.4.2 计划（Plan）
 
 ```text
-production(id, tenant_id, owner_id, title, look_id, created_at)
-episode(id, production_id, title, ord, target_duration_ms, status)
-shot(id, episode_id, ord, duration_ms, payload_json, status, locked, outputs_json)
-  -- UNIQUE(episode_id, ord)
-  -- payload_json: 台词、出场角色、场景引用、镜头简述等
-  -- outputs_json: 仅产物指针白名单（见 §3.5.4）
-character(id, production_id, name, bible_json)          -- 角色圣经（Canonical 规格 + 锚点）
-character_variant(id, character_id, version, label, overrides_json)
-place(id, production_id, name, anchors_json)
-prop(id, production_id, name, anchors_json)
-look(id, production_id, name, spec_json)
+production(id, tenant_id, region, title, created_at, updated_at, deleted_at)
+episode(id, tenant_id, region, production_id, position, title, target_duration_ms, aspect_ratio)
+  -- aspect_ratio ∈ '1:1'|'4:3'|'3:4'|'16:9'|'9:16'（默认 '16:9'）
+shot(id, tenant_id, region, episode_id, position, title, script, storyboard, dialogue,
+     shot_size, shot_angle, duration_ms, status, primary_artifact_id)
+  -- UNIQUE(episode_id, position) WHERE deleted_at IS NULL
+  -- primary_artifact_id: 仅产物指针回写，禁止从画布覆盖剧本/分镜/对白
+character(id, tenant_id, region, production_id, name, description)
+character_variant(id, tenant_id, region, character_id, name, description, reference_artifact_ids)
+look(id, tenant_id, region, production_id, name, description, palette, lighting)
+place(id, tenant_id, region, production_id, name, description, reference_artifact_ids)
+prop(id, tenant_id, region, production_id, name, description, reference_artifact_ids)
 ```
 
 ### 3.4.3 现场（Stage）
@@ -478,16 +479,13 @@ interface CanonicalError {
 
 | 资源 | 端点（示意） |
 |---|---|
-| 项目 / 集 / 镜 | `GET/POST /productions`、`/episodes`、`/shots` |
-| 重新展开 | `POST /shots/{shotId}/reproject` |
-| 画布 / 节点 / 绑定 | `GET/PATCH /canvases/{canvasId}`、`/nodes`、`/bindings` |
-| 报价 | `POST /quotes`、`GET /quotes/{quoteId}` |
-| 执行 | `POST /runs`、`GET /runs/{runId}`、`POST /runs/{runId}/cancel` |
-| 任务 | `GET /tasks/{taskId}` |
-| 导出 | `POST /exports`、`GET /exports/{exportId}` |
-| 账本 | `GET /ledger/entries`（不含内部成本） |
-| 合规 | `GET /compliance/records`（本人租户范围） |
-| 事件流 | `GET /runs/{runId}/events`（SSE） |
+| 项目 / 集 / 镜 | `GET/POST /api/productions`、`POST /api/productions/{id}/split`、`PATCH /api/shots/{shotId}`、`POST /api/shots/{shotId}/primary` |
+| 资产库与参考图上传 | `GET /api/director-presets`、`POST /api/blobs/upload`、`GET /api/productions/{id}/assets`、`POST /api/productions/{id}/{characters,looks,places,props}`、`PATCH/DELETE /api/characters/{id}`、`POST /api/characters/{id}/variants` |
+| 镜头绑定角色与预设 | `POST /api/shots/{shotId}/cast`（绑定变体/风格/场景/道具/导演预设并注入 `referenceArtifactIds` 与四段提示词） |
+| 画布 / 节点 / 绑定 | `PATCH /api/nodes/{nodeId}/params`、`GET /api/blobs/{digest}` |
+| 报价与执行 | `POST /api/runs/estimate`、`POST /api/runs`、`GET /api/runs/{runId}/events`（SSE） |
+| 导出 | `POST /api/productions/{id}/export`、`GET /api/exports/{exportId}` |
+| 引擎与健康 | `GET /api/health`、`GET /api/engines` |
 
 ### 3.11.3 领域事件
 
@@ -522,6 +520,12 @@ type RunStatus =
 
 type PreCheckVerdict = 'pass' | 'block';
 type ReviewVerdict = 'pass' | 'block';
+
+type DirectorPresetId =
+  | 'cinematic_close'
+  | 'lonely_wide'
+  | 'vintage_soft'
+  | 'cold_hard';
 ```
 
 - 任务重试只允许 `failed(retryable)` → `retrying` → `submitted`，重试次数上限由任务策略配置。

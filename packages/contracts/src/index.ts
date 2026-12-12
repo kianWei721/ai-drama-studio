@@ -270,3 +270,86 @@ export const exportJobSchema = z.strictObject({
   createdAt: z.iso.datetime(),
 });
 export type ExportJob = z.infer<typeof exportJobSchema>;
+
+export const DIRECTOR_PRESET_IDS = ['cinematic_close', 'lonely_wide', 'vintage_soft', 'cold_hard'] as const;
+export const directorPresetIdSchema = z.enum(DIRECTOR_PRESET_IDS);
+export type DirectorPresetId = z.infer<typeof directorPresetIdSchema>;
+
+export const lookSchema = z.strictObject({
+  id: idSchema,
+  productionId: idSchema,
+  name: z.string().trim().min(1).max(200),
+  description: z.string().max(4_000),
+  palette: z.string().max(500).default(''),
+  lighting: z.string().max(500).default(''),
+});
+export type Look = z.infer<typeof lookSchema>;
+
+export const placeSchema = z.strictObject({
+  id: idSchema,
+  productionId: idSchema,
+  name: z.string().trim().min(1).max(200),
+  description: z.string().max(4_000),
+  referenceArtifactIds: z.array(idSchema).max(8),
+});
+export type Place = z.infer<typeof placeSchema>;
+
+export const propSchema = z.strictObject({
+  id: idSchema,
+  productionId: idSchema,
+  name: z.string().trim().min(1).max(200),
+  description: z.string().max(4_000),
+  referenceArtifactIds: z.array(idSchema).max(8),
+});
+export type Prop = z.infer<typeof propSchema>;
+
+export const createCharacterRequestSchema = z.strictObject({
+  name: z.string().trim().min(1).max(200),
+  description: z.string().max(4_000).default(''),
+});
+export type CreateCharacterRequest = z.infer<typeof createCharacterRequestSchema>;
+
+export const createCharacterVariantRequestSchema = z.strictObject({
+  name: z.string().trim().min(1).max(200),
+  description: z.string().max(4_000).default(''),
+  referenceArtifactIds: z.array(idSchema).max(8).default([]),
+});
+export type CreateCharacterVariantRequest = z.infer<typeof createCharacterVariantRequestSchema>;
+
+export const createLookRequestSchema = z.strictObject({
+  name: z.string().trim().min(1).max(200),
+  description: z.string().max(4_000).default(''),
+  palette: z.string().max(500).default(''),
+  lighting: z.string().max(500).default(''),
+});
+export type CreateLookRequest = z.infer<typeof createLookRequestSchema>;
+
+export const createPlaceRequestSchema = z.strictObject({
+  name: z.string().trim().min(1).max(200),
+  description: z.string().max(4_000).default(''),
+  referenceArtifactIds: z.array(idSchema).max(8).default([]),
+});
+export type CreatePlaceRequest = z.infer<typeof createPlaceRequestSchema>;
+
+export const createPropRequestSchema = createPlaceRequestSchema;
+export type CreatePropRequest = z.infer<typeof createPropRequestSchema>;
+
+export const updateShotRequestSchema = z.strictObject({
+  title: z.string().trim().min(1).max(200).optional(),
+  script: z.string().max(4_000).optional(),
+  storyboard: z.string().max(4_000).optional(),
+  dialogue: z.string().max(2_000).optional(),
+  shotSize: shotSizeSchema.optional(),
+  shotAngle: shotAngleSchema.optional(),
+  durationSeconds: z.int().min(1).max(120).optional(),
+});
+export type UpdateShotRequest = z.infer<typeof updateShotRequestSchema>;
+
+export const bindShotCastRequestSchema = z.strictObject({
+  variantIds: z.array(idSchema).max(4).default([]),
+  lookId: idSchema.nullable().optional(),
+  placeId: idSchema.nullable().optional(),
+  propIds: z.array(idSchema).max(4).optional(),
+  presetId: directorPresetIdSchema.nullable().optional(),
+});
+export type BindShotCastRequest = z.infer<typeof bindShotCastRequestSchema>;

@@ -1,16 +1,22 @@
 import { create } from 'zustand';
 import { runStatusSchema, splitStoryRequestSchema } from '@ai-drama-studio/contracts';
 import type {
-  Binding, CanonicalParams, EngineCapability, EngineRef, ExportJob, ExportRequest,
+  Binding, CanonicalParams, DirectorPresetId, EngineCapability, EngineRef, ExportJob, ExportRequest,
   MediaKind, RegionCode, RunEstimate, RunProgressEvent, RunStatus, Shot, ShotSize,
   ShotSlotRole, ShotStatus, TaskStatus,
 } from '@ai-drama-studio/contracts';
-import { computeDirty, estimateShotCost, projectShotToNodes } from '@ai-drama-studio/domain';
-import type { CanvasNode } from '@ai-drama-studio/domain';
 import {
-  ApiError, checkHealth, createExport, createProduction, createRun, estimateRun,
-  getExport, getProduction, listEngines, patchNodeParams, setShotPrimary, splitStory,
-  subscribeRunEvents,
+  composeShotPrompt, computeDirty, DIRECTOR_PRESETS, estimateShotCost, projectShotToNodes,
+} from '@ai-drama-studio/domain';
+import type { CanvasNode, CastSubject } from '@ai-drama-studio/domain';
+import {
+  ApiError, bindShotCast, checkHealth, createCharacter, createCharacterVariant, createExport,
+  createLook, createProduction, createRun, deleteCharacter, estimateRun,
+  getExport, getProduction, listDirectorPresets, listEngines, listProductionAssets,
+  patchNodeParams, setShotPrimary, splitStory, subscribeRunEvents, updateShot, uploadReferenceImage,
+} from './api-client.ts';
+import type {
+  CharacterItem, DirectorPresetInfo, LookItem, UpdateShotInput,
 } from './api-client.ts';
 
 const ULID_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -73,6 +79,8 @@ export function mediaKindForNode(node: CanvasNode): MediaKind {
   if (node.kind === 'prose' || node.kind === 'script' || node.kind === 'note') return 'text';
   return 'image';
 }
+
+const DEFAULT_DIRECTOR_PRESETS: DirectorPresetInfo[] = Object.values(DIRECTOR_PRESETS);
 
 const DEMO_ENGINES: EngineCapability[] = [
   {
@@ -234,6 +242,11 @@ type StudioState = {
   selectedShotId: string | null;
   selectedNodeId: string | null;
   artifacts: Record<string, NodeArtifact>;
+  directorPresets: DirectorPresetInfo[];
+  characters: CharacterItem[];
+  looks: LookItem[];
+  artifactUrls: Record<string, string>;
+  assetDrawerOpen: boolean;
   estimate: RunEstimate | null;
   estimateScope: string[];
   estimateLabel: string;
@@ -260,6 +273,23 @@ type StudioState = {
   promoteNodeToShotPrimary(shotId: string, nodeId: string): Promise<void>;
   triggerExport(mode: ExportMode): Promise<void>;
   refreshProduction(): Promise<void>;
+  setAssetDrawerOpen(open: boolean): void;
+  loadProductionAssets(productionId?: string): Promise<void>;
+  uploadReferenceFile(file: File): Promise<{ artifactId: string; url: string } | null>;
+  addCharacter(name: string, description: string): Promise<CharacterItem | null>;
+  addCharacterVariant(
+    characterId: string,
+    name: string,
+    description: string,
+    referenceArtifactIds: string[],
+  ): Promise<boolean>;
+  removeCharacter(characterId: string): Promise<void>;
+  addLook(name: string, description: string, palette: string, lighting: string): Promise<LookItem | null>;
+  editShot(shotId: string, patch: UpdateShotInput): Promise<boolean>;
+  applyCastToShot(
+    shotId: string,
+    input: { variantIds: string[]; lookId?: string | null; presetId?: DirectorPresetId | null },
+  ): Promise<boolean>;
   clearError(): void;
   showToast(message: string, tone?: ToastTone): void;
 };
@@ -319,7 +349,8 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         productionId: demoProductionId, episodeId: demoEpisodeId, canvasId: demoCanvasId,
         productionTitle: '末班车', shots: initialDemoShots, ...initialDemoWorkspace,
         selectedShotId: initialDemoShots[0]?.id ?? null, selectedNodeId: null,
-        artifacts: {}, ...clearedEstimate, activeRun: null, exportJob: null, view: 'story',
+        artifacts: {}, characters: [], looks: [], artifactUrls: {}, assetDrawerOpen: false,
+        ...clearedEstimate, activeRun: null, exportJob: null, view: 'story',
         busy: false, busyLabel: '', errorBanner: '后端连接中断，已切换到本地演示。在线请求的结果请在重新连接后确认。',
       });
       return;
@@ -553,6 +584,11 @@ export const useStudioStore = create<StudioState>()((set, get) => {
     selectedShotId: initialDemoShots[0]?.id ?? null,
     selectedNodeId: null,
     artifacts: {},
+    directorPresets: DEFAULT_DIRECTOR_PRESETS,
+    characters: [],
+    looks: [],
+    artifactUrls: {},
+    assetDrawerOpen: false,
     ...clearedEstimate,
     activeRun: null,
     exportJob: null,
@@ -566,7 +602,10 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       bootStarted = true;
       try {
         const health = await checkHealth();
-        const engines = await listEngines();
+        const [engines, presetRes] = await Promise.all([
+          listEngines(),
+          listDirectorPresets().catch(() => ({ presets: DEFAULT_DIRECTOR_PRESETS })),
+        ]);
         const lastWorkspace = reconnectWorkspace;
         const detail = lastWorkspace?.productionId ? await getProduction(lastWorkspace.productionId).catch((error: unknown) => {
           if (error instanceof ApiError && error.status === 404) return null;
@@ -584,6 +623,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           region: health.region,
           runtimeMode: health.mode,
           engines,
+          directorPresets: presetRes.presets.length ? presetRes.presets : DEFAULT_DIRECTOR_PRESETS,
           productionId: detail?.production.id ?? null,
           episodeId: detail?.episode.id ?? null,
           canvasId: detail?.canvas.id ?? null,
@@ -594,6 +634,10 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           selectedShotId: detail?.shots[0]?.id ?? null,
           selectedNodeId: null,
           artifacts,
+          characters: [],
+          looks: [],
+          artifactUrls: {},
+          assetDrawerOpen: false,
           ...clearedEstimate,
           activeRun: null,
           exportJob,
@@ -602,6 +646,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           busyLabel: '',
         });
         if (exportJob?.status === 'queued' || exportJob?.status === 'running') startExportPolling(exportJob.exportId);
+        if (detail?.production.id) void get().loadProductionAssets(detail.production.id);
       } catch {
         set({
           connection: 'demo',
@@ -621,7 +666,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       await get().bootstrap();
     },
 
-    setView: (view) => set({ view }),
+    setView: (view) => set({ view, assetDrawerOpen: false }),
     setPreview: (preview) => set({ preview }),
     selectShot: (shotId) => set({ selectedShotId: shotId, selectedNodeId: null }),
     openCanvas: (shotId) => set((state) => ({
@@ -656,6 +701,10 @@ export const useStudioStore = create<StudioState>()((set, get) => {
             selectedShotId: split.shots[0]?.id ?? null,
             selectedNodeId: null,
             artifacts: {},
+            characters: [],
+            looks: [],
+            artifactUrls: {},
+            assetDrawerOpen: false,
             ...clearedEstimate,
             activeRun: null,
             exportJob: null,
@@ -702,6 +751,10 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         selectedShotId: nextShots[0]?.id ?? null,
         selectedNodeId: null,
         artifacts: {},
+        characters: [],
+        looks: [],
+        artifactUrls: {},
+        assetDrawerOpen: false,
         ...clearedEstimate,
         activeRun: null,
         exportJob: null,
@@ -880,6 +933,333 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       } catch {
         // 刷新失败不覆盖当前工作区，下一次 SSE 或手动操作会再次同步。
       }
+    },
+
+    setAssetDrawerOpen: (open) => {
+      set({ assetDrawerOpen: open });
+      if (open && get().connection === 'online' && get().productionId) {
+        void get().loadProductionAssets();
+      }
+    },
+
+    loadProductionAssets: async (overrideId) => {
+      const targetId = overrideId ?? get().productionId;
+      if (!targetId || get().connection !== 'online') return;
+      try {
+        const bundle = await listProductionAssets(targetId);
+        if (get().productionId !== targetId) return;
+        set({
+          characters: bundle.characters,
+          looks: bundle.looks,
+          artifactUrls: bundle.artifactUrls,
+        });
+      } catch {
+        // 资产库拉取失败时不阻断主流程。
+      }
+    },
+
+    uploadReferenceFile: async (file) => {
+      const allowed = new Set(['image/png', 'image/jpeg', 'image/webp']);
+      if (file.type && !allowed.has(file.type)) {
+        showToast('仅支持 PNG、JPEG 或 WebP 格式参考图', 'error');
+        return null;
+      }
+      if (file.size === 0 || file.size > 5 * 1024 * 1024) {
+        showToast('参考图大小需在 5 MB 以内', 'error');
+        return null;
+      }
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('读取本地图片失败'));
+        reader.readAsDataURL(file);
+      });
+      const targetProductionId = get().productionId;
+      if (get().connection === 'online') {
+        try {
+          set({ busy: true, busyLabel: '上传参考图', errorBanner: null });
+          const uploaded = await uploadReferenceImage(dataUrl);
+          set((state) => ({
+            ...(state.productionId === targetProductionId
+              ? { artifactUrls: { ...state.artifactUrls, [uploaded.artifactId]: uploaded.url } }
+              : {}),
+            busy: false,
+            busyLabel: '',
+          }));
+          if (get().productionId !== targetProductionId) return null;
+          showToast('参考图已上传至项目资产库', 'success');
+          return { artifactId: uploaded.artifactId, url: uploaded.url };
+        } catch (error) {
+          fail(error);
+          return null;
+        }
+      }
+      const artifactId = ulid();
+      set((state) => ({ artifactUrls: { ...state.artifactUrls, [artifactId]: dataUrl } }));
+      showToast('本地演示模式：参考图已暂存', 'info');
+      return { artifactId, url: dataUrl };
+    },
+
+    addCharacter: async (name, description) => {
+      const { productionId, connection } = get();
+      if (!productionId) {
+        showToast('请先创建作品并完成拆镜', 'error');
+        return null;
+      }
+      const trimmedName = name.trim();
+      if (!trimmedName) {
+        showToast('请输入角色名称', 'error');
+        return null;
+      }
+      if (connection === 'online') {
+        set({ busy: true, busyLabel: '新建角色', errorBanner: null });
+        try {
+          const { character } = await createCharacter(productionId, { name: trimmedName, description: description.trim() });
+          set((state) => ({
+            ...(state.productionId === productionId ? { characters: [...state.characters, character] } : {}),
+            busy: false,
+            busyLabel: '',
+          }));
+          if (get().productionId !== productionId) return null;
+          showToast(`已新建角色「${character.name}」`, 'success');
+          return character;
+        } catch (error) {
+          fail(error);
+          return null;
+        }
+      }
+      const created: CharacterItem = {
+        id: ulid(), productionId, name: trimmedName, description: description.trim(), variants: [],
+      };
+      set((state) => ({ characters: [...state.characters, created] }));
+      showToast(`已新建角色「${created.name}」`, 'success');
+      return created;
+    },
+
+    addCharacterVariant: async (characterId, name, description, referenceArtifactIds) => {
+      const trimmedName = name.trim();
+      if (!trimmedName) {
+        showToast('请输入装扮/变体名称', 'error');
+        return false;
+      }
+      const targetProductionId = get().productionId;
+      if (get().connection === 'online') {
+        set({ busy: true, busyLabel: '新建角色变体', errorBanner: null });
+        try {
+          const { variant } = await createCharacterVariant(characterId, {
+            name: trimmedName, description: description.trim(), referenceArtifactIds,
+          });
+          set((state) => ({
+            ...(state.productionId === targetProductionId
+              ? {
+                  characters: state.characters.map((c) =>
+                    c.id === characterId ? { ...c, variants: [...c.variants, variant] } : c),
+                }
+              : {}),
+            busy: false,
+            busyLabel: '',
+          }));
+          if (get().productionId !== targetProductionId) return false;
+          showToast(`已添加装扮「${variant.name}」`, 'success');
+          return true;
+        } catch (error) {
+          fail(error);
+          return false;
+        }
+      }
+      const variant = {
+        id: ulid(), characterId, name: trimmedName, description: description.trim(), referenceArtifactIds,
+      };
+      set((state) => ({
+        characters: state.characters.map((c) =>
+          c.id === characterId ? { ...c, variants: [...c.variants, variant] } : c),
+      }));
+      showToast(`已添加装扮「${variant.name}」`, 'success');
+      return true;
+    },
+
+    removeCharacter: async (characterId) => {
+      const targetProductionId = get().productionId;
+      if (get().connection === 'online') {
+        set({ busy: true, busyLabel: '删除角色', errorBanner: null });
+        try {
+          await deleteCharacter(characterId);
+          set((state) => ({
+            ...(state.productionId === targetProductionId
+              ? { characters: state.characters.filter((c) => c.id !== characterId) }
+              : {}),
+            busy: false,
+            busyLabel: '',
+          }));
+          showToast('已删除角色', 'info');
+        } catch (error) {
+          fail(error);
+        }
+        return;
+      }
+      set((state) => ({ characters: state.characters.filter((c) => c.id !== characterId) }));
+      showToast('已删除角色', 'info');
+    },
+
+    addLook: async (name, description, palette, lighting) => {
+      const { productionId, connection } = get();
+      if (!productionId) {
+        showToast('请先创建作品并完成拆镜', 'error');
+        return null;
+      }
+      const trimmedName = name.trim();
+      if (!trimmedName) {
+        showToast('请输入风格名称', 'error');
+        return null;
+      }
+      if (connection === 'online') {
+        set({ busy: true, busyLabel: '新建全剧风格', errorBanner: null });
+        try {
+          const { look } = await createLook(productionId, {
+            name: trimmedName, description: description.trim(), palette: palette.trim(), lighting: lighting.trim(),
+          });
+          set((state) => ({
+            ...(state.productionId === productionId ? { looks: [...state.looks, look] } : {}),
+            busy: false,
+            busyLabel: '',
+          }));
+          if (get().productionId !== productionId) return null;
+          showToast(`已保存风格「${look.name}」`, 'success');
+          return look;
+        } catch (error) {
+          fail(error);
+          return null;
+        }
+      }
+      const created: LookItem = {
+        id: ulid(), productionId, name: trimmedName, description: description.trim(),
+        palette: palette.trim(), lighting: lighting.trim(),
+      };
+      set((state) => ({ looks: [...state.looks, created] }));
+      showToast(`已保存风格「${created.name}」`, 'success');
+      return created;
+    },
+
+    editShot: async (shotId, patch) => {
+      const { connection, activeRun, shots, nodes, engines } = get();
+      if (!canEditWorkspace() || isRunInFlight(activeRun)) return false;
+      set({ busy: true, busyLabel: '保存镜头', errorBanner: null });
+      if (connection === 'online') {
+        try {
+          const res = await updateShot(shotId, patch);
+          const updatedById = new Map(res.nodes.map((n) => [n.id, n]));
+          set((state) => ({
+            shots: state.shots.map((s) => (s.id === res.shot.id ? res.shot : s)),
+            nodes: state.nodes.map((n) => updatedById.get(n.id) ?? n),
+            ...clearedEstimate,
+            busy: false,
+            busyLabel: '',
+          }));
+          showToast('镜头已保存，受影响画布节点已标记过期', 'success');
+          return true;
+        } catch (error) {
+          fail(error);
+          return false;
+        }
+      }
+      const existing = shots.find((s) => s.id === shotId);
+      if (!existing) {
+        set({ busy: false, busyLabel: '' });
+        return false;
+      }
+      const nextShot: Shot = { ...existing, ...patch };
+      const keyframeEngine = engines.find((e) => e.mediaKind === 'image');
+      const motionEngine = engines.find((e) => e.mediaKind === 'video');
+      const nextNodes = projectShotToNodes(nextShot, nodes, {
+        ...(keyframeEngine ? { keyframe: { engineId: keyframeEngine.engineId } } : {}),
+        ...(motionEngine ? { motion: { engineId: motionEngine.engineId } } : {}),
+      });
+      set((state) => ({
+        shots: state.shots.map((s) => (s.id === shotId ? nextShot : s)),
+        nodes: nextNodes,
+        ...clearedEstimate,
+        busy: false,
+        busyLabel: '',
+      }));
+      showToast('镜头已保存（本地演示模式）', 'success');
+      return true;
+    },
+
+    applyCastToShot: async (shotId, input) => {
+      const { connection, activeRun, shots, characters, looks } = get();
+      if (!canEditWorkspace() || isRunInFlight(activeRun)) return false;
+      set({ busy: true, busyLabel: '应用角色与预设', errorBanner: null });
+      if (connection === 'online') {
+        try {
+          const res = await bindShotCast(shotId, input);
+          const updatedById = new Map(res.nodes.map((n) => [n.id, n]));
+          set((state) => ({
+            nodes: state.nodes.map((n) => updatedById.get(n.id) ?? n),
+            ...clearedEstimate,
+            busy: false,
+            busyLabel: '',
+          }));
+          if (res.warning) {
+            showToast(res.warning, 'info');
+          } else if (res.engineSwitchedTo) {
+            showToast(`已绑定角色并自动切换多图参考引擎：${res.engineSwitchedTo}`, 'success');
+          } else {
+            showToast(`已应用角色与预设（注入 ${res.referenceArtifactIds.length} 张参考图）`, 'success');
+          }
+          return true;
+        } catch (error) {
+          fail(error);
+          return false;
+        }
+      }
+      const targetShot = shots.find((s) => s.id === shotId);
+      if (!targetShot) {
+        set({ busy: false, busyLabel: '' });
+        return false;
+      }
+      const cast: CastSubject[] = [];
+      const refIds: string[] = [];
+      for (const character of characters) {
+        for (const variant of character.variants) {
+          if (input.variantIds.includes(variant.id)) {
+            cast.push({
+              characterName: character.name,
+              characterDescription: character.description,
+              variantName: variant.name,
+              variantDescription: variant.description,
+            });
+            refIds.push(...variant.referenceArtifactIds);
+          }
+        }
+      }
+      const selectedLook = looks.find((l) => l.id === input.lookId) ?? null;
+      const imagePrompt = composeShotPrompt({
+        shot: targetShot, cast, look: selectedLook, presetId: input.presetId ?? null, mediaKind: 'image',
+      });
+      const videoPrompt = composeShotPrompt({
+        shot: targetShot, cast, look: selectedLook, presetId: input.presetId ?? null, mediaKind: 'video', isDraftVideo: true,
+      });
+      const uniqueRefs = [...new Set(refIds)].slice(0, 8);
+      set((state) => ({
+        nodes: state.nodes.map((n) => {
+          if (n.sourceShotId !== shotId || (n.slotRole !== 'keyframe' && n.slotRole !== 'motion')) return n;
+          if (n.state.pinned) return { ...n, state: { ...n.state, dirty: true } };
+          return {
+            ...n,
+            params: {
+              ...n.params,
+              prompt: n.slotRole === 'keyframe' ? imagePrompt : videoPrompt,
+              ...(n.slotRole === 'keyframe' ? { referenceArtifactIds: uniqueRefs } : {}),
+            },
+            state: { ...n.state, rev: n.state.rev + 1, dirty: true, status: 'draft' },
+          };
+        }),
+        ...clearedEstimate,
+        busy: false,
+        busyLabel: '',
+      }));
+      showToast(`已应用角色与预设（参考图 ${uniqueRefs.length} 张）`, 'success');
+      return true;
     },
 
     clearError: () => set({ errorBanner: null }),

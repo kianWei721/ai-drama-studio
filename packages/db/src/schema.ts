@@ -82,12 +82,14 @@ export const episode = pgTable('episode', {
   position: integer('position').notNull(),
   title: varchar('title', { length: 200 }).notNull(),
   targetDurationMs: integer('target_duration_ms').notNull().default(30_000),
+  aspectRatio: varchar('aspect_ratio', { length: 16 }).notNull().default('16:9'),
 }, (t) => [
   scopedUnique('episode_scope_key', t, t.id),
   scopedForeignKey('episode_production_fk', t, production, t.productionId, production.id),
   uniqueIndex('episode_position_key').on(t.productionId, t.position).where(sql`${t.deletedAt} is null`),
   check('episode_position_check', sql`${t.position} >= 0`),
   check('episode_duration_check', sql`${t.targetDurationMs} > 0`),
+  check('episode_aspect_ratio_check', sql`${t.aspectRatio} in ('1:1', '4:3', '3:4', '16:9', '9:16')`),
 ]);
 
 export const shot = pgTable('shot', {
@@ -132,7 +134,45 @@ export const characterVariant = pgTable('character_variant', {
   description: text('description').notNull().default(''),
   referenceArtifactIds: text('reference_artifact_ids').array().notNull().default(sql`'{}'`),
 }, (t) => [
+  scopedUnique('character_variant_scope_key', t, t.id),
   scopedForeignKey('character_variant_character_fk', t, character, t.characterId, character.id),
+]);
+
+export const look = pgTable('look', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  productionId: text('production_id').notNull(),
+  name: varchar('name', { length: 200 }).notNull(),
+  description: text('description').notNull().default(''),
+  palette: varchar('palette', { length: 500 }).notNull().default(''),
+  lighting: varchar('lighting', { length: 500 }).notNull().default(''),
+}, (t) => [
+  scopedUnique('look_scope_key', t, t.id),
+  scopedForeignKey('look_production_fk', t, production, t.productionId, production.id),
+]);
+
+export const place = pgTable('place', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  productionId: text('production_id').notNull(),
+  name: varchar('name', { length: 200 }).notNull(),
+  description: text('description').notNull().default(''),
+  referenceArtifactIds: text('reference_artifact_ids').array().notNull().default(sql`'{}'`),
+}, (t) => [
+  scopedUnique('place_scope_key', t, t.id),
+  scopedForeignKey('place_production_fk', t, production, t.productionId, production.id),
+]);
+
+export const prop = pgTable('prop', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  productionId: text('production_id').notNull(),
+  name: varchar('name', { length: 200 }).notNull(),
+  description: text('description').notNull().default(''),
+  referenceArtifactIds: text('reference_artifact_ids').array().notNull().default(sql`'{}'`),
+}, (t) => [
+  scopedUnique('prop_scope_key', t, t.id),
+  scopedForeignKey('prop_production_fk', t, production, t.productionId, production.id),
 ]);
 
 export const canvas = pgTable('canvas', {

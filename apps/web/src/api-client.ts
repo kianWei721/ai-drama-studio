@@ -1,8 +1,8 @@
 import { engineCapabilitySchema, runEstimateSchema, runProgressEventSchema } from '@ai-drama-studio/contracts';
 import type {
-  Binding, CanonicalParams, CreateRunRequest, EngineCapability, EngineRef,
+  Binding, CanonicalParams, CreateRunRequest, DirectorPresetId, EngineCapability, EngineRef,
   ExportJob, ExportRequest, MediaKind, RegionCode, RunEstimate,
-  RunProgressEvent, RunStatus, Shot, ShotBudget, SplitStoryRequest,
+  RunProgressEvent, RunStatus, Shot, ShotAngle, ShotBudget, ShotSize, SplitStoryRequest,
 } from '@ai-drama-studio/contracts';
 import type { CanvasNode } from '@ai-drama-studio/domain';
 
@@ -30,7 +30,7 @@ export class ApiError extends Error {
 }
 
 type RequestOptions = {
-  method?: 'GET' | 'POST' | 'PATCH';
+  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   body?: unknown;
   idempotencyKey?: string;
   timeoutMs?: number;
@@ -283,4 +283,166 @@ export function getExport(exportId: string): Promise<ExportStatusResponse> {
 
 export function blobUrl(digest: string): string {
   return `${apiBaseUrl}/blobs/${encodeURIComponent(digest)}`;
+}
+
+export type DirectorPresetInfo = {
+  id: DirectorPresetId;
+  label: string;
+  summary: string;
+  craftPrompt: string;
+};
+
+export type CharacterVariantItem = {
+  id: string;
+  characterId: string;
+  name: string;
+  description: string;
+  referenceArtifactIds: string[];
+};
+
+export type CharacterItem = {
+  id: string;
+  productionId: string;
+  name: string;
+  description: string;
+  variants: CharacterVariantItem[];
+};
+
+export type LookItem = {
+  id: string;
+  productionId: string;
+  name: string;
+  description: string;
+  palette: string;
+  lighting: string;
+};
+
+export type PlaceItem = {
+  id: string;
+  productionId: string;
+  name: string;
+  description: string;
+  referenceArtifactIds: string[];
+};
+
+export type PropItem = {
+  id: string;
+  productionId: string;
+  name: string;
+  description: string;
+  referenceArtifactIds: string[];
+};
+
+export type ProductionAssetsBundle = {
+  characters: CharacterItem[];
+  looks: LookItem[];
+  places: PlaceItem[];
+  props: PropItem[];
+  artifactUrls: Record<string, string>;
+};
+
+export type UploadedBlobResponse = {
+  artifactId: string;
+  digest: string;
+  mediaType: string;
+  bytes: number;
+  url: string;
+};
+
+export type UpdateShotInput = {
+  title?: string;
+  script?: string;
+  storyboard?: string;
+  dialogue?: string;
+  shotSize?: ShotSize;
+  shotAngle?: ShotAngle;
+  durationSeconds?: number;
+};
+
+export type UpdateShotResponse = {
+  shot: Shot;
+  nodes: CanvasNode[];
+};
+
+export type BindShotCastInput = {
+  variantIds: string[];
+  lookId?: string | null;
+  placeId?: string | null;
+  propIds?: string[];
+  presetId?: DirectorPresetId | null;
+};
+
+export type BindShotCastResponse = {
+  shotId: string;
+  referenceArtifactIds: string[];
+  engineSwitchedTo: string | null;
+  warning: string | null;
+  prompts: { image: string; video: string };
+  nodes: CanvasNode[];
+};
+
+export function listDirectorPresets(): Promise<{ presets: DirectorPresetInfo[] }> {
+  return request<{ presets: DirectorPresetInfo[] }>('/director-presets');
+}
+
+export function listProductionAssets(productionId: string): Promise<ProductionAssetsBundle> {
+  return request<ProductionAssetsBundle>(`/productions/${encodeURIComponent(productionId)}/assets`);
+}
+
+export function uploadReferenceImage(dataBase64: string): Promise<UploadedBlobResponse> {
+  return request<UploadedBlobResponse>('/blobs/upload', {
+    method: 'POST',
+    body: { dataBase64 },
+    timeoutMs: 30_000,
+  });
+}
+
+export function createCharacter(
+  productionId: string,
+  body: { name: string; description: string },
+): Promise<{ character: CharacterItem }> {
+  return request<{ character: CharacterItem }>(`/productions/${encodeURIComponent(productionId)}/characters`, {
+    method: 'POST',
+    body,
+  });
+}
+
+export function deleteCharacter(characterId: string): Promise<{ deleted: true; id: string }> {
+  return request<{ deleted: true; id: string }>(`/characters/${encodeURIComponent(characterId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function createCharacterVariant(
+  characterId: string,
+  body: { name: string; description: string; referenceArtifactIds: string[] },
+): Promise<{ variant: CharacterVariantItem }> {
+  return request<{ variant: CharacterVariantItem }>(`/characters/${encodeURIComponent(characterId)}/variants`, {
+    method: 'POST',
+    body,
+  });
+}
+
+export function createLook(
+  productionId: string,
+  body: { name: string; description: string; palette: string; lighting: string },
+): Promise<{ look: LookItem }> {
+  return request<{ look: LookItem }>(`/productions/${encodeURIComponent(productionId)}/looks`, {
+    method: 'POST',
+    body,
+  });
+}
+
+export function updateShot(shotId: string, body: UpdateShotInput): Promise<UpdateShotResponse> {
+  return request<UpdateShotResponse>(`/shots/${encodeURIComponent(shotId)}`, {
+    method: 'PATCH',
+    body,
+  });
+}
+
+export function bindShotCast(shotId: string, body: BindShotCastInput): Promise<BindShotCastResponse> {
+  return request<BindShotCastResponse>(`/shots/${encodeURIComponent(shotId)}/cast`, {
+    method: 'POST',
+    body,
+  });
 }

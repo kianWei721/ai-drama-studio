@@ -1,13 +1,19 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { ShotSize } from '@ai-drama-studio/contracts';
+import type { ShotAngle, ShotSize } from '@ai-drama-studio/contracts';
 import { blobUrl } from './api-client.ts';
+import { AssetDrawer } from './asset-drawer.tsx';
 import { EstimateBar } from './estimate-bar.tsx';
 import { canRunNode, isRunInFlight, SHOT_STATUS_LABELS, shotBudgetFor, useStudioStore } from './studio-store.ts';
 
 const shotSizes: Record<ShotSize, string> = {
   extreme_wide: '大远景', wide: '远景', full: '全景', medium_full: '中全景', medium: '中景',
   medium_close: '中近景', close: '近景', extreme_close: '大特写', insert: '插入镜头',
+};
+
+const shotAngles: Record<ShotAngle, string> = {
+  eye_level: '平视', high: '俯拍', low: '仰拍', dutch: '斜角', over_shoulder: '过肩', birds_eye: '鸟瞰',
+  pov: '主观视角', profile: '侧脸',
 };
 
 function StoryComposer() {
@@ -139,13 +145,56 @@ export function StoryStudio() {
   const connection = useStudioStore((state) => state.connection);
   const busy = useStudioStore((state) => state.busy);
   const requestEstimate = useStudioStore((state) => state.requestEstimate);
+  const characters = useStudioStore((state) => state.characters);
+  const looks = useStudioStore((state) => state.looks);
+  const setAssetDrawerOpen = useStudioStore((state) => state.setAssetDrawerOpen);
+  const editShot = useStudioStore((state) => state.editShot);
   const [playing, setPlaying] = useState(false);
+  const [editingShot, setEditingShot] = useState(false);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftScript, setDraftScript] = useState('');
+  const [draftStoryboard, setDraftStoryboard] = useState('');
+  const [draftDialogue, setDraftDialogue] = useState('');
+  const [draftSize, setDraftSize] = useState<ShotSize>('medium');
+  const [draftAngle, setDraftAngle] = useState<ShotAngle>('eye_level');
+  const [draftDuration, setDraftDuration] = useState(4);
 
   const shotIndex = shots.findIndex((entry) => entry.id === selectedShotId);
   const shot = shotIndex >= 0 ? shots[shotIndex] : undefined;
   const duration = shot?.durationSeconds ?? 0;
   const nextShotId = shots[shotIndex + 1]?.id ?? null;
   const runActive = isRunInFlight(activeRun);
+
+  useEffect(() => {
+    setEditingShot(false);
+  }, [selectedShotId]);
+
+  function startEditShot() {
+    if (!shot) return;
+    setDraftTitle(shot.title);
+    setDraftScript(shot.script);
+    setDraftStoryboard(shot.storyboard);
+    setDraftDialogue(shot.dialogue);
+    setDraftSize(shot.shotSize);
+    setDraftAngle(shot.shotAngle);
+    setDraftDuration(shot.durationSeconds);
+    setEditingShot(true);
+  }
+
+  async function saveShotEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!shot) return;
+    const ok = await editShot(shot.id, {
+      title: draftTitle.trim() || shot.title,
+      script: draftScript,
+      storyboard: draftStoryboard,
+      dialogue: draftDialogue,
+      shotSize: draftSize,
+      shotAngle: draftAngle,
+      durationSeconds: draftDuration,
+    });
+    if (ok) setEditingShot(false);
+  }
 
   useEffect(() => {
     if (!playing || preview !== 'animatic') return;
@@ -173,14 +222,20 @@ export function StoryStudio() {
   const motionNode = shot ? nodes.find((entry) => entry.sourceShotId === shot.id && entry.slotRole === 'motion') : undefined;
   const keyframeBusy = keyframeNode?.state.status === 'rendering' || keyframeNode?.state.status === 'queued';
   const motionBusy = motionNode?.state.status === 'rendering' || motionNode?.state.status === 'queued';
+  const keyframeRefCount = keyframeNode?.params.referenceArtifactIds?.length ?? 0;
 
   return (
     <section aria-label="Story Studio">
       <div className="heading-row">
         <div><p className="eyebrow">分镜工坊</p><h1>{productionTitle}</h1></div>
-        <div className="segmented" aria-label="预览模式">
-          <button type="button" aria-pressed={preview === 'animatic'} onClick={() => setPreview('animatic')}>Animatic 预演</button>
-          <button type="button" aria-pressed={preview === 'render'} onClick={() => { setPlaying(false); setPreview('render'); }}>精渲</button>
+        <div className="heading-actions">
+          <button className="ghost" type="button" onClick={() => setAssetDrawerOpen(true)}>
+            角色与风格库{characters.length + looks.length > 0 ? ` (${characters.length}/${looks.length})` : ''}
+          </button>
+          <div className="segmented" aria-label="预览模式">
+            <button type="button" aria-pressed={preview === 'animatic'} onClick={() => setPreview('animatic')}>Animatic 预演</button>
+            <button type="button" aria-pressed={preview === 'render'} onClick={() => { setPlaying(false); setPreview('render'); }}>精渲</button>
+          </div>
         </div>
       </div>
       <StoryComposer />
@@ -216,12 +271,71 @@ export function StoryStudio() {
               )}
             </div>
             <aside className="shot-detail">
-              <p className="eyebrow">当前镜头</p>
-              <h2>{shot.title}</h2>
-              <h3>剧本</h3><p>{shot.script}</p>
-              <h3>分镜</h3><p>{shot.storyboard}</p>
-              <h3>对白</h3><p>{shot.dialogue || '无对白'}</p>
+              <div className="shot-detail-head">
+                <div>
+                  <p className="eyebrow">当前镜头</p>
+                  <h2>{shot.title}</h2>
+                </div>
+                <button className="ghost compact-btn" type="button" disabled={busy || runActive}
+                  onClick={() => (editingShot ? setEditingShot(false) : startEditShot())}>
+                  {editingShot ? '取消' : '编辑本镜'}
+                </button>
+              </div>
+              <div className="inspector-meta">
+                <span className="badge">{shotSizes[shot.shotSize]} · {shotAngles[shot.shotAngle]}</span>
+                <span className="badge">{shot.durationSeconds} 秒</span>
+                {keyframeRefCount > 0 && <span className="badge badge-pinned">参考图 {keyframeRefCount} 张</span>}
+                {keyframeNode?.state.dirty && <span className="badge badge-dirty">待重绘</span>}
+                {keyframeNode?.state.pinned && <span className="badge badge-pinned">首帧已锁</span>}
+              </div>
+              {editingShot ? (
+                <form className="shot-edit-form" onSubmit={(event) => void saveShotEdit(event)}>
+                  <label>镜头标题
+                    <input value={draftTitle} onChange={(e) => setDraftTitle(e.target.value)} maxLength={120} required />
+                  </label>
+                  <div className="form-grid">
+                    <label>景别
+                      <select value={draftSize} onChange={(e) => setDraftSize(e.target.value as ShotSize)}>
+                        {(Object.keys(shotSizes) as ShotSize[]).map((size) => (
+                          <option key={size} value={size}>{shotSizes[size]}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>机位
+                      <select value={draftAngle} onChange={(e) => setDraftAngle(e.target.value as ShotAngle)}>
+                        {(Object.keys(shotAngles) as ShotAngle[]).map((angle) => (
+                          <option key={angle} value={angle}>{shotAngles[angle]}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <label>时长（秒，1~120）
+                    <input type="number" min={1} max={120} value={draftDuration}
+                      onChange={(e) => setDraftDuration(Math.max(1, Math.min(120, Number(e.target.value) || 1)))} />
+                  </label>
+                  <label>剧本
+                    <textarea rows={2} maxLength={4000} value={draftScript} onChange={(e) => setDraftScript(e.target.value)} />
+                  </label>
+                  <label>分镜画面
+                    <textarea rows={3} maxLength={4000} value={draftStoryboard} onChange={(e) => setDraftStoryboard(e.target.value)} />
+                  </label>
+                  <label>对白
+                    <input maxLength={2000} value={draftDialogue} onChange={(e) => setDraftDialogue(e.target.value)} />
+                  </label>
+                  <button className="primary" type="submit" disabled={busy || runActive}>保存镜头</button>
+                </form>
+              ) : (
+                <>
+                  <h3>剧本</h3><p>{shot.script}</p>
+                  <h3>分镜</h3><p>{shot.storyboard}</p>
+                  <h3>对白</h3><p>{shot.dialogue || '无对白'}</p>
+                </>
+              )}
               <div className="action-stack">
+                <button className="ghost" type="button" disabled={busy || runActive}
+                  onClick={() => setAssetDrawerOpen(true)}>
+                  绑定角色 / 导演预设
+                </button>
                 <button className="ghost" type="button"
                   disabled={!canRunNode(keyframeNode) || busy || runActive || connection === 'probing'}
                   onClick={() => keyframeNode && void requestEstimate([keyframeNode.id], `生成「${shot.title}」首帧`)}>
@@ -263,6 +377,7 @@ export function StoryStudio() {
         </div>
       )}
       <ExportPanel />
+      <AssetDrawer />
     </section>
   );
 }
