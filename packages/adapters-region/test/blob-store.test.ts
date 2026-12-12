@@ -38,6 +38,8 @@ test('BlobStore 从内容识别 PNG、JPEG、WebP、MP4、SRT 和 XML', () => {
     [Buffer.from('{"shots":[]}'), 'application/json'],
     [Buffer.from('000000186674797061766966', 'hex'), 'application/octet-stream'],
     [Buffer.from('sample.png'), 'application/octet-stream'],
+    // 超过 1024 字节且在边界处包含中文三字节 UTF-8 字符的 JSON，不应因前缀截断被误判。
+    [Buffer.from(JSON.stringify({ shots: Array.from({ length: 12 }, (_, i) => ({ title: `第${i + 1}镜雨夜末班车侦探林砚` })) })), 'application/json'],
   ] as const;
   for (const [bytes, expected] of fixtures) assert.equal(detectBlobMediaType(bytes), expected);
 });

@@ -14,6 +14,22 @@ const digestPattern = /^[0-9a-f]{64}$/;
 const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const jpegSignature = Buffer.from([0xff, 0xd8, 0xff]);
 
+function decodeUtf8Prefix(bytes: Uint8Array, limit: number): string {
+  let end = Math.min(bytes.byteLength, limit);
+  if (end < bytes.byteLength && end > 0) {
+    // 截断落在 UTF-8 多字节字符中间时回退到完整字符边界，避免产生伪替换符 U+FFFD。
+    let lead = end - 1;
+    while (lead > 0 && (bytes[lead]! & 0xc0) === 0x80) lead -= 1;
+    const first = bytes[lead]!;
+    const expected = (first & 0x80) === 0 ? 1
+      : (first & 0xe0) === 0xc0 ? 2
+      : (first & 0xf0) === 0xe0 ? 3
+      : (first & 0xf8) === 0xf0 ? 4 : 1;
+    if (lead + expected > end) end = lead;
+  }
+  return Buffer.from(bytes.buffer, bytes.byteOffset, end).toString('utf8');
+}
+
 export function detectBlobMediaType(bytes: Uint8Array): string {
   const header = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, 1024));
   if (header.subarray(0, 8).equals(pngSignature)) return 'image/png';
@@ -27,7 +43,7 @@ export function detectBlobMediaType(bytes: Uint8Array): string {
     }
     return 'video/mp4';
   }
-  const prefix = header.toString('utf8');
+  const prefix = decodeUtf8Prefix(bytes, 1024);
   const value = prefix.trimStart();
   if (/^(?:<\?xml\s|<!DOCTYPE\s+|<[A-Za-z_][\w:.-]*[\s/>])/.test(value)) return 'application/xml';
   if (/^(?:\{|\[)/.test(value) && !value.includes('\uFFFD')) return 'application/json';
