@@ -1,0 +1,15 @@
+{
+  "name": "@ai-drama-studio/worker",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@ai-drama-studio/contracts": "0.1.0",
+    "@ai-drama-studio/adapters-region": "0.1.0",
+    "@ai-drama-studio/adapters-engine": "0.1.0"
+  }
+}

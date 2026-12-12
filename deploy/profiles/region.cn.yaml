@@ -1,0 +1,9 @@
+region: cn
+env:
+  REGION: cn
+  APP_MODE: production
+ports:
+  vendorAdapterRegistry: cn
+  compliancePipeline: cn
+  contentLabeler: gb_45438_2025
+  paymentProvider: [wechat_pay, alipay]

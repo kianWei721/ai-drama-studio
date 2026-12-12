@@ -1,0 +1,9 @@
+region: global
+env:
+  REGION: global
+  APP_MODE: production
+ports:
+  vendorAdapterRegistry: global
+  compliancePipeline: gdpr
+  contentLabeler: c2pa
+  paymentProvider: [merchant_of_record, stripe]
