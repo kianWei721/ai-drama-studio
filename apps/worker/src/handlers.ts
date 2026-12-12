@@ -35,6 +35,7 @@ export function createQueueHandlers(ports: RegionPorts, options: {
   blobStore: BlobStore;
   render?: typeof exportMp4Bundle;
   watermarkFontPath?: string;
+  sharedEditorialSource?: boolean;
 }) {
   function assertRegion(scope: ExecutionScope) {
     if (scope.region !== ports.region) throw new Error('作业区域与 Worker 区域不匹配');
@@ -79,6 +80,7 @@ export function createQueueHandlers(ports: RegionPorts, options: {
           clips,
           outputDir: directory,
           blobStore: options.blobStore,
+          ...(options.sharedEditorialSource && { sharedEditorialSource: true }),
           ...(options.watermarkFontPath ? { watermarkFontPath: options.watermarkFontPath } : {}),
         });
         const output: GeneratedOutput = {

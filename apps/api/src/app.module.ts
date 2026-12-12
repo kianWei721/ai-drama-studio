@@ -4,6 +4,7 @@ import { StageModule } from './modules/stage/stage.module.ts';
 import { ExecutionModule } from './modules/execution/execution.module.ts';
 import { BillingModule } from './modules/billing/billing.module.ts';
 import { HealthModule } from './modules/health/health.module.ts';
+import { StudioModule } from './studio.module.ts';
 
-@Module({ imports: [PlanModule, StageModule, ExecutionModule, BillingModule, HealthModule] })
+@Module({ imports: [StudioModule, PlanModule, StageModule, ExecutionModule, BillingModule, HealthModule] })
 export class AppModule {}

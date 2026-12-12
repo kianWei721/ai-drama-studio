@@ -1,13 +1,28 @@
-import { Controller, Get, Module } from '@nestjs/common';
-import { readRuntimeProfile } from '@ai-drama-studio/contracts';
+import { Controller, Get, Inject, Module, Query } from '@nestjs/common';
+import { mediaKindSchema } from '@ai-drama-studio/contracts';
+import { parse, Studio } from '../../studio.module.ts';
 
-@Controller('health')
+@Controller()
 class HealthController {
-  private readonly profile = readRuntimeProfile(process.env);
+  constructor(@Inject(Studio) private readonly studio: Studio) {}
 
-  @Get()
-  getHealth() {
-    return { status: 'ok', ...this.profile };
+  @Get('health')
+  async getHealth() {
+    const [db, redis] = await Promise.allSettled([
+      this.studio.dbHealth(),
+      this.studio.redis.ping(),
+    ]);
+    return {
+      ok: db.status === 'fulfilled' && redis.status === 'fulfilled',
+      ...this.studio.config.profile,
+      db: db.status === 'fulfilled' ? 'ok' : 'unavailable',
+      redis: redis.status === 'fulfilled' ? 'ok' : 'unavailable',
+    };
+  }
+
+  @Get('engines')
+  listEngines(@Query('mediaKind') kind: unknown) {
+    return this.studio.config.ports.vendorAdapterRegistry.list(kind === undefined ? undefined : parse(mediaKindSchema, kind));
   }
 }
 

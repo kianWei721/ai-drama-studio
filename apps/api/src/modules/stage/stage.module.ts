@@ -1,4 +1,100 @@
-import { Module } from '@nestjs/common';
+import { open } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { Body, Controller, Get, Inject, Module, Param, Patch, Req, Res, StreamableFile } from '@nestjs/common';
+import type { FastifyReply, FastifyRequest } from 'fastify';
+import { and, eq } from 'drizzle-orm';
+import { z } from 'zod';
+import { StageRepository, blob } from '@ai-drama-studio/db';
+import { canonicalParamsSchema, engineRefSchema } from '@ai-drama-studio/contracts';
+import { detectBlobMediaType } from '@ai-drama-studio/adapters-region';
+import { liveScope } from '@ai-drama-studio/worker';
+import { wireNode } from '../../serializers.ts';
+import { apiError, found, parse, Studio } from '../../studio.module.ts';
 
-@Module({})
+const changesSchema = z.strictObject({
+  canvasId: z.string().min(1), params: canonicalParamsSchema, engineRef: engineRefSchema.optional(), pinned: z.boolean().optional(),
+});
+
+@Controller('nodes')
+class NodesController {
+  constructor(@Inject(Studio) private readonly studio: Studio) {}
+
+  @Patch(':nodeId/params')
+  async patch(@Req() request: FastifyRequest, @Param('nodeId') nodeId: string, @Body() body: unknown) {
+    const input = parse(changesSchema, body);
+    const scope = await this.studio.scope(request);
+    const repo = new StageRepository(this.studio.db, scope);
+    const graph = found(await repo.getCanvas(input.canvasId), '画布');
+    const stored = found(graph.nodes.find(({ id }) => id === nodeId), '节点');
+    const paramsChanged = !isDeepStrictEqual(input.params, stored.params);
+    const engineChanged = input.engineRef !== undefined && !isDeepStrictEqual(input.engineRef, stored.engineRef);
+    if (engineChanged) {
+      const engines = this.studio.config.ports.vendorAdapterRegistry.list();
+      const chosen = engines.find(({ engineId }) => engineId === input.engineRef?.engineId);
+      const previous = engines.find(({ engineId }) => engineId === stored.engineRef?.engineId);
+      if (!chosen || (previous && previous.mediaKind !== chosen.mediaKind)) {
+        apiError(400, 'invalid_engine', '当前区域没有与节点媒体类型匹配的引擎');
+      }
+    }
+    try {
+      const node = await repo.updateNodeParams(input.canvasId, nodeId, {
+        ...(paramsChanged && { params: input.params }),
+        ...(engineChanged && input.engineRef && { engineRef: input.engineRef }),
+        ...(input.pinned !== undefined && { pinned: input.pinned }),
+      });
+      return { node: wireNode(node) };
+    } catch (error) {
+      if (error instanceof Error && error.message === '已锁定节点禁止覆盖内容') apiError(409, 'pinned_node', error.message);
+      if (error instanceof Error && error.message.endsWith('不存在')) apiError(404, 'not_found', error.message);
+      if (error instanceof Error && error.message === '引擎与节点执行方式不匹配') apiError(400, 'invalid_engine', error.message);
+      throw error;
+    }
+  }
+}
+
+@Controller('blobs')
+class BlobController {
+  constructor(@Inject(Studio) private readonly studio: Studio) {}
+
+  @Get(':digest')
+  async get(@Req() request: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply, @Param('digest') digest: string) {
+    if (!/^[0-9a-f]{64}$/.test(digest)) apiError(400, 'invalid_digest', 'Blob 摘要格式无效');
+    const scope = await this.studio.scope(request);
+    const [row] = await this.studio.db.select({ digest: blob.digest }).from(blob).where(and(liveScope(blob, scope), eq(blob.digest, digest)));
+    if (!row || !(await this.studio.config.blobStore.exists(digest))) apiError(404, 'not_found', '产物文件不存在');
+    const file = await open(resolve(this.studio.config.blobRoot, digest.slice(0, 2), digest), 'r');
+    try {
+      const { size } = await file.stat();
+      const header = Buffer.alloc(Math.min(size, 1024));
+      await file.read(header, 0, header.length, 0);
+      const mediaType = detectBlobMediaType(header);
+      reply.header('Accept-Ranges', 'bytes');
+      reply.header('Cache-Control', 'private, no-cache');
+      reply.header('X-Content-Type-Options', 'nosniff');
+      if (mediaType === 'video/mp4') reply.header('Content-Disposition', 'inline; filename="output.mp4"');
+      if (mediaType === 'application/xml' || mediaType === 'application/x-subrip') {
+        const filename = mediaType === 'application/xml' ? 'output.fcpxml' : 'output.srt';
+        reply.header('Content-Disposition', 'attachment; filename="' + filename + '"');
+      }
+      if (!request.headers.range) {
+        return new StreamableFile(file.createReadStream({ start: 0 }), { type: mediaType, length: size });
+      }
+      const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.range);
+      const start = range?.[1] ? Number(range[1]) : Math.max(0, size - Number(range?.[2]));
+      const end = range?.[1] && range[2] ? Math.min(size - 1, Number(range[2])) : size - 1;
+      if (!range || !(range[1] || range[2]) || !Number.isSafeInteger(start) || start > end) {
+        reply.header('Content-Range', 'bytes */' + size);
+        apiError(416, 'invalid_range', '文件字节范围无效');
+      }
+      reply.code(206).header('Content-Range', 'bytes ' + start + '-' + end + '/' + size);
+      return new StreamableFile(file.createReadStream({ start, end }), { type: mediaType, length: end - start + 1 });
+    } catch (error) {
+      await file.close();
+      throw error;
+    }
+  }
+}
+
+@Module({ controllers: [NodesController, BlobController] })
 export class StageModule {}

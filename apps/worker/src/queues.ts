@@ -1,26 +1,24 @@
 import { Worker } from 'bullmq';
 import { Redis } from 'ioredis';
-import type { ExportJob, ExportResult, GenerationJob, createQueueHandlers } from './handlers.ts';
-import type { LabelOutput } from '@ai-drama-studio/adapters-region';
-
 export type { ExportJob, ExportResult, GenerationJob } from './handlers.ts';
 
 export const GENERATION_QUEUE = 'studio-generation';
 export const EXPORT_QUEUE = 'studio-export';
 export const QUEUES = [GENERATION_QUEUE, EXPORT_QUEUE] as const;
 
-export function createWorkerRuntime(options: {
-  handlers: ReturnType<typeof createQueueHandlers>;
+export function createWorkerRuntime<Generation, Export, Generated, Exported>(options: {
+  handlers: { generation(job: Generation): Promise<Generated>; export(job: Export): Promise<Exported> };
   redisUrl?: string;
+  prefix?: string;
   onError?: (error: Error) => void;
 }) {
-  const { handlers, redisUrl, onError = (error) => console.error(error.message) } = options;
+  const { handlers, redisUrl, prefix = 'bull', onError = (error) => console.error(error.message) } = options;
   if (!redisUrl) return { handlers, ready: async () => {}, close: async () => {} };
 
   const connection = new Redis(redisUrl, { maxRetriesPerRequest: null });
   connection.on('error', onError);
-  const generation = new Worker<GenerationJob, LabelOutput>(GENERATION_QUEUE, (job) => handlers.generation(job.data), { connection });
-  const exporter = new Worker<ExportJob, ExportResult>(EXPORT_QUEUE, (job) => handlers.export(job.data), { connection });
+  const generation = new Worker<Generation, Generated>(GENERATION_QUEUE, (job) => handlers.generation(job.data), { connection, prefix });
+  const exporter = new Worker<Export, Exported>(EXPORT_QUEUE, (job) => handlers.export(job.data), { connection, prefix });
   const workers = [generation, exporter];
   for (const worker of workers) worker.on('error', onError);
 

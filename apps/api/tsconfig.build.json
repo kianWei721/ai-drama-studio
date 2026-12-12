@@ -15,6 +15,9 @@
   ],
   "references": [
     {
+      "path": "../worker/tsconfig.build.json"
+    },
+    {
       "path": "../../packages/contracts/tsconfig.build.json"
     }
   ]

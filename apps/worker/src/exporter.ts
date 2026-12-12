@@ -76,13 +76,29 @@ function fcpxmlTime(frames: number) {
   return frames % FRAME_RATE === 0 ? `${frames / FRAME_RATE}s` : `${frames}/${FRAME_RATE}s`;
 }
 
-export function generateFcpxml(projectTitle: string, clips: readonly ExportClip[]): string {
+export function generateFcpxml(projectTitle: string, clips: readonly ExportClip[], sharedSourcePath?: string): string {
   if (!clips.length) throw new Error('导出至少需要一个输入产物');
   const entries = timeline(clips);
   const resources: string[] = [];
   const spine: string[] = [];
+  const last = entries.at(-1)!;
+  if (sharedSourcePath) {
+    const duration = fcpxmlTime(last.offset + last.frames);
+    resources.push(
+      '    <asset id="r2" name="' + xml(projectTitle) + '" start="0s" duration="' + duration +
+      '" format="r1" hasVideo="1" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">\n' +
+      '      <media-rep kind="original-media" src="' + xml(sharedSourcePath) + '"/>\n    </asset>',
+    );
+  }
   for (const [index, { clip, offset, frames }] of entries.entries()) {
     if (!Number.isSafeInteger(clip.shotNumber) || clip.shotNumber < 1) throw new Error('镜号必须为正整数');
+    if (sharedSourcePath) {
+      const start = fcpxmlTime(offset);
+      const name = xml('镜头 ' + String(clip.shotNumber).padStart(3, '0') + (clip.title ? ' · ' + clip.title : ''));
+      spine.push('          <asset-clip ref="r2" name="' + name + '" offset="' + start + '" start="' + start +
+        '" duration="' + fcpxmlTime(frames) + '"/>');
+      continue;
+    }
     const id = `r${index + 2}`;
     const name = xml(`镜头 ${String(clip.shotNumber).padStart(3, '0')}${clip.title ? ` · ${clip.title}` : ''}`);
     const source = isAbsolute(clip.sourcePath) ? pathToFileURL(clip.sourcePath).href : clip.sourcePath;
@@ -94,7 +110,6 @@ export function generateFcpxml(projectTitle: string, clips: readonly ExportClip[
     );
     spine.push(`          <asset-clip ref="${id}" name="${name}" offset="${fcpxmlTime(offset)}" start="0s" duration="${duration}"/>`);
   }
-  const last = entries.at(-1)!;
   const title = xml(projectTitle);
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -156,6 +171,7 @@ type ExportOptions = {
   watermarkText: string;
   metadata?: Readonly<Record<string, string>>;
   watermarkFontPath?: string;
+  sharedEditorialSource?: boolean;
   blobStore: BlobStore;
 };
 
@@ -221,7 +237,8 @@ async function renderBundle(options: ExportOptions, workingDir: string): Promise
   ]);
 
   const srt = Buffer.from(generateSrt(clips), 'utf8');
-  const fcpxml = Buffer.from(generateFcpxml(options.projectTitle ?? '导出工程', editorialClips), 'utf8');
+  const fcpxml = Buffer.from(generateFcpxml(options.projectTitle ?? '导出工程', editorialClips,
+    options.sharedEditorialSource ? './output.mp4' : undefined), 'utf8');
   await writeFile(join(workingDir, 'output.srt'), srt);
   await writeFile(join(workingDir, 'output.fcpxml'), fcpxml);
   return {
