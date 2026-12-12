@@ -1,0 +1,286 @@
+import { engineCapabilitySchema, runEstimateSchema, runProgressEventSchema } from '@ai-drama-studio/contracts';
+import type {
+  Binding, CanonicalParams, CreateRunRequest, EngineCapability, EngineRef,
+  ExportJob, ExportRequest, MediaKind, RegionCode, RunEstimate,
+  RunProgressEvent, RunStatus, Shot, ShotBudget, SplitStoryRequest,
+} from '@ai-drama-studio/contracts';
+import type { CanvasNode } from '@ai-drama-studio/domain';
+
+export const DEFAULT_TENANT_ID = '01J00000000000000000000001';
+
+function resolveBase(configured: unknown): string {
+  if (typeof configured === 'string' && configured.trim()) return configured.trim().replace(/\/+$/, '');
+  return '/api';
+}
+
+export const apiBaseUrl = resolveBase(import.meta.env.VITE_API_BASE_URL);
+
+export class ApiError extends Error {
+  readonly code: string;
+  readonly retryable: boolean;
+  readonly status: number;
+
+  constructor(message: string, code = 'http_error', retryable = false, status = 0) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = code;
+    this.retryable = retryable;
+    this.status = status;
+  }
+}
+
+type RequestOptions = {
+  method?: 'GET' | 'POST' | 'PATCH';
+  body?: unknown;
+  idempotencyKey?: string;
+  timeoutMs?: number;
+};
+
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function toApiError(payload: unknown, status: number): ApiError {
+  if (payload && typeof payload === 'object') {
+    const body = payload as Record<string, unknown>;
+    const message = typeof body.message === 'string' ? body.message : `请求失败（HTTP ${status}）`;
+    const code = typeof body.code === 'string' ? body.code : `http_${status}`;
+    const retryable = typeof body.retryable === 'boolean' ? body.retryable : status >= 500;
+    return new ApiError(message, code, retryable, status);
+  }
+  if (typeof payload === 'string' && payload.trim()) {
+    return new ApiError(payload.trim().slice(0, 200), `http_${status}`, status >= 500, status);
+  }
+  return new ApiError(`请求失败（HTTP ${status}）`, `http_${status}`, status >= 500, status);
+}
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), options.timeoutMs ?? 10_000);
+  const headers = new Headers({ accept: 'application/json', 'x-tenant-id': DEFAULT_TENANT_ID });
+  if (options.idempotencyKey) headers.set('Idempotency-Key', options.idempotencyKey);
+  if (options.body !== undefined) headers.set('content-type', 'application/json');
+
+  try {
+    const response = await fetch(`${apiBaseUrl}${path}`, {
+      method: options.method ?? 'GET',
+      headers,
+      signal: controller.signal,
+      body: options.body === undefined ? null : JSON.stringify(options.body),
+    });
+    const text = await response.text();
+    const payload: unknown = text ? safeJson(text) : null;
+    if (!response.ok) throw toApiError(payload, response.status);
+    if (!payload || typeof payload !== 'object') {
+      throw new ApiError('后端返回了无效的接口响应', 'invalid_response');
+    }
+    return payload as T;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new ApiError('请求超时，请确认本地后端已启动', 'timeout', true);
+    }
+    throw new ApiError(error instanceof Error ? error.message : '网络请求失败', 'network_error', true);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export type HealthInfo = {
+  ok: boolean;
+  region: RegionCode;
+  mode: 'local' | 'production';
+  db: string | null;
+  redis: string | null;
+};
+
+export async function checkHealth(): Promise<HealthInfo> {
+  const raw = await request<Record<string, unknown>>('/health', { timeoutMs: 2_500 });
+  const ok = raw.ok === true || raw.status === 'ok';
+  if (!ok) throw new ApiError('后端健康检查未通过', 'unhealthy', true);
+  return {
+    ok: true,
+    region: raw.region === 'global' ? 'global' : 'cn',
+    mode: raw.mode === 'production' ? 'production' : 'local',
+    db: typeof raw.db === 'string' ? raw.db : null,
+    redis: typeof raw.redis === 'string' ? raw.redis : null,
+  };
+}
+
+export async function listEngines(mediaKind?: MediaKind): Promise<EngineCapability[]> {
+  const query = mediaKind ? `?mediaKind=${encodeURIComponent(mediaKind)}` : '';
+  const response = await request<unknown>(`/engines${query}`, { timeoutMs: 2_500 });
+  const result = engineCapabilitySchema.array().safeParse(response);
+  if (!result.success) throw new ApiError('后端引擎列表不符合契约', 'invalid_response');
+  return result.data;
+}
+
+export type ProductionSummary = { id: string; title: string };
+export type EpisodeSummary = { id: string; productionId?: string; title?: string; targetDurationSeconds?: number };
+export type CanvasSummary = { id: string; productionId?: string; episodeId?: string };
+export type ProductionBundle = { production: ProductionSummary; episode: EpisodeSummary; canvas: CanvasSummary };
+
+export type CreateProductionInput = {
+  title: string;
+  targetDurationSeconds?: number;
+  aspectRatio?: NonNullable<CanonicalParams['aspectRatio']>;
+};
+
+export function createProduction(body: CreateProductionInput): Promise<ProductionBundle> {
+  return request<ProductionBundle>('/productions', { method: 'POST', body });
+}
+
+export type ProductionDetail = {
+  production: ProductionSummary;
+  episode: EpisodeSummary;
+  shots: Shot[];
+  canvas: CanvasSummary;
+  nodes: CanvasNode[];
+  bindings: Binding[];
+};
+
+export function getProduction(id: string): Promise<ProductionDetail> {
+  return request<ProductionDetail>(`/productions/${encodeURIComponent(id)}`);
+}
+
+export type SplitStoryResponse = { budget: ShotBudget; shots: Shot[]; nodes: CanvasNode[]; bindings: Binding[] };
+
+export function splitStory(productionId: string, body: SplitStoryRequest): Promise<SplitStoryResponse> {
+  return request<SplitStoryResponse>(`/productions/${encodeURIComponent(productionId)}/split`, {
+    method: 'POST', body, timeoutMs: 90_000,
+  });
+}
+
+export type PatchNodeParamsInput = { canvasId: string; params: CanonicalParams; engineRef?: EngineRef; pinned?: boolean };
+export type NodeResponse = { node: CanvasNode };
+
+export function patchNodeParams(nodeId: string, body: PatchNodeParamsInput): Promise<NodeResponse> {
+  return request<NodeResponse>(`/nodes/${encodeURIComponent(nodeId)}/params`, { method: 'PATCH', body });
+}
+
+export type SetShotPrimaryInput = { nodeId: string; artifactId: string };
+export type ShotResponse = { shot: Shot };
+
+export function setShotPrimary(shotId: string, body: SetShotPrimaryInput): Promise<ShotResponse> {
+  return request<ShotResponse>(`/shots/${encodeURIComponent(shotId)}/primary`, { method: 'POST', body });
+}
+
+export type EstimateRunInput = { canvasId: string; scopeNodeIds: string[] };
+
+export async function estimateRun(body: EstimateRunInput): Promise<RunEstimate> {
+  const response = await request<unknown>('/runs/estimate', { method: 'POST', body });
+  const result = runEstimateSchema.safeParse(response);
+  if (!result.success) throw new ApiError('后端报价不符合契约', 'invalid_response');
+  return result.data;
+}
+
+export type CreateRunResponse = { run: { id: string; status: RunStatus }; tasks: readonly unknown[] };
+
+export async function createRun(body: CreateRunRequest): Promise<CreateRunResponse> {
+  const normalized = { canvasId: body.canvasId, clientToken: body.clientToken, scopeNodeIds: [...body.scopeNodeIds].sort() };
+  const digest = await globalThis.crypto?.subtle?.digest('SHA-256', new TextEncoder().encode(JSON.stringify(normalized)));
+  const idempotencyKey = digest
+    ? Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+    : undefined;
+  return request<CreateRunResponse>('/runs', {
+    method: 'POST', body: normalized, ...(idempotencyKey && { idempotencyKey }),
+  });
+}
+
+export function subscribeRunEvents(
+  runId: string,
+  onEvent: (event: RunProgressEvent) => void,
+  onDisconnect: (error: unknown) => void,
+): () => void {
+  const controller = new AbortController();
+  let lastEventId = '';
+  let retries = 0;
+  let retryTimer: number | undefined;
+
+  async function connect() {
+    const headers = new Headers({ accept: 'text/event-stream', 'x-tenant-id': DEFAULT_TENANT_ID });
+    if (lastEventId) headers.set('Last-Event-ID', lastEventId);
+    const response = await fetch(`${apiBaseUrl}/runs/${encodeURIComponent(runId)}/events`, {
+      headers, signal: controller.signal,
+    });
+    if (!response.ok) throw toApiError(safeJson(await response.text()), response.status);
+    if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
+      throw new ApiError('后端未返回生成进度事件流', 'invalid_event_stream');
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let data: string[] = [];
+    let eventId: string | undefined;
+    try {
+      while (!controller.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        // 事件与 UTF-8 字符均可能跨网络分块，收到空行后才分发事件。
+        let end: number;
+        while (!controller.signal.aborted && (end = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, end).replace(/\r$/, '');
+          buffer = buffer.slice(end + 1);
+          if (line.startsWith('id:') && !line.includes('\0')) eventId = line.slice(3).replace(/^ /, '');
+          if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+          if (line !== '') continue;
+          const duplicate = !!eventId && eventId === lastEventId;
+          lastEventId = eventId ?? lastEventId;
+          eventId = undefined;
+          const message = data.join('\n');
+          data = [];
+          if (!message || duplicate) continue;
+          const parsed = runProgressEventSchema.safeParse(safeJson(message));
+          if (!parsed.success || parsed.data.runId !== runId) continue;
+          retries = 0;
+          onEvent(parsed.data);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (!controller.signal.aborted) throw new ApiError('生成进度连接已断开', 'event_stream_closed', true);
+  }
+
+  function start() {
+    void connect().catch((error: unknown) => {
+      if (controller.signal.aborted) return;
+      if ((error instanceof ApiError && !error.retryable) || retries >= 3) {
+        onDisconnect(error);
+        return;
+      }
+      retries += 1;
+      retryTimer = window.setTimeout(start, 1_500);
+    });
+  }
+
+  start();
+  return () => {
+    window.clearTimeout(retryTimer);
+    controller.abort();
+  };
+}
+
+export type CreateExportResponse = { exportJob: ExportJob };
+
+export function createExport(productionId: string, body: ExportRequest): Promise<CreateExportResponse> {
+  return request<CreateExportResponse>(`/productions/${encodeURIComponent(productionId)}/export`, { method: 'POST', body });
+}
+
+export type ExportStatusResponse = Pick<ExportJob, 'exportId' | 'status' | 'mp4Url' | 'fcpxmlUrl' | 'srtUrl' | 'errorMessage'> & {
+  error?: string | { message: string };
+};
+
+export function getExport(exportId: string): Promise<ExportStatusResponse> {
+  return request<ExportStatusResponse>(`/exports/${encodeURIComponent(exportId)}`);
+}
+
+export function blobUrl(digest: string): string {
+  return `${apiBaseUrl}/blobs/${encodeURIComponent(digest)}`;
+}
