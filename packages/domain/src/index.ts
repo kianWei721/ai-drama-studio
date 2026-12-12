@@ -1,4 +1,6 @@
 import { ALLOWED_KIND_INTENT } from '@ai-drama-studio/contracts';
+export { computeShotBudget, normalizeShotDurations } from './shot-durations.ts';
+export type { ShotBudget } from '@ai-drama-studio/contracts';
 import type {
   Binding, CanonicalParams, Currency, EngineCapability, EngineRef,
   NodeIntent, NodeKind, NodeState, Shot, ShotSlotRole,

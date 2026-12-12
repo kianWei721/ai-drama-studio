@@ -11,15 +11,18 @@
     }
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --conditions=source --test test/*.test.ts"
   },
   "dependencies": {
     "@ai-drama-studio/contracts": "0.1.0",
+    "@ai-drama-studio/domain": "0.1.0",
     "drizzle-orm": "^0.45.0",
     "pg": "^8.16.0"
   },
   "devDependencies": {
     "@types/pg": "^8.15.0",
-    "drizzle-kit": "^0.31.0"
+    "drizzle-kit": "^0.31.0",
+    "ioredis": "^5.8.0"
   }
 }

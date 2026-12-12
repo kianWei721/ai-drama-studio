@@ -1,0 +1,203 @@
+import { createHash } from 'node:crypto';
+import { and, eq, inArray, sql } from 'drizzle-orm';
+import { consumedRevisionSchema, createRunRequestSchema, taskStatusSchema } from '@ai-drama-studio/contracts';
+import type { CreateRunRequest, TaskStatus } from '@ai-drama-studio/contracts';
+import { computeDirty } from '@ai-drama-studio/domain';
+import type { Db, DbTransaction } from './database.ts';
+import { appendLedgerEntry, assertLedgerReplay, lockTenant } from './ledger-repository.ts';
+import type { ReserveLedgerEntry } from './ledger-repository.ts';
+import { lockCanvas, required, scoped, ScopedRepository } from './repository-scope.ts';
+import type { RepositoryScope } from './repository-scope.ts';
+import { artifact, blob, node, nodeBinding, nodeState, nodeTask, run } from './schema.ts';
+
+export interface RunTokenStore {
+  setIfAbsent(key: string, value: string, ttlSeconds: number): Promise<boolean>;
+  get(key: string): Promise<string | null>;
+}
+
+type TaskSubmission = { nodeId: string; idemKey: string; reserve?: Omit<ReserveLedgerEntry, 'taskId' | 'kind'> };
+export type RunSubmission = CreateRunRequest & { tasks: readonly TaskSubmission[] };
+
+type TaskOutput = Pick<typeof artifact.$inferInsert, 'mediaKind' | 'mediaType' | 'blobDigest'> & {
+  storageKey: string;
+  rev: number;
+  upstreamRevs: Record<string, number>;
+};
+
+const TERMINAL = new Set<TaskStatus>(['succeeded', 'failed', 'canceled', 'skipped']);
+
+function sha256(value: string) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function stateFor(scope: RepositoryScope, canvasId: string, nodeId: string) {
+  return and(scoped(nodeState, scope), eq(nodeState.canvasId, canvasId), eq(nodeState.nodeId, nodeId));
+}
+
+async function updateRunStatus(tx: DbTransaction, scope: RepositoryScope, runId: string) {
+  const tasks = await tx.select({ status: nodeTask.status }).from(nodeTask)
+    .where(and(scoped(nodeTask, scope), eq(nodeTask.runId, runId)));
+  const statuses = tasks.map(({ status }) => status);
+  const complete = statuses.every((status) => TERMINAL.has(status));
+  const succeeded = statuses.filter((status) => status === 'succeeded' || status === 'skipped').length;
+  const status = !complete ? 'running'
+    : succeeded === statuses.length ? 'succeeded'
+    : succeeded > 0 ? 'partially_failed'
+    : statuses.every((status) => status === 'canceled') ? 'cancelled' : 'failed';
+  await tx.update(run).set({ status }).where(and(scoped(run, scope), eq(run.id, runId)));
+}
+
+export class ExecutionRepository extends ScopedRepository {
+  private readonly runTokens: RunTokenStore;
+
+  constructor(db: Db, scope: RepositoryScope, runTokens: RunTokenStore) {
+    super(db, scope);
+    this.runTokens = runTokens;
+  }
+
+  async createRun(input: RunSubmission) {
+    const { tasks: submitted, ...request } = input;
+    const { canvasId, scopeNodeIds, clientToken } = createRunRequestSchema.parse(request);
+    const ordered = [...scopeNodeIds].sort();
+    const byNode = new Map(submitted.map((task) => [task.nodeId, task]));
+    if (new Set(ordered).size !== ordered.length || ordered.length !== submitted.length || byNode.size !== ordered.length
+      || ordered.some((nodeId) => !byNode.get(nodeId)?.idemKey.trim())
+      || new Set(submitted.map(({ idemKey }) => idemKey)).size !== ordered.length) {
+      throw new Error('每个显式范围节点必须具有独立且非空的任务幂等键');
+    }
+    const requested = ordered.map((nodeId) => byNode.get(nodeId)!);
+    const tokenKey = `run:${sha256(JSON.stringify([this.scope.region, this.scope.tenantId, clientToken]))}`;
+    const requestDigest = sha256(JSON.stringify([canvasId, requested.map(({ nodeId, idemKey, reserve }) => [
+      nodeId, idemKey, reserve && [reserve.idemKey, reserve.currency, reserve.computePoints, String(reserve.costMicros)],
+    ])]));
+    const claimed = await this.runTokens.setIfAbsent(tokenKey, requestDigest, 600);
+    if (!claimed && await this.runTokens.get(tokenKey) !== requestDigest) throw new Error('请求幂等令牌已用于其他执行范围');
+
+    return this.db.transaction(async (tx) => {
+      // 幂等键以租户为边界。先锁租户再锁画布，冻结与建任务在同一事务。
+      await lockTenant(tx, this.scope);
+      const existing = await tx.select().from(nodeTask).where(and(scoped(nodeTask, this.scope),
+        inArray(nodeTask.idemKey, requested.map(({ idemKey }) => idemKey))));
+      if (existing.length) {
+        const existingRun = required(existing[0], '节点任务').runId;
+        const [stored] = await tx.select().from(run).where(and(scoped(run, this.scope), eq(run.id, existingRun)));
+        const savedRun = required(stored, '执行');
+        if (savedRun.canvasId !== canvasId || savedRun.scopeJson.length !== ordered.length || existing.length !== ordered.length
+          || existing.some((task) => task.runId !== existingRun || byNode.get(task.nodeId)?.idemKey !== task.idemKey)) {
+          throw new Error('任务幂等键已用于其他执行范围');
+        }
+        const existingByKey = new Map(existing.map((task) => [task.idemKey, task]));
+        const tasks = requested.map(({ idemKey }) => existingByKey.get(idemKey)!);
+        for (const task of tasks) {
+          const reserve = byNode.get(task.nodeId)?.reserve;
+          if (reserve) {
+            await assertLedgerReplay(tx, this.scope, { ...reserve, kind: 'reserve', taskId: task.id });
+          }
+        }
+        return { run: savedRun, tasks };
+      }
+
+      await lockCanvas(tx, this.scope, canvasId);
+      const selected = await tx.select({ id: node.id, engineRef: node.engineRef, params: node.params, rev: nodeState.rev, pinned: nodeState.pinned })
+        .from(node).innerJoin(nodeState, and(scoped(nodeState, this.scope), eq(nodeState.nodeId, node.id), eq(nodeState.canvasId, node.canvasId)))
+        .where(and(scoped(node, this.scope), eq(node.canvasId, canvasId), inArray(node.id, ordered)));
+      if (selected.length !== ordered.length || selected.some(({ pinned }) => pinned)) {
+        throw new Error('执行范围包含无效或已锁定节点');
+      }
+      const selectedById = new Map(selected.map((data) => [data.id, data]));
+      const planJson = requested.map(({ nodeId, idemKey }) => {
+        const { rev, engineRef, params } = selectedById.get(nodeId)!;
+        return { nodeId, idemKey, rev, engineRef, params };
+      });
+      const [saved] = await tx.insert(run).values({ ...this.scope, canvasId, scopeJson: ordered, planJson }).returning();
+      const savedRun = required(saved, '执行');
+      const tasks = await tx.insert(nodeTask).values(requested.map(({ nodeId, idemKey }) => ({
+        ...this.scope, canvasId, runId: savedRun.id, nodeId, idemKey,
+      }))).returning();
+      for (const task of tasks) {
+        const reserve = byNode.get(task.nodeId)?.reserve;
+        if (reserve) await appendLedgerEntry(tx, this.scope, { ...reserve, kind: 'reserve', taskId: task.id });
+      }
+      return { run: savedRun, tasks };
+    });
+  }
+
+  getTask(id: string) {
+    return this.findTask(this.db, id);
+  }
+
+  private async findTask(db: Db | DbTransaction, id: string) {
+    const [task] = await db.select().from(nodeTask).where(and(scoped(nodeTask, this.scope), eq(nodeTask.id, id)));
+    return task;
+  }
+
+  private async withLockedTask<T>(id: string, work: (tx: DbTransaction, task: typeof nodeTask.$inferSelect) => Promise<T>) {
+    return this.db.transaction(async (tx) => {
+      const task = required(await this.findTask(tx, id), '节点任务');
+      await lockCanvas(tx, this.scope, task.canvasId);
+      return work(tx, required(await this.findTask(tx, id), '节点任务'));
+    });
+  }
+
+  updateTaskStatus(id: string, input: { status: TaskStatus; progress?: number; vendorJobId?: string }) {
+    const status = taskStatusSchema.parse(input.status);
+    return this.withLockedTask(id, async (tx, task) => {
+      if (TERMINAL.has(task.status)) {
+        if (task.status !== status) throw new Error('不能改写已结束任务的状态');
+        return task;
+      }
+      const [row] = await tx.update(nodeTask).set({
+        status,
+        ...(input.progress !== undefined && { progress: input.progress }),
+        ...(input.vendorJobId !== undefined && { vendorJobId: input.vendorJobId }),
+      }).where(and(scoped(nodeTask, this.scope), eq(nodeTask.id, id))).returning();
+      await updateRunStatus(tx, this.scope, task.runId);
+      return required(row, '节点任务');
+    });
+  }
+
+  persistTaskOutput(taskId: string, output: TaskOutput) {
+    return this.withLockedTask(taskId, async (tx, task) => {
+      const [previous] = await tx.select().from(artifact)
+        .where(and(scoped(artifact, this.scope), eq(artifact.taskId, task.id)));
+      if (previous) {
+        if (previous.blobDigest !== output.blobDigest || previous.mediaKind !== output.mediaKind
+          || previous.mediaType !== output.mediaType) throw new Error('任务已保存其他产物');
+        return previous;
+      }
+      if (TERMINAL.has(task.status) && task.status !== 'succeeded') throw new Error('任务无法保存产物');
+      const [savedRun] = await tx.select({ plan: run.planJson }).from(run)
+        .where(and(scoped(run, this.scope), eq(run.id, task.runId)));
+      const plan = required(savedRun?.plan.find(({ nodeId }) => nodeId === task.nodeId), '执行计划');
+      const filter = stateFor(this.scope, task.canvasId, task.nodeId);
+      const [row] = await tx.select().from(nodeState).where(filter);
+      const state = required(row, '节点状态');
+      if (state.pinned || state.rev !== output.rev || state.rev !== plan.rev) throw new Error('节点已锁定或版本已变化');
+      const rev = state.rev + 1;
+      const consumed = consumedRevisionSchema.parse({ rev, upstreamRevs: output.upstreamRevs });
+
+      const upstream = await tx.select({ id: nodeBinding.sourceNodeId, rev: nodeState.rev }).from(nodeBinding)
+        .leftJoin(nodeState, and(scoped(nodeState, this.scope), eq(nodeState.canvasId, nodeBinding.canvasId),
+          eq(nodeState.nodeId, nodeBinding.sourceNodeId)))
+        .where(and(scoped(nodeBinding, this.scope), eq(nodeBinding.canvasId, task.canvasId), eq(nodeBinding.targetNodeId, task.nodeId)));
+      await tx.insert(blob).values({
+        ...this.scope, digest: output.blobDigest, storageKey: output.storageKey, refCount: 1,
+      }).onConflictDoUpdate({
+        target: [blob.tenantId, blob.region, blob.digest], set: { refCount: sql`${blob.refCount} + 1` },
+      });
+      const [inserted] = await tx.insert(artifact).values({
+        ...this.scope, taskId, canvasId: task.canvasId, nodeId: task.nodeId, rev,
+        blobDigest: output.blobDigest, mediaKind: output.mediaKind, mediaType: output.mediaType,
+      }).returning();
+      const result = required(inserted, '产物');
+      await tx.update(nodeState).set({
+        rev, consumed, primaryArtifactId: result.id, status: 'ready',
+        dirty: computeDirty({ rev, consumed }, Object.fromEntries(upstream.map(({ id, rev }) => [id, rev]))),
+      }).where(filter);
+      await tx.update(nodeTask).set({ status: 'succeeded', progress: 100 })
+        .where(and(scoped(nodeTask, this.scope), eq(nodeTask.id, task.id)));
+      await updateRunStatus(tx, this.scope, task.runId);
+      return result;
+    });
+  }
+}
