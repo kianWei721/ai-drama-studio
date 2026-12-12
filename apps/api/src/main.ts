@@ -1,13 +1,38 @@
 import 'reflect-metadata';
+import { Catch, HttpException, Logger } from '@nestjs/common';
+import type { ArgumentsHost } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter } from '@nestjs/platform-fastify';
 import type { NestFastifyApplication } from '@nestjs/platform-fastify';
+import type { FastifyReply } from 'fastify';
 import { AppModule } from './app.module.ts';
 
-const port = Number(process.env.API_PORT ?? 3000);
-if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new Error('API_PORT 必须为有效端口号');
+@Catch()
+class HttpErrorFilter {
+  catch(error: unknown, host: ArgumentsHost) {
+    const reply = host.switchToHttp().getResponse<FastifyReply>();
+    if (reply.sent) return;
+    if (error instanceof HttpException) {
+      const response = error.getResponse();
+      const status = error.getStatus();
+      if (typeof response === 'object' && 'code' in response) return reply.code(status).send(response);
+      return reply.code(status).send({ code: 'http_' + status, message: error.message, retryable: status >= 500 });
+    }
+    const status = error && typeof error === 'object' && 'statusCode' in error ? Number(error.statusCode) : 500;
+    if (status >= 400 && status < 500) {
+      return reply.code(status).send({ code: 'invalid_request', message: '无法读取请求', retryable: false });
+    }
+    Logger.error(error instanceof Error ? error.name : '未知异常', undefined, 'HTTP');
+    return reply.code(500).send({ code: 'internal_error', message: '服务暂时不可用', retryable: true });
+  }
+}
 
-const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter());
+const port = Number(process.env.API_PORT ?? 3000);
+if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('API_PORT 必须为有效端口号');
+
+const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter({ forceCloseConnections: true }));
 app.setGlobalPrefix('api');
+app.useGlobalFilters(new HttpErrorFilter());
 app.enableShutdownHooks();
 await app.listen(port, process.env.API_HOST ?? '127.0.0.1');
+console.info('STUDIO_API_URL=' + await app.getUrl());
