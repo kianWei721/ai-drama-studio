@@ -23,3 +23,7 @@ Thumbs.db
 coverage/
 tmp/
 .cache/
+
+# Local IDE & runtime blob store
+.idea/
+.local-blobs/
