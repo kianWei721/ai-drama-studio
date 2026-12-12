@@ -193,3 +193,80 @@ export const engineCapabilitySchema = z.strictObject({
   return previous === Math.max(1, maxReferenceCount);
 }, { error: '多参考图档位必须按上限递增，并覆盖最大参考图数量', path: ['pricing', 'referenceSurcharge'] });
 export type EngineCapability = z.infer<typeof engineCapabilitySchema>;
+
+export const shotBudgetSchema = z.strictObject({
+  targetDurationMs: z.int().min(4_000).max(600_000),
+  minShots: z.int().min(1).max(120),
+  maxShots: z.int().min(1).max(120),
+  minShotDurationMs: z.int().min(1_000).max(15_000),
+  maxShotDurationMs: z.int().min(1_000).max(15_000),
+  recommendedShotDurationMs: z.int().min(1_000).max(15_000),
+});
+export type ShotBudget = z.infer<typeof shotBudgetSchema>;
+
+export const splitStoryRequestSchema = z.strictObject({
+  storyText: z.string().trim().min(10).max(10_000),
+  targetDurationSeconds: z.int().min(8).max(180).default(30),
+  engineRef: engineRefSchema.optional(),
+});
+export type SplitStoryRequest = z.infer<typeof splitStoryRequestSchema>;
+
+export const runEstimateItemSchema = z.strictObject({
+  nodeId: idSchema,
+  engineId: engineRefSchema.shape.engineId,
+  referenceCount: z.int().min(0).max(16),
+  computePoints: z.int().nonnegative(),
+  costMicros: microsSchema,
+  currency: currencySchema,
+});
+export type RunEstimateItem = z.infer<typeof runEstimateItemSchema>;
+
+export const runEstimateSchema = z.strictObject({
+  currency: currencySchema,
+  totalPoints: z.int().nonnegative(),
+  totalCostMicros: microsSchema,
+  items: z.array(runEstimateItemSchema),
+});
+export type RunEstimate = z.infer<typeof runEstimateSchema>;
+
+export const createRunRequestSchema = z.strictObject({
+  canvasId: idSchema,
+  scopeNodeIds: z.array(idSchema).min(1).max(200),
+  clientToken: z.string().trim().min(8).max(128),
+});
+export type CreateRunRequest = z.infer<typeof createRunRequestSchema>;
+
+export const runProgressEventSchema = z.strictObject({
+  eventType: z.enum(['task.updated', 'run.completed']),
+  runId: idSchema,
+  taskId: idSchema.optional(),
+  nodeId: idSchema.optional(),
+  status: z.union([taskStatusSchema, runStatusSchema]),
+  artifactId: idSchema.nullable().optional(),
+  blobDigest: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+  errorMessage: z.string().max(500).optional(),
+  timestamp: z.iso.datetime(),
+});
+export type RunProgressEvent = z.infer<typeof runProgressEventSchema>;
+
+export const EXPORT_MODES = ['animatic', 'render'] as const;
+export const EXPORT_STATUSES = ['queued', 'running', 'succeeded', 'failed'] as const;
+export const exportRequestSchema = z.strictObject({
+  episodeId: idSchema,
+  mode: z.enum(EXPORT_MODES).default('animatic'),
+  format: z.literal('mp4_bundle').default('mp4_bundle'),
+});
+export type ExportRequest = z.infer<typeof exportRequestSchema>;
+
+export const exportJobSchema = z.strictObject({
+  exportId: idSchema,
+  episodeId: idSchema,
+  mode: z.enum(EXPORT_MODES),
+  status: z.enum(EXPORT_STATUSES),
+  mp4Url: z.string().optional(),
+  fcpxmlUrl: z.string().optional(),
+  srtUrl: z.string().optional(),
+  errorMessage: z.string().optional(),
+  createdAt: z.iso.datetime(),
+});
+export type ExportJob = z.infer<typeof exportJobSchema>;
