@@ -1,0 +1,20 @@
+{
+  "name": "@ai-drama-studio/domain",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --conditions=source --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@ai-drama-studio/contracts": "0.1.0"
+  }
+}

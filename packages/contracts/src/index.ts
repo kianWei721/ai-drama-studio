@@ -1,0 +1,195 @@
+import { z } from 'zod';
+
+export const REGION_CODES = ['cn', 'global'] as const;
+export const regionCodeSchema = z.enum(REGION_CODES);
+export type RegionCode = z.infer<typeof regionCodeSchema>;
+
+export const runtimeProfileSchema = z.strictObject({
+  region: regionCodeSchema,
+  mode: z.enum(['local', 'production']),
+});
+export type RuntimeProfile = z.infer<typeof runtimeProfileSchema>;
+
+export function readRuntimeProfile(env: Readonly<Record<string, string | undefined>>): RuntimeProfile {
+  return runtimeProfileSchema.parse({ region: env.REGION ?? 'cn', mode: env.APP_MODE ?? 'local' });
+}
+
+export const NODE_KINDS = ['visual', 'prose', 'sound', 'frame', 'script', 'stage', 'cut', 'note'] as const;
+export const NODE_INTENTS = ['produce', 'import', 'derive', 'compose', 'analyze', 'draft'] as const;
+export const MEDIA_KINDS = ['image', 'video', 'audio', 'text'] as const;
+export const nodeKindSchema = z.enum(NODE_KINDS);
+export const nodeIntentSchema = z.enum(NODE_INTENTS);
+export const mediaKindSchema = z.enum(MEDIA_KINDS);
+export type NodeKind = z.infer<typeof nodeKindSchema>;
+export type NodeIntent = z.infer<typeof nodeIntentSchema>;
+export type MediaKind = z.infer<typeof mediaKindSchema>;
+
+export const ALLOWED_KIND_INTENT: Readonly<Record<NodeKind, readonly NodeIntent[]>> = {
+  visual: ['produce', 'import', 'derive'],
+  prose: ['produce', 'import', 'analyze'],
+  sound: ['produce', 'import', 'derive'],
+  frame: ['draft'],
+  script: ['produce', 'import', 'draft'],
+  stage: ['produce'],
+  cut: ['compose'],
+  note: ['draft'],
+};
+
+const idSchema = z.string().min(1);
+const revSchema = z.int().nonnegative();
+const microsSchema = z.int().nonnegative();
+const currencySchema = z.enum(['CNY', 'USD']);
+export const CURRENCIES = currencySchema.options;
+export type Currency = z.infer<typeof currencySchema>;
+
+export const engineRefSchema = z.strictObject({
+  engineId: z.string().regex(/^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/),
+  presetId: idSchema.optional(),
+});
+export type EngineRef = z.infer<typeof engineRefSchema>;
+
+export const bindingSchema = z.strictObject({
+  sourceNodeId: idSchema,
+  targetNodeId: idSchema,
+  inputSlot: idSchema,
+  position: z.int().nonnegative(),
+});
+export type Binding = z.infer<typeof bindingSchema>;
+
+export const executionScopeSchema = z.strictObject({
+  tenantId: idSchema,
+  region: regionCodeSchema,
+  productionId: idSchema,
+  canvasId: idSchema,
+});
+export type ExecutionScope = z.infer<typeof executionScopeSchema>;
+
+export const canonicalParamsSchema = z.strictObject({
+  prompt: z.string().trim().min(1).max(8_000),
+  negativePrompt: z.string().max(2_000),
+  aspectRatio: z.enum(['1:1', '4:3', '3:4', '16:9', '9:16']),
+  resolution: z.enum(['720p', '1080p', '2160p']),
+  durationSeconds: z.int().min(1).max(120),
+  seed: z.int().nonnegative().max(4_294_967_295),
+  referenceArtifactIds: z.array(idSchema).max(16),
+  frameRate: z.union([z.literal(24), z.literal(25), z.literal(30), z.literal(60)]),
+  steps: z.int().min(1).max(200),
+}).partial();
+export type CanonicalParams = z.infer<typeof canonicalParamsSchema>;
+
+export const TASK_STATUSES = ['queued', 'submitted', 'running', 'retrying', 'succeeded', 'failed', 'canceled', 'skipped'] as const;
+export const RUN_STATUSES = ['pending', 'planning', 'running', 'paused', 'succeeded', 'partially_failed', 'failed', 'cancelled'] as const;
+export const taskStatusSchema = z.enum(TASK_STATUSES);
+export const runStatusSchema = z.enum(RUN_STATUSES);
+export type TaskStatus = z.infer<typeof taskStatusSchema>;
+export type RunStatus = z.infer<typeof runStatusSchema>;
+
+export const SHOT_SIZES = ['extreme_wide', 'wide', 'full', 'medium_full', 'medium', 'medium_close', 'close', 'extreme_close', 'insert'] as const;
+export const SHOT_ANGLES = ['eye_level', 'high', 'low', 'birds_eye', 'dutch', 'over_shoulder', 'pov', 'profile'] as const;
+export const SHOT_STATUSES = ['draft', 'queued', 'rendering', 'ready', 'failed'] as const;
+export const SHOT_SLOT_ROLES = ['script', 'keyframe', 'motion', 'voice'] as const;
+export const shotSizeSchema = z.enum(SHOT_SIZES);
+export const shotAngleSchema = z.enum(SHOT_ANGLES);
+export const shotStatusSchema = z.enum(SHOT_STATUSES);
+export const shotSlotRoleSchema = z.enum(SHOT_SLOT_ROLES);
+export type ShotSize = z.infer<typeof shotSizeSchema>;
+export type ShotAngle = z.infer<typeof shotAngleSchema>;
+export type ShotStatus = z.infer<typeof shotStatusSchema>;
+export type ShotSlotRole = z.infer<typeof shotSlotRoleSchema>;
+
+export const shotSchema = z.strictObject({
+  id: idSchema,
+  episodeId: idSchema,
+  position: z.int().nonnegative(),
+  title: z.string().trim().min(1).max(200),
+  script: z.string(),
+  storyboard: z.string(),
+  dialogue: z.string(),
+  shotSize: shotSizeSchema,
+  shotAngle: shotAngleSchema,
+  durationSeconds: canonicalParamsSchema.shape.durationSeconds.unwrap(),
+  status: shotStatusSchema,
+  primaryArtifactId: idSchema.nullable(),
+});
+export type Shot = z.infer<typeof shotSchema>;
+
+export const characterSchema = z.strictObject({
+  id: idSchema,
+  productionId: idSchema,
+  name: z.string().trim().min(1).max(200),
+  description: z.string(),
+});
+export type Character = z.infer<typeof characterSchema>;
+
+export const characterVariantSchema = z.strictObject({
+  id: idSchema,
+  characterId: idSchema,
+  name: z.string().trim().min(1).max(200),
+  description: z.string(),
+  referenceArtifactIds: z.array(idSchema),
+});
+export type CharacterVariant = z.infer<typeof characterVariantSchema>;
+
+export const projectSummarySchema = z.strictObject({
+  id: idSchema,
+  tenantId: idSchema,
+  region: regionCodeSchema,
+  title: z.string().trim().min(1).max(200),
+  episodeCount: z.int().nonnegative(),
+  updatedAt: z.iso.datetime(),
+});
+export type ProjectSummary = z.infer<typeof projectSummarySchema>;
+
+export const ledgerEntrySchema = z.strictObject({
+  id: idSchema,
+  tenantId: idSchema,
+  region: regionCodeSchema,
+  taskId: idSchema,
+  idemKey: idSchema,
+  currency: currencySchema,
+  costMicros: microsSchema,
+  computePoints: z.int().nonnegative(),
+  createdAt: z.iso.datetime(),
+});
+export type LedgerEntry = Readonly<z.infer<typeof ledgerEntrySchema>>;
+
+export const consumedRevisionSchema = z.strictObject({
+  rev: revSchema,
+  upstreamRevs: z.record(idSchema, revSchema),
+});
+export type ConsumedRevision = z.infer<typeof consumedRevisionSchema>;
+
+export const nodeStateSchema = z.strictObject({
+  rev: revSchema,
+  dirty: z.boolean(),
+  pinned: z.boolean(),
+  consumed: consumedRevisionSchema.nullable(),
+  status: shotStatusSchema,
+  primaryArtifactId: idSchema.nullable(),
+});
+export type NodeState = z.infer<typeof nodeStateSchema>;
+
+export const engineCapabilitySchema = z.strictObject({
+  engineId: engineRefSchema.shape.engineId,
+  regions: z.array(regionCodeSchema).min(1),
+  mediaKind: mediaKindSchema,
+  maxReferenceCount: z.int().min(0).max(16),
+  pricing: z.strictObject({
+    currency: currencySchema,
+    computePoints: z.int().nonnegative(),
+    costMicros: microsSchema,
+    referenceSurcharge: z.array(z.strictObject({
+      upTo: z.int().min(2).max(16),
+      computePoints: z.int().nonnegative(),
+      costMicros: microsSchema,
+    })),
+  }),
+}).refine(({ maxReferenceCount, pricing }) => {
+  let previous = 1;
+  for (const tier of pricing.referenceSurcharge) {
+    if (tier.upTo <= previous || tier.upTo > maxReferenceCount) return false;
+    previous = tier.upTo;
+  }
+  return previous === Math.max(1, maxReferenceCount);
+}, { error: '多参考图档位必须按上限递增，并覆盖最大参考图数量', path: ['pricing', 'referenceSurcharge'] });
+export type EngineCapability = z.infer<typeof engineCapabilitySchema>;
