@@ -302,7 +302,7 @@ export function createPersistentHandlers(options: {
         if (!output && mode === 'render') throw new Error('镜头「' + shot.title + '」缺少视频产物');
         const storageKey = output?.blobDigest ?? (await blobStore.put(await mockMedia('image'))).storageKey;
         clips.push({
-          shotNumber: shot.position + 1, title: shot.title, dialogue: shot.dialogue, subtitle: shot.title,
+          shotNumber: shot.position + 1, title: shot.title, dialogue: shot.dialogue,
           durationSeconds: shot.durationMs / 1000, storageKey, mediaKind: output?.mediaKind === 'video' ? 'video' : 'image',
         });
       }

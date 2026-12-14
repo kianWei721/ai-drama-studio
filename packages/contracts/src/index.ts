@@ -194,6 +194,46 @@ export const engineCapabilitySchema = z.strictObject({
 }, { error: '多参考图档位必须按上限递增，并覆盖最大参考图数量', path: ['pricing', 'referenceSurcharge'] });
 export type EngineCapability = z.infer<typeof engineCapabilitySchema>;
 
+export const publicEngineCapabilitySchema = z.strictObject({
+  engineId: engineRefSchema.shape.engineId,
+  regions: z.array(regionCodeSchema).min(1),
+  mediaKind: mediaKindSchema,
+  maxReferenceCount: z.int().min(0).max(16),
+  pricing: z.strictObject({
+    currency: currencySchema,
+    computePoints: z.int().nonnegative(),
+    referenceSurcharge: z.array(z.strictObject({
+      upTo: z.int().min(2).max(16),
+      computePoints: z.int().nonnegative(),
+    })),
+  }),
+}).refine(({ maxReferenceCount, pricing }) => {
+  let previous = 1;
+  for (const tier of pricing.referenceSurcharge) {
+    if (tier.upTo <= previous || tier.upTo > maxReferenceCount) return false;
+    previous = tier.upTo;
+  }
+  return previous === Math.max(1, maxReferenceCount);
+}, { error: '多参考图档位必须按上限递增，并覆盖最大参考图数量', path: ['pricing', 'referenceSurcharge'] });
+export type PublicEngineCapability = z.infer<typeof publicEngineCapabilitySchema>;
+
+export function toPublicEngineCapability(capability: EngineCapability): PublicEngineCapability {
+  return publicEngineCapabilitySchema.parse({
+    engineId: capability.engineId,
+    regions: [...capability.regions],
+    mediaKind: capability.mediaKind,
+    maxReferenceCount: capability.maxReferenceCount,
+    pricing: {
+      currency: capability.pricing.currency,
+      computePoints: capability.pricing.computePoints,
+      referenceSurcharge: capability.pricing.referenceSurcharge.map(({ upTo, computePoints }) => ({
+        upTo,
+        computePoints,
+      })),
+    },
+  });
+}
+
 export const shotBudgetSchema = z.strictObject({
   targetDurationMs: z.int().min(4_000).max(600_000),
   minShots: z.int().min(1).max(120),
@@ -216,7 +256,6 @@ export const runEstimateItemSchema = z.strictObject({
   engineId: engineRefSchema.shape.engineId,
   referenceCount: z.int().min(0).max(16),
   computePoints: z.int().nonnegative(),
-  costMicros: microsSchema,
   currency: currencySchema,
 });
 export type RunEstimateItem = z.infer<typeof runEstimateItemSchema>;
@@ -240,7 +279,6 @@ export const ASPECT_RATIO_DIMENSIONS: Readonly<Record<AspectRatio, { readonly wi
 export const runEstimateSchema = z.strictObject({
   currency: currencySchema,
   totalPoints: z.int().nonnegative(),
-  totalCostMicros: microsSchema,
   quoteDigest: z.string().regex(/^[0-9a-f]{64}$/),
   items: z.array(runEstimateItemSchema),
 });

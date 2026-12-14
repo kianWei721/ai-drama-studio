@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { ApiError, blobUrl, request } from './api-client.ts';
+import { ApiError, blobUrl, request, setShotPrimary } from './api-client.ts';
 import type { ProductionSummary } from './api-client.ts';
-import { isRunInFlight, useStudioStore } from './studio-store.ts';
+import { isRunInFlight, isWorkspaceReadOnly, useStudioStore } from './studio-store.ts';
 
 type Session = {
   authenticated: boolean;
@@ -13,7 +13,7 @@ type Session = {
 type Ledger = {
   balance: number;
   frozen: number;
-  entries: { id: string; kind: string; points: number; settledPoints: number; createdAt: string }[];
+  entries: { id: string; kind: string; points: number; settledPoints: number | null; createdAt: string }[];
 };
 const labels: Record<string, string> = { grant: '赠送', expire: '过期', reserve: '冻结', refund: '退还', settle: '实际消耗' };
 
@@ -24,6 +24,7 @@ export function WorkspaceControls() {
   const active = useStudioStore(s => s.activeRun);
   const nodes = useStudioStore(s => s.nodes);
   const switchProduction = useStudioStore(s => s.switchProduction);
+  const setRole = useStudioStore(s => s.setRole);
   const toast = useStudioStore(s => s.showToast);
   const [session, setSession] = useState<Session>();
   const [ledger, setLedger] = useState<Ledger>();
@@ -41,6 +42,7 @@ export function WorkspaceControls() {
       const me = await request<Session>('/auth/me');
       if (!live) return;
       setSession(me);
+      setRole(me.role);
       if (!me.authenticated && !me.localBypassAllowed) {
         setPanel('login');
         return;
@@ -55,8 +57,13 @@ export function WorkspaceControls() {
     }
     const update = () => load().catch(error => {
       if (!live) return;
-      if (error instanceof ApiError && error.status === 401) setPanel('login');
-      else report(error);
+      if (error instanceof ApiError && error.status === 401) {
+        setSession(undefined);
+        setRole(null);
+        setPanel('login');
+      } else {
+        report(error);
+      }
     });
     void update();
     // 长批次只轮询余额，流水在打开面板及运行结束时更新。
@@ -108,7 +115,7 @@ export function WorkspaceControls() {
     </div>
     {running && active && <div className="run-strip">
       <span>生成中 · 共 {active.scopeNodeIds.length} 项 · 待完成 {outstanding} 项，完成前暂停编辑</span>
-      <button disabled={pending || session?.role === 'reviewer'}
+      <button disabled={pending || isWorkspaceReadOnly(connection, session?.role ?? null)}
         onClick={() => void perform('/runs/' + active.runId + '/cancel', {})}>取消排队任务</button>
     </div>}
     {panel && <div className="account-overlay">
@@ -117,7 +124,7 @@ export function WorkspaceControls() {
         {panel === 'ledger' && ledger ? <>
           <h2>算力流水</h2>
           <p>可用 {ledger.balance} 点 · 冻结 {ledger.frozen} 点</p>
-          {session?.localBypassAllowed && <button className="ghost" disabled={pending}
+          {session?.localBypassAllowed && session.role === 'owner' && <button className="ghost" disabled={pending}
             onClick={() => void perform('/billing/dev-topup', { computePoints: 500, idemKey: crypto.randomUUID() })}>
             本地测试补充 500 点</button>}
           <p>最近 50 笔 · 实际消耗从冻结点数结算</p>
@@ -163,7 +170,7 @@ export function VersionHistory({ nodeId, rev, shotId, primaryId, disabled }: {
   async function select(artifactId: string | null) {
     setSaving(true);
     try {
-      await request('/shots/' + shotId + '/primary', { method: 'POST', body: { nodeId, artifactId } });
+      await setShotPrimary(shotId, { nodeId, artifactId });
       await refresh();
     } catch { toast('主产物切换失败', 'error'); }
     finally { setSaving(false); }

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import type { DirectorPresetId } from '@ai-drama-studio/contracts';
-import { isRunInFlight, useStudioStore } from './studio-store.ts';
+import { isRunInFlight, isWorkspaceReadOnly, useStudioStore } from './studio-store.ts';
 
 type DrawerTab = 'characters' | 'look_preset';
 
@@ -17,6 +17,8 @@ export function AssetDrawer() {
   const artifactUrls = useStudioStore((state) => state.artifactUrls);
   const busy = useStudioStore((state) => state.busy);
   const activeRun = useStudioStore((state) => state.activeRun);
+  const role = useStudioStore((state) => state.role);
+  const connection = useStudioStore((state) => state.connection);
 
   const addCharacter = useStudioStore((state) => state.addCharacter);
   const addCharacterVariant = useStudioStore((state) => state.addCharacterVariant);
@@ -45,7 +47,10 @@ export function AssetDrawer() {
 
   const binding = useStudioStore(state => selectedShotId ? state.casts[selectedShotId] : undefined);
   const currentShot = shots.find((s) => s.id === selectedShotId);
-  const disabled = busy || isRunInFlight(activeRun);
+  const readOnly = isWorkspaceReadOnly(connection, role);
+  const canDeleteCharacter = connection === 'demo' || role === 'owner';
+  const disabled = busy || isRunInFlight(activeRun) || readOnly;
+  const [confirmForceId, setConfirmForceId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -62,6 +67,7 @@ export function AssetDrawer() {
     setSelectedPresetId(binding?.presetId ?? '');
     setPendingRefIds([]);
     setActiveCharForVariant(null);
+    setConfirmForceId(null);
   }, [productionId, selectedShotId, binding, open]);
 
   useEffect(() => {
@@ -123,6 +129,15 @@ export function AssetDrawer() {
       setLookLighting('');
       setLookDesc('');
       setSelectedLookId(created.id);
+    }
+  }
+
+  async function handleDeleteCharacter(characterId: string, force = false) {
+    const result = await removeCharacter(characterId, force);
+    if (result === 'in_use') {
+      setConfirmForceId(characterId);
+    } else if (result === 'deleted') {
+      setConfirmForceId(null);
     }
   }
 
@@ -206,10 +221,24 @@ export function AssetDrawer() {
                             }}>
                             {activeCharForVariant === character.id ? '收起' : '+ 装扮/参考图'}
                           </button>
-                          <button className="ghost" type="button" disabled={disabled}
-                            onClick={() => void removeCharacter(character.id)}>
-                            删除
-                          </button>
+                          {confirmForceId === character.id ? (
+                            <>
+                              <button className="primary" type="button" disabled={disabled || !canDeleteCharacter}
+                                onClick={() => void handleDeleteCharacter(character.id, true)}>
+                                确认强制解除并删除
+                              </button>
+                              <button className="ghost" type="button" disabled={busy}
+                                onClick={() => setConfirmForceId(null)}>
+                                取消
+                              </button>
+                            </>
+                          ) : (
+                            <button className="ghost" type="button" disabled={disabled || !canDeleteCharacter}
+                              title={canDeleteCharacter ? undefined : '仅工作区所有者可删除角色资产'}
+                              onClick={() => void handleDeleteCharacter(character.id, false)}>
+                              删除
+                            </button>
+                          )}
                         </div>
                       </div>
 

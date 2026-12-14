@@ -4,7 +4,7 @@ import { AuthRepository, LedgerRepository } from '@ai-drama-studio/db';
 import { loginRequestSchema, registerRequestSchema } from '@ai-drama-studio/contracts';
 import { hashKey } from '@ai-drama-studio/worker';
 import {
-  apiError, extractSessionToken, parse, SESSION_COOKIE_NAME, Studio,
+  apiError, extractSessionToken, parse, Public, SESSION_COOKIE_NAME, Studio,
 } from '../../studio.module.ts';
 
 function setSessionCookie(reply: FastifyReply, token: string, secure: boolean) {
@@ -31,6 +31,7 @@ function clearSessionCookie(reply: FastifyReply, secure: boolean) {
   reply.header('Set-Cookie', parts.join('; '));
 }
 
+@Public()
 @Controller('auth')
 class AuthController {
   constructor(@Inject(Studio) private readonly studio: Studio) {}

@@ -1,11 +1,14 @@
-import { useStudioStore } from './studio-store.ts';
+import { isWorkspaceReadOnly, useStudioStore } from './studio-store.ts';
 
 export function EstimateBar() {
   const estimate = useStudioStore((state) => state.estimate);
   const label = useStudioStore((state) => state.estimateLabel);
   const scope = useStudioStore((state) => state.estimateScope);
   const busy = useStudioStore((state) => state.busy);
-  const demo = useStudioStore((state) => state.connection === 'demo');
+  const connection = useStudioStore((state) => state.connection);
+  const role = useStudioStore((state) => state.role);
+  const demo = connection === 'demo';
+  const readOnly = isWorkspaceReadOnly(connection, role);
   const cancelEstimate = useStudioStore((state) => state.cancelEstimate);
   const confirmEstimate = useStudioStore((state) => state.confirmEstimate);
   if (!estimate) return null;
@@ -23,7 +26,8 @@ export function EstimateBar() {
         ))}
       </ul>
       <div className="estimate-actions">
-        <button className="primary" type="button" onClick={() => void confirmEstimate()} disabled={busy}>
+        <button className="primary" type="button" onClick={() => void confirmEstimate()} disabled={busy || readOnly}
+          title={readOnly ? '只读审片角色无权发起扣费生成' : undefined}>
           {busy ? '提交中…' : '确认生成'}
         </button>
         <button className="ghost" type="button" onClick={cancelEstimate} disabled={busy}>取消</button>

@@ -6,7 +6,9 @@ import type { MediaKind, NodeKind, Shot, ShotSlotRole } from '@ai-drama-studio/c
 import type { CanvasNode } from '@ai-drama-studio/domain';
 import { CanonicalParamForm } from './canonical-param-form.tsx';
 import { EstimateBar } from './estimate-bar.tsx';
-import { canRunNode, isRunInFlight, mediaKindForNode, SHOT_STATUS_LABELS, useStudioStore } from './studio-store.ts';
+import {
+  canRunNode, isRunInFlight, isWorkspaceReadOnly, mediaKindForNode, SHOT_STATUS_LABELS, useStudioStore,
+} from './studio-store.ts';
 
 type Renderer = Extract<NodeKind, 'visual' | 'prose' | 'sound' | 'frame'>;
 const rendererByKind: Partial<Record<NodeKind, Renderer>> = {
@@ -100,6 +102,8 @@ function NodeInspector({ node, shot }: { node: CanvasNode; shot: Shot }) {
   const artifacts = useStudioStore((state) => state.artifacts);
   const busy = useStudioStore((state) => state.busy);
   const activeRun = useStudioStore((state) => state.activeRun);
+  const connection = useStudioStore((state) => state.connection);
+  const role = useStudioStore((state) => state.role);
   const saveParams = useStudioStore((state) => state.saveParams);
   const selectNodeEngine = useStudioStore((state) => state.selectNodeEngine);
   const toggleNodePin = useStudioStore((state) => state.toggleNodePin);
@@ -111,6 +115,8 @@ function NodeInspector({ node, shot }: { node: CanvasNode; shot: Shot }) {
   const artifactId = artifacts[node.id]?.artifactId ?? node.state.primaryArtifactId;
   const canRun = canRunNode(node) && candidates.some(engine => engine.engineId === currentEngineId);
   const runActive = isRunInFlight(activeRun);
+  const readOnly = isWorkspaceReadOnly(connection, role);
+  const lockedForEdit = busy || runActive || readOnly;
 
   return (
     <>
@@ -123,7 +129,7 @@ function NodeInspector({ node, shot }: { node: CanvasNode; shot: Shot }) {
         <span className={`node-run node-run-${node.state.status}`}>{SHOT_STATUS_LABELS[node.state.status]}</span>
       </div>
       <label>生成引擎（{mediaLabels[mediaKind]}）
-        <select value={currentEngineId} disabled={busy || runActive || candidates.length === 0}
+        <select value={currentEngineId} disabled={lockedForEdit || node.state.pinned || candidates.length === 0}
           onChange={(event) => void selectNodeEngine(node.id, event.target.value)}>
           {!currentEngineId && <option value="" disabled>请选择引擎</option>}
           {currentEngineId && !candidates.some((engine) => engine.engineId === currentEngineId) && (
@@ -140,7 +146,7 @@ function NodeInspector({ node, shot }: { node: CanvasNode; shot: Shot }) {
         </select>
       </label>
       <label className="pin-row">
-        <input type="checkbox" checked={node.state.pinned} disabled={busy || runActive}
+        <input type="checkbox" checked={node.state.pinned} disabled={lockedForEdit}
           onChange={() => void toggleNodePin(node.id)} />
         <span>
           <strong>锁定版本 (Pin)</strong>
@@ -148,13 +154,13 @@ function NodeInspector({ node, shot }: { node: CanvasNode; shot: Shot }) {
         </span>
       </label>
       <div className="inspector-actions">
-        <button className="ghost" type="button" disabled={!canRun || busy || runActive}
-          title={canRun ? undefined : '运行需要已配置引擎且未锁定的生成节点'}
+        <button className="ghost" type="button" disabled={!canRun || lockedForEdit}
+          title={readOnly ? '只读审片角色无权发起生成' : canRun ? undefined : '运行需要已配置引擎且未锁定的生成节点'}
           onClick={() => void requestEstimate([node.id], `运行「${shot.title}」的${node.title}`)}>
           仅运行本节点
         </button>
-        <button className="ghost" type="button" disabled={!artifactId || busy || runActive}
-          title={artifactId ? undefined : '该节点暂无产物'}
+        <button className="ghost" type="button" disabled={!artifactId || lockedForEdit}
+          title={readOnly ? '只读审片角色无权修改主产物' : artifactId ? undefined : '该节点暂无产物'}
           onClick={() => void promoteNodeToShotPrimary(shot.id, node.id)}>
           设为本镜主产物
         </button>
@@ -165,8 +171,8 @@ function NodeInspector({ node, shot }: { node: CanvasNode; shot: Shot }) {
           : '暂无产物：生成成功后即可设为本镜主产物。'}
       </p>
       <VersionHistory key={'history-' + node.id} nodeId={node.id} rev={node.state.rev} shotId={shot.id}
-        primaryId={shot.primaryArtifactId} disabled={busy || runActive} />
-      <CanonicalParamForm key={node.id} params={node.params} pinned={node.state.pinned} disabled={busy || runActive}
+        primaryId={shot.primaryArtifactId} disabled={lockedForEdit} />
+      <CanonicalParamForm key={node.id} params={node.params} pinned={node.state.pinned} disabled={lockedForEdit}
         onSave={(params) => saveParams(node.id, params)} />
     </>
   );

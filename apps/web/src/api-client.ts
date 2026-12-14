@@ -1,7 +1,7 @@
-import { engineCapabilitySchema, runEstimateSchema, runProgressEventSchema } from '@ai-drama-studio/contracts';
+import { publicEngineCapabilitySchema, runEstimateSchema, runProgressEventSchema } from '@ai-drama-studio/contracts';
 import type {
-  Binding, CanonicalParams, CreateRunRequest, DirectorPresetId, EngineCapability, EngineRef,
-  ExportJob, ExportRequest, MediaKind, RegionCode, RunEstimate,
+  AspectRatio, Binding, CanonicalParams, CreateRunRequest, DirectorPresetId, EngineRef,
+  ExportJob, ExportRequest, MediaKind, PublicEngineCapability, RegionCode, RunEstimate,
   RunProgressEvent, RunStatus, Shot, ShotAngle, ShotBudget, ShotSize, SplitStoryRequest,
 } from '@ai-drama-studio/contracts';
 import type { CanvasNode } from '@ai-drama-studio/domain';
@@ -68,6 +68,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   try {
     const response = await fetch(`${apiBaseUrl}${path}`, {
       method: options.method ?? 'GET',
+      credentials: 'include',
       headers,
       signal: controller.signal,
       body: options.body === undefined ? null : JSON.stringify(options.body),
@@ -111,16 +112,22 @@ export async function checkHealth(): Promise<HealthInfo> {
   };
 }
 
-export async function listEngines(mediaKind?: MediaKind): Promise<EngineCapability[]> {
+export async function listEngines(mediaKind?: MediaKind): Promise<PublicEngineCapability[]> {
   const query = mediaKind ? `?mediaKind=${encodeURIComponent(mediaKind)}` : '';
   const response = await request<unknown>(`/engines${query}`, { timeoutMs: 2_500 });
-  const result = engineCapabilitySchema.array().safeParse(response);
+  const result = publicEngineCapabilitySchema.array().safeParse(response);
   if (!result.success) throw new ApiError('后端引擎列表不符合契约', 'invalid_response');
   return result.data;
 }
 
 export type ProductionSummary = { id: string; title: string };
-export type EpisodeSummary = { id: string; productionId?: string; title?: string; targetDurationSeconds?: number };
+export type EpisodeSummary = {
+  id: string;
+  productionId?: string;
+  title?: string;
+  targetDurationSeconds?: number;
+  aspectRatio?: AspectRatio;
+};
 export type CanvasSummary = { id: string; productionId?: string; episodeId?: string };
 export type ProductionBundle = { production: ProductionSummary; episode: EpisodeSummary; canvas: CanvasSummary };
 
@@ -165,7 +172,7 @@ export function patchNodeParams(nodeId: string, body: PatchNodeParamsInput): Pro
   return request<NodeResponse>(`/nodes/${encodeURIComponent(nodeId)}/params`, { method: 'PATCH', body });
 }
 
-export type SetShotPrimaryInput = { nodeId: string; artifactId: string };
+export type SetShotPrimaryInput = { nodeId: string; artifactId: string | null };
 export type ShotResponse = { shot: Shot };
 
 export function setShotPrimary(shotId: string, body: SetShotPrimaryInput): Promise<ShotResponse> {
@@ -208,7 +215,7 @@ export function subscribeRunEvents(
     const headers = new Headers({ accept: 'text/event-stream', 'x-studio-client': 'web' });
     if (lastEventId) headers.set('Last-Event-ID', lastEventId);
     const response = await fetch(`${apiBaseUrl}/runs/${encodeURIComponent(runId)}/events`, {
-      headers, signal: controller.signal,
+      credentials: 'include', headers, signal: controller.signal,
     });
     if (!response.ok) throw toApiError(safeJson(await response.text()), response.status);
     if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
@@ -410,10 +417,15 @@ export function createCharacter(
   });
 }
 
-export function deleteCharacter(characterId: string): Promise<{ deleted: true; id: string }> {
-  return request<{ deleted: true; id: string }>(`/characters/${encodeURIComponent(characterId)}`, {
-    method: 'DELETE',
-  });
+export function deleteCharacter(
+  characterId: string,
+  force = false,
+): Promise<{ deleted: true; id: string; detachedShotIds?: string[] }> {
+  const suffix = force ? '?force=true' : '';
+  return request<{ deleted: true; id: string; detachedShotIds?: string[] }>(
+    `/characters/${encodeURIComponent(characterId)}${suffix}`,
+    { method: 'DELETE' },
+  );
 }
 
 export function createCharacterVariant(

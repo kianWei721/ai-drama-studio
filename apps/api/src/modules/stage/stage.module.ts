@@ -3,9 +3,9 @@ import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { Body, Controller, Get, Inject, Module, Param, Patch, Post, Query, Req, Res, StreamableFile } from '@nestjs/common';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { and, desc, eq, notInArray } from 'drizzle-orm';
+import { and, eq, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
-import { AssetRepository, StageRepository, artifact, blob, canvas, run, node as stageNode } from '@ai-drama-studio/db';
+import { AssetRepository, StageRepository, blob, canvas, run, node as stageNode } from '@ai-drama-studio/db';
 import { TERMINAL_RUN_STATUSES, canonicalParamsSchema, engineRefSchema } from '@ai-drama-studio/contracts';
 import { detectBlobMediaType } from '@ai-drama-studio/adapters-region';
 import { liveScope } from '@ai-drama-studio/worker';
@@ -34,9 +34,8 @@ class NodesController {
     const [existing] = await db.select({ id: stageNode.id }).from(stageNode).where(and(liveScope(stageNode, scope),
       eq(stageNode.canvasId, canvasId), eq(stageNode.id, nodeId)));
     found(existing, '节点');
-    const artifacts = await db.select({ id: artifact.id, rev: artifact.rev, blobDigest: artifact.blobDigest,
-      mediaKind: artifact.mediaKind }).from(artifact).where(and(liveScope(artifact, scope),
-      eq(artifact.canvasId, canvasId), eq(artifact.nodeId, nodeId))).orderBy(desc(artifact.rev));
+    const rows = await new AssetRepository(db, scope).listNodeArtifacts(canvasId, nodeId);
+    const artifacts = rows.map(({ id, rev, blobDigest, mediaKind }) => ({ id, rev, blobDigest, mediaKind }));
     return { artifacts };
   }
 

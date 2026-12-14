@@ -41,7 +41,7 @@ export function CanonicalParamForm({ params, pinned, disabled, onSave }: {
 
   return (
     <form onSubmit={submit}>
-      <fieldset disabled={disabled || saving}>
+      <fieldset disabled={disabled || saving || pinned}>
         <legend>生成参数</legend>
         <label>提示词<textarea name="prompt" rows={3} maxLength={8000} defaultValue={params.prompt} /></label>
         <label>反向提示词<textarea name="negativePrompt" rows={2} maxLength={2000} defaultValue={params.negativePrompt} /></label>
@@ -63,9 +63,9 @@ export function CanonicalParamForm({ params, pinned, disabled, onSave }: {
           <label>步数<input name="steps" type="number" min={1} max={200} defaultValue={params.steps} /></label>
         </div>
         <label>参考产物标识<input name="referenceArtifactIds" placeholder="用逗号分隔" defaultValue={params.referenceArtifactIds?.join(', ')} /></label>
-        <button className="primary" type="submit" disabled={saving}>{saving ? '保存中…' : '保存参数'}</button>
+        <button className="primary" type="submit" disabled={saving || pinned}>{saving ? '保存中…' : '保存参数'}</button>
       </fieldset>
-      {pinned && <p className="form-status">节点已锁定：保存参数不会递增 rev，也不会触发重算。</p>}
+      {pinned && <p className="form-status">节点已锁定：请先取消锁定后再修改参数或重算。</p>}
       <p className="form-status" role="status">{status}</p>
     </form>
   );

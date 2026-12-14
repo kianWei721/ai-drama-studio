@@ -8,7 +8,7 @@ import { TERMINAL_RUN_STATUSES, createRunRequestSchema, exportJobSchema, runProg
 import type { RunProgressEvent } from '@ai-drama-studio/contracts';
 import { completedEvent, hashKey, isRunComplete, isTaskComplete, liveScope, runChannel, taskEvent } from '@ai-drama-studio/worker';
 import type { ExportWork } from '@ai-drama-studio/worker';
-import { apiError, found, parse, Studio } from '../../studio.module.ts';
+import { apiError, found, parse, ReviewerAllowed, Studio } from '../../studio.module.ts';
 import { BillingModule, Estimates } from '../billing/billing.module.ts';
 
 const estimateSchema = createRunRequestSchema.pick({ canvasId: true, scopeNodeIds: true });
@@ -18,6 +18,7 @@ const receiptSchema = z.strictObject({ digest: z.string(), runId: z.string() });
 class RunController {
   constructor(@Inject(Studio) private readonly studio: Studio, @Inject(Estimates) private readonly estimates: Estimates) {}
 
+  @ReviewerAllowed()
   @Post('estimate')
   async estimate(@Req() request: FastifyRequest, @Body() body: unknown) {
     const input = parse(estimateSchema, body);
@@ -52,7 +53,7 @@ class RunController {
           return { run: saved, tasks, productionId };
         }
       }
-      const { estimate, selected, graph } = await this.estimates.prepare(db, scope, canvasId, scopeNodeIds);
+      const { estimate, costByNodeId, selected, graph } = await this.estimates.prepare(db, scope, canvasId, scopeNodeIds);
       if (estimate.quoteDigest !== input.quoteDigest) apiError(409, 'quote_changed', '报价已变化，请重新确认');
       // 同租户相同范围的并发提交复用活动任务。终态后新令牌允许重试失败或取消的节点。
       const [active] = await db.select().from(run).where(and(liveScope(run, scope),
@@ -79,7 +80,7 @@ class RunController {
         return {
           nodeId: item.nodeId, idemKey, reserve: {
             idemKey: hashKey({ quoteId: idemKey, kind: 'reserve' }), computePoints: -item.computePoints,
-            currency: item.currency, costMicros: BigInt(item.costMicros),
+            currency: item.currency, costMicros: costByNodeId.get(item.nodeId) ?? 0n,
           },
         };
       });

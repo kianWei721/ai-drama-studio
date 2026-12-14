@@ -1,12 +1,12 @@
 import { create } from 'zustand';
 import { runStatusSchema, splitStoryRequestSchema } from '@ai-drama-studio/contracts';
 import type {
-  Binding, CanonicalParams, DirectorPresetId, EngineCapability, EngineRef, ExportJob, ExportRequest,
-  MediaKind, RegionCode, RunEstimate, RunProgressEvent, RunStatus, Shot, ShotSize,
-  ShotSlotRole, ShotStatus, TaskStatus,
+  AspectRatio, Binding, CanonicalParams, DirectorPresetId, EngineRef, ExportJob, ExportRequest,
+  MediaKind, MembershipRole, PublicEngineCapability, RegionCode, RunEstimate, RunProgressEvent, RunStatus,
+  Shot, ShotSize, ShotSlotRole, ShotStatus, TaskStatus,
 } from '@ai-drama-studio/contracts';
 import {
-  composeShotPrompt, computeDirty, DIRECTOR_PRESETS, estimateShotCost, projectShotToNodes,
+  composeShotPrompt, computeDirty, DIRECTOR_PRESETS, projectShotToNodes,
 } from '@ai-drama-studio/domain';
 import type { BindShotCastInput } from './api-client.ts';
 import type { CanvasNode, CastSubject } from '@ai-drama-studio/domain';
@@ -14,7 +14,7 @@ import {
   ApiError, bindShotCast, checkHealth, createCharacter, createCharacterVariant, createExport,
   createLook, createProduction, createRun, deleteCharacter, estimateRun,
   getExport, getProduction, listDirectorPresets, listEngines, listProductionAssets,
-  patchNodeParams, setShotPrimary, splitStory, subscribeRunEvents, updateShot, uploadReferenceImage,
+  patchNodeParams, request, setShotPrimary, splitStory, subscribeRunEvents, updateShot, uploadReferenceImage,
 } from './api-client.ts';
 import type {
   CharacterItem, DirectorPresetInfo, LookItem, UpdateShotInput,
@@ -62,6 +62,10 @@ export function isRunInFlight(run: ActiveRun | null): boolean {
   return run !== null && (run.status === 'pending' || run.status === 'planning' || run.status === 'running' || run.status === 'paused');
 }
 
+export function isWorkspaceReadOnly(connection: ConnectionState, role: MembershipRole | null): boolean {
+  return connection === 'online' && role !== 'owner' && role !== 'editor';
+}
+
 export function canRunNode(node: CanvasNode | undefined): boolean {
   return !!node && node.intent === 'produce' && !!node.engineRef && !node.state.pinned;
 }
@@ -83,26 +87,26 @@ export function mediaKindForNode(node: CanvasNode): MediaKind {
 
 const DEFAULT_DIRECTOR_PRESETS: DirectorPresetInfo[] = Object.values(DIRECTOR_PRESETS);
 
-const DEMO_ENGINES: EngineCapability[] = [
+const DEMO_ENGINES: PublicEngineCapability[] = [
   {
     engineId: 'cn.zhipu.glm-5-3-flash', regions: ['cn'], mediaKind: 'text', maxReferenceCount: 1,
-    pricing: { currency: 'CNY', computePoints: 0, costMicros: 0, referenceSurcharge: [] },
+    pricing: { currency: 'CNY', computePoints: 0, referenceSurcharge: [] },
   },
   {
     engineId: 'cn.zhipu.cogview-3-flash', regions: ['cn'], mediaKind: 'image', maxReferenceCount: 4,
     pricing: {
-      currency: 'CNY', computePoints: 0, costMicros: 0,
+      currency: 'CNY', computePoints: 0,
       referenceSurcharge: [
-        { upTo: 2, computePoints: 0, costMicros: 0 },
-        { upTo: 4, computePoints: 0, costMicros: 0 },
+        { upTo: 2, computePoints: 0 },
+        { upTo: 4, computePoints: 0 },
       ],
     },
   },
   {
     engineId: 'cn.zhipu.cogvideox-flash', regions: ['cn'], mediaKind: 'video', maxReferenceCount: 2,
     pricing: {
-      currency: 'CNY', computePoints: 0, costMicros: 0,
-      referenceSurcharge: [{ upTo: 2, computePoints: 0, costMicros: 0 }],
+      currency: 'CNY', computePoints: 0,
+      referenceSurcharge: [{ upTo: 2, computePoints: 0 }],
     },
   },
 ];
@@ -151,7 +155,7 @@ function demoBindingsFor(shots: readonly Shot[], nodes: readonly CanvasNode[]): 
   });
 }
 
-function projectWorkspace(shots: readonly Shot[], engines: readonly EngineCapability[]): { nodes: CanvasNode[]; bindings: Binding[] } {
+function projectWorkspace(shots: readonly Shot[], engines: readonly PublicEngineCapability[]): { nodes: CanvasNode[]; bindings: Binding[] } {
   const keyframeEngine = engines.find((engine) => engine.mediaKind === 'image');
   const motionEngine = engines.find((engine) => engine.mediaKind === 'video');
   const engineRefs = {
@@ -239,6 +243,8 @@ type StudioState = {
   connection: ConnectionState;
   region: RegionCode | null;
   runtimeMode: 'local' | 'production' | null;
+  role: MembershipRole | null;
+  episodeAspectRatio: AspectRatio | null;
   view: 'story' | 'canvas';
   preview: 'animatic' | 'render';
   productionId: string | null;
@@ -248,7 +254,7 @@ type StudioState = {
   shots: Shot[];
   nodes: CanvasNode[];
   bindings: Binding[];
-  engines: EngineCapability[];
+  engines: PublicEngineCapability[];
   selectedShotId: string | null;
   selectedNodeId: string | null;
   artifacts: Record<string, NodeArtifact>;
@@ -295,7 +301,8 @@ type StudioState = {
     description: string,
     referenceArtifactIds: string[],
   ): Promise<boolean>;
-  removeCharacter(characterId: string): Promise<void>;
+  removeCharacter(characterId: string, force?: boolean): Promise<'deleted' | 'in_use' | 'failed'>;
+  setRole(role: MembershipRole | null): void;
   addLook(name: string, description: string, palette: string, lighting: string): Promise<LookItem | null>;
   editShot(shotId: string, patch: UpdateShotInput): Promise<boolean>;
   applyCastToShot(
@@ -322,22 +329,32 @@ function isBackendUnavailable(error: unknown): boolean {
     && (error.code === 'network_error' || error.code === 'http_500' || [502, 503, 504].includes(error.status));
 }
 
-function estimateLocally(nodes: readonly CanvasNode[], engines: readonly EngineCapability[], scopeNodeIds: readonly string[]): RunEstimate {
+function estimatePublicPoints(capability: PublicEngineCapability, referenceCount: number) {
+  const { pricing } = capability;
+  const surcharge = referenceCount >= 2
+    ? pricing.referenceSurcharge.find(({ upTo }) => referenceCount <= upTo)
+    : undefined;
+  return {
+    computePoints: pricing.computePoints + (surcharge?.computePoints ?? 0),
+    currency: pricing.currency,
+  };
+}
+
+function estimateLocally(nodes: readonly CanvasNode[], engines: readonly PublicEngineCapability[], scopeNodeIds: readonly string[]): RunEstimate {
   const items = scopeNodeIds.flatMap((nodeId) => {
     const node = nodes.find((entry) => entry.id === nodeId);
     if (!node) return [];
     const engineId = node.engineRef?.engineId ?? 'logical.generic.default';
     const capability = engines.find((engine) => engine.engineId === engineId);
     const referenceCount = node.params.referenceArtifactIds?.length ?? 0;
-    if (!capability) return [{ nodeId, engineId, referenceCount, computePoints: 0, costMicros: 0, currency: 'CNY' as const }];
-    const cost = estimateShotCost(capability, referenceCount);
-    return [{ nodeId, engineId, referenceCount, ...cost }];
+    if (!capability) return [{ nodeId, engineId, referenceCount, computePoints: 0, currency: 'CNY' as const }];
+    const price = estimatePublicPoints(capability, referenceCount);
+    return [{ nodeId, engineId, referenceCount, ...price }];
   });
   return {
     quoteDigest: '0'.repeat(64),
     currency: items[0]?.currency ?? 'CNY',
     totalPoints: items.reduce((sum, item) => sum + item.computePoints, 0),
-    totalCostMicros: items.reduce((sum, item) => sum + item.costMicros, 0),
     items,
   };
 }
@@ -358,7 +375,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       reconnectWorkspace = { productionId, artifacts, exportJob };
       clearTransient();
       set({
-        connection: 'demo', region: 'cn', runtimeMode: 'local', engines: DEMO_ENGINES,
+        connection: 'demo', region: 'cn', runtimeMode: 'local', role: null, episodeAspectRatio: '16:9', engines: DEMO_ENGINES,
         productionId: demoProductionId, episodeId: demoEpisodeId, canvasId: demoCanvasId,
         productionTitle: '末班车', shots: initialDemoShots, ...initialDemoWorkspace,
         selectedShotId: initialDemoShots[0]?.id ?? null, selectedNodeId: null,
@@ -599,6 +616,8 @@ export const useStudioStore = create<StudioState>()((set, get) => {
     connection: 'probing',
     region: null,
     runtimeMode: null,
+    role: null,
+    episodeAspectRatio: '16:9',
     view: 'story',
     preview: 'animatic',
     productionId: demoProductionId,
@@ -630,9 +649,10 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       bootStarted = true;
       try {
         const health = await checkHealth();
-        const [engines, presetRes] = await Promise.all([
+        const [engines, presetRes, me] = await Promise.all([
           listEngines(),
           listDirectorPresets().catch(() => ({ presets: DEFAULT_DIRECTOR_PRESETS })),
+          request<{ role: MembershipRole | null }>('/auth/me', { timeoutMs: 2_500 }).catch(() => ({ role: null })),
         ]);
         const lastWorkspace = reconnectWorkspace ?? { productionId: sessionStorage.getItem('studio-production'), exportJob: null };
         const detail = lastWorkspace?.productionId ? await getProduction(lastWorkspace.productionId).catch((error: unknown) => {
@@ -647,10 +667,12 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           connection: 'online',
           region: health.region,
           runtimeMode: health.mode,
+          role: me.role,
           engines,
           directorPresets: presetRes.presets.length ? presetRes.presets : DEFAULT_DIRECTOR_PRESETS,
           productionId: detail?.production.id ?? null,
           episodeId: detail?.episode.id ?? null,
+          episodeAspectRatio: detail?.episode.aspectRatio ?? null,
           canvasId: detail?.canvas.id ?? null,
           productionTitle: detail?.production.title ?? '未命名作品',
           shots: detail ? restoreShots(detail) : [],
@@ -679,6 +701,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           connection: 'demo',
           region: 'cn',
           runtimeMode: 'local',
+          role: null,
           engines: DEMO_ENGINES,
           errorBanner: null,
         });
@@ -695,7 +718,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
     reconnect: async () => {
       if (!canEditWorkspace() || isRunInFlight(get().activeRun)) return;
       bootStarted = false;
-      set({ connection: 'probing' });
+      set({ connection: 'probing', role: null });
       await get().bootstrap();
     },
 
@@ -726,6 +749,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           set({
             casts: {}, productionId: created.production.id,
             episodeId: created.episode.id,
+            episodeAspectRatio: created.episode.aspectRatio ?? aspectRatio,
             canvasId: created.canvas.id,
             productionTitle: created.production.title || trimmedTitle,
             shots: split.shots,
@@ -776,6 +800,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       set({
         productionId: ulid(),
         episodeId,
+        episodeAspectRatio: aspectRatio,
         canvasId: ulid(),
         productionTitle: trimmedTitle,
         shots: nextShots,
@@ -945,6 +970,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           if (state.productionId !== productionId || state.shots !== shots || state.nodes !== nodes || state.activeRun !== activeRun) return state;
           return {
             productionTitle: detail.production.title || state.productionTitle,
+            episodeAspectRatio: detail.episode.aspectRatio ?? state.episodeAspectRatio,
             artifacts: detail.artifacts,
             casts: Object.fromEntries(detail.casts.map(c => [c.shotId, c])),
             shots: restoreShots(detail),
@@ -1104,27 +1130,48 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       return true;
     },
 
-    removeCharacter: async (characterId) => {
+    setRole: (role) => set({ role }),
+
+    removeCharacter: async (characterId, force = false) => {
       const targetProductionId = get().productionId;
       if (get().connection === 'online') {
-        set({ busy: true, busyLabel: '删除角色', errorBanner: null });
+        set({ busy: true, busyLabel: force ? '强制解除并删除角色' : '删除角色', errorBanner: null });
         try {
-          await deleteCharacter(characterId);
+          const result = await deleteCharacter(characterId, force);
+          const sameProduction = get().productionId === targetProductionId;
           set((state) => ({
             ...(state.productionId === targetProductionId
-              ? { characters: state.characters.filter((c) => c.id !== characterId) }
+              ? {
+                  characters: state.characters.filter((c) => c.id !== characterId),
+                  ...(force ? clearedEstimate : {}),
+                }
               : {}),
-            busy: false,
-            busyLabel: '',
           }));
-          showToast('已删除角色', 'info');
+          if (sameProduction && force && result.detachedShotIds?.length) {
+            await get().refreshProduction();
+            if (get().productionId === targetProductionId) {
+              showToast(`已解除 ${result.detachedShotIds.length} 个镜头的角色绑定并删除角色`, 'info');
+            }
+          } else if (sameProduction) {
+            showToast('已删除角色', 'info');
+          }
+          set({ busy: false, busyLabel: '' });
+          return 'deleted';
         } catch (error) {
+          if (!force && error instanceof ApiError && error.status === 409 && error.code === 'asset_in_use') {
+            set({ busy: false, busyLabel: '' });
+            return 'in_use';
+          }
           fail(error);
+          return 'failed';
         }
-        return;
       }
-      set((state) => ({ characters: state.characters.filter((c) => c.id !== characterId) }));
+      set((state) => ({
+        characters: state.characters.filter((c) => c.id !== characterId),
+        ...(force ? clearedEstimate : {}),
+      }));
       showToast('已删除角色', 'info');
+      return 'deleted';
     },
 
     addLook: async (name, description, palette, lighting) => {

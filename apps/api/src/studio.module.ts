@@ -1,5 +1,6 @@
-import { Global, HttpException, Inject, Injectable, Module } from '@nestjs/common';
+import { Global, HttpException, Inject, Injectable, Module, SetMetadata } from '@nestjs/common';
 import type { CanActivate, ExecutionContext } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { setTimeout } from 'node:timers/promises';
 import { Queue } from 'bullmq';
 import { Redis } from 'ioredis';
@@ -215,37 +216,37 @@ export class Studio {
   }
 }
 
-const PUBLIC_PATHS = new Set([
-  '/api/health',
-  '/api/engines',
-  '/api/director-presets',
-  '/api/auth/register',
-  '/api/auth/login',
-  '/api/auth/logout',
-  '/api/auth/me',
-]);
+const PUBLIC_ROUTE_KEY = 'studio:public';
+const REVIEWER_ALLOWED_KEY = 'studio:reviewer_allowed';
+const OWNER_ONLY_KEY = 'studio:owner_only';
 
-const REVIEWER_READONLY_POST_PATHS = new Set([
-  '/api/runs/estimate',
-]);
+export const Public = () => SetMetadata(PUBLIC_ROUTE_KEY, true);
+export const ReviewerAllowed = () => SetMetadata(REVIEWER_ALLOWED_KEY, true);
+export const OwnerOnly = () => SetMetadata(OWNER_ONLY_KEY, true);
 
 @Injectable()
 export class RbacGuard implements CanActivate {
-  constructor(@Inject(Studio) private readonly studio: Studio) {}
+  constructor(
+    @Inject(Studio) private readonly studio: Studio,
+    @Inject(Reflector) private readonly reflector: Reflector,
+  ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<FastifyRequest>();
-    const rawUrl = request.url ?? '';
-    const pathname = rawUrl.split('?')[0] ?? rawUrl;
     if (request.headers.origin && !isCsrfSafe(request)) apiError(403, 'csrf_failed', '跨站请求被拒绝');
-    if (PUBLIC_PATHS.has(pathname)) return true;
+    const targets = [context.getHandler(), context.getClass()];
+    if (this.reflector.getAllAndOverride<boolean>(PUBLIC_ROUTE_KEY, targets)) return true;
 
     const { principal } = await this.studio.resolveContext(request);
     const method = request.method.toUpperCase();
-    const isReadOnly = method === 'GET' || method === 'HEAD' || method === 'OPTIONS'
-      || (method === 'POST' && REVIEWER_READONLY_POST_PATHS.has(pathname));
+    const reviewerAllowed = method === 'POST'
+      && Boolean(this.reflector.getAllAndOverride<boolean>(REVIEWER_ALLOWED_KEY, targets));
+    const isReadOnly = method === 'GET' || method === 'HEAD' || method === 'OPTIONS' || reviewerAllowed;
     if (!isReadOnly && principal.role === 'reviewer') {
       apiError(403, 'forbidden', '只读审片角色无权修改资源或发起扣费生成');
+    }
+    if (this.reflector.getAllAndOverride<boolean>(OWNER_ONLY_KEY, targets) && principal.role !== 'owner') {
+      apiError(403, 'forbidden', '仅工作区所有者可执行该管理操作');
     }
     return true;
   }

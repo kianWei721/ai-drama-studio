@@ -1,7 +1,8 @@
 import { Controller, Get, Inject, Module, Query } from '@nestjs/common';
-import { mediaKindSchema } from '@ai-drama-studio/contracts';
-import { parse, Studio } from '../../studio.module.ts';
+import { mediaKindSchema, toPublicEngineCapability } from '@ai-drama-studio/contracts';
+import { parse, Public, Studio } from '../../studio.module.ts';
 
+@Public()
 @Controller()
 class HealthController {
   constructor(@Inject(Studio) private readonly studio: Studio) {}
@@ -22,7 +23,9 @@ class HealthController {
 
   @Get('engines')
   listEngines(@Query('mediaKind') kind: unknown) {
-    return this.studio.config.ports.vendorAdapterRegistry.list(kind === undefined ? undefined : parse(mediaKindSchema, kind));
+    return this.studio.config.ports.vendorAdapterRegistry
+      .list(kind === undefined ? undefined : parse(mediaKindSchema, kind))
+      .map(toPublicEngineCapability);
   }
 }
 

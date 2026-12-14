@@ -1,9 +1,10 @@
 import { Body, Controller, Delete, Get, Inject, Module, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import type { FastifyRequest } from 'fastify';
-import { and, asc, eq, inArray, notInArray } from 'drizzle-orm';
-import { liveScope } from '@ai-drama-studio/worker';
-import { AssetRepository, PlanRepository, canvas, character, node, nodeState, run } from '@ai-drama-studio/db';
+import { and, asc, eq, inArray, notInArray, sql } from 'drizzle-orm';
+import { hashKey, liveScope } from '@ai-drama-studio/worker';
+import { AssetRepository, PlanRepository, canvas, character, node, nodeState, run, shotCast } from '@ai-drama-studio/db';
 import {
+  canonicalParamsSchema,
   createCharacterRequestSchema,
   createCharacterVariantRequestSchema,
   createLookRequestSchema,
@@ -11,15 +12,18 @@ import {
   createPropRequestSchema,
   TERMINAL_RUN_STATUSES,
 } from '@ai-drama-studio/contracts';
-import { DIRECTOR_PRESETS } from '@ai-drama-studio/domain';
+import { composeShotPrompt, DIRECTOR_PRESETS } from '@ai-drama-studio/domain';
+import type { CastSubject } from '@ai-drama-studio/domain';
 import { z } from 'zod';
-import { apiError, found, parse, Studio } from '../../studio.module.ts';
+import { wireShot } from '../../serializers.ts';
+import { apiError, found, OwnerOnly, parse, Public, Studio } from '../../studio.module.ts';
 
 const updateCharacterSchema = z.strictObject({
   name: z.string().trim().min(1).max(200).optional(),
   description: z.string().max(4_000).optional(),
 });
 
+@Public()
 @Controller('director-presets')
 class DirectorPresetsController {
   @Get()
@@ -199,6 +203,7 @@ class CharactersController {
     };
   }
 
+  @OwnerOnly()
   @Delete(':id')
   async remove(@Req() request: FastifyRequest, @Param('id') id: string, @Query('force') force?: string) {
     const scope = await this.studio.scope(request);
@@ -222,25 +227,145 @@ class CharactersController {
         apiError(409, 'asset_in_use', '角色已绑定镜头，请先解除绑定或传 force=true 强制解除');
       }
       let detached: string[] = [];
+      const removedVariants = usedShotIds.length && forceDetach ? await repo.listCharacterVariants([id]) : [];
+      const removedRefIds = new Set(removedVariants.flatMap((v) => v.referenceArtifactIds));
       if (usedShotIds.length && forceDetach) {
         detached = await repo.detachCharacterFromCasts(id);
-        if (stageRow && detached.length) {
-          const affectedNodes = await db.select({ id: node.id }).from(node).where(and(
-            liveScope(node, scope),
-            eq(node.canvasId, stageRow.id),
-            inArray(node.sourceShotId, detached),
-            inArray(node.slotRole, ['keyframe', 'motion']),
-          ));
-          if (affectedNodes.length) {
-            await db.update(nodeState).set({ dirty: true }).where(and(
+      }
+      found(await repo.deleteCharacter(id), '角色');
+      if (stageRow && detached.length) {
+        const plan = new PlanRepository(db, scope);
+        const remainingChars = await repo.listCharacters(existing.productionId);
+        const charMap = new Map(remainingChars.map((c) => [c.id, c]));
+        for (const shotId of detached) {
+          const shotRow = await plan.getShot(shotId);
+          const binding = await repo.getShotCast(shotId);
+          const remainingVariants = binding?.variantIds.length ? await repo.listVariantsByIds(binding.variantIds) : [];
+          const cast: CastSubject[] = [];
+          const remainingRefIds: string[] = [];
+          if (binding) {
+            for (const v of remainingVariants.sort((a, b) => binding.variantIds.indexOf(a.id) - binding.variantIds.indexOf(b.id))) {
+              const c = charMap.get(v.characterId);
+              if (!c) continue;
+              cast.push({
+                characterName: c.name,
+                characterDescription: c.description,
+                variantName: v.name,
+                variantDescription: v.description,
+              });
+              remainingRefIds.push(...v.referenceArtifactIds);
+            }
+          }
+          const selectedLook = (binding?.lookId ? await repo.getLook(binding.lookId) : null) ?? null;
+          const selectedPlace = (binding?.placeId ? await repo.getPlace(binding.placeId) : null) ?? null;
+          const selectedProps = binding?.propIds.length ? await repo.listPropsByIds(binding.propIds) : [];
+          if (selectedPlace) remainingRefIds.push(...selectedPlace.referenceArtifactIds);
+          for (const item of selectedProps) remainingRefIds.push(...item.referenceArtifactIds);
+          const remainingRefSet = new Set(remainingRefIds);
+          const wiredShot = shotRow ? wireShot(shotRow) : null;
+          const nextImagePrompt = wiredShot ? composeShotPrompt({
+            shot: wiredShot, cast, look: selectedLook, place: selectedPlace, props: selectedProps,
+            presetId: binding?.presetId ?? null, mediaKind: 'image',
+          }) : null;
+          const nextVideoPrompt = wiredShot ? composeShotPrompt({
+            shot: wiredShot, cast, look: selectedLook, place: selectedPlace, props: selectedProps,
+            presetId: binding?.presetId ?? null, mediaKind: 'video', isDraftVideo: true,
+          }) : null;
+
+          const affectedRows = await db.select({
+            id: node.id,
+            slotRole: node.slotRole,
+            params: node.params,
+            pinned: nodeState.pinned,
+          }).from(node)
+            .innerJoin(nodeState, and(
               liveScope(nodeState, scope),
-              eq(nodeState.canvasId, stageRow.id),
-              inArray(nodeState.nodeId, affectedNodes.map((n) => n.id)),
+              eq(nodeState.canvasId, node.canvasId),
+              eq(nodeState.nodeId, node.id),
+            ))
+            .where(and(
+              liveScope(node, scope),
+              eq(node.canvasId, stageRow.id),
+              eq(node.sourceShotId, shotId),
+              inArray(node.slotRole, ['keyframe', 'motion']),
             ));
+
+          let nextImageSlice = binding?.promptDigest?.slice(0, 32) ?? '';
+          let nextVideoSlice = binding?.promptDigest?.slice(32, 64) ?? '';
+          for (const row of affectedRows) {
+            if (row.pinned) {
+              await db.update(nodeState).set({ dirty: true }).where(and(
+                liveScope(nodeState, scope),
+                eq(nodeState.canvasId, stageRow.id),
+                eq(nodeState.nodeId, row.id),
+              ));
+              continue;
+            }
+            const parsedParams = canonicalParamsSchema.parse(row.params ?? {});
+            const currentRefs = parsedParams.referenceArtifactIds ?? [];
+            const filteredRefs = currentRefs.filter((refId) => !removedRefIds.has(refId) || remainingRefSet.has(refId));
+            const refsChanged = filteredRefs.length !== currentRefs.length;
+
+            const isKeyframe = row.slotRole === 'keyframe';
+            const recomposed = isKeyframe ? nextImagePrompt : nextVideoPrompt;
+            const offset = isKeyframe ? 0 : 32;
+            const managed = Boolean(
+              recomposed && binding?.promptDigest?.length === 64
+              && binding.promptDigest.slice(offset, offset + 32) === hashKey(parsedParams.prompt ?? '').slice(0, 32),
+            );
+            const nextPrompt = managed && recomposed ? recomposed.slice(0, 8000) : parsedParams.prompt;
+            const promptChanged = nextPrompt !== parsedParams.prompt;
+
+            if (refsChanged || promptChanged) {
+              const { referenceArtifactIds: _oldRefs, ...restParams } = parsedParams;
+              const nextParams = canonicalParamsSchema.parse({
+                ...restParams,
+                ...(nextPrompt !== undefined && { prompt: nextPrompt }),
+                ...(filteredRefs.length > 0 && { referenceArtifactIds: filteredRefs }),
+              });
+              const [bumped] = await db.update(nodeState)
+                .set({ rev: sql`${nodeState.rev} + 1`, dirty: true, status: 'draft' })
+                .where(and(
+                  liveScope(nodeState, scope),
+                  eq(nodeState.canvasId, stageRow.id),
+                  eq(nodeState.nodeId, row.id),
+                  eq(nodeState.pinned, false),
+                ))
+                .returning({ rev: nodeState.rev });
+              if (!bumped) {
+                await db.update(nodeState).set({ dirty: true }).where(and(
+                  liveScope(nodeState, scope),
+                  eq(nodeState.canvasId, stageRow.id),
+                  eq(nodeState.nodeId, row.id),
+                ));
+                continue;
+              }
+              await db.update(node).set({ params: nextParams }).where(and(
+                liveScope(node, scope),
+                eq(node.canvasId, stageRow.id),
+                eq(node.id, row.id),
+              ));
+              if (managed && recomposed) {
+                const slice = hashKey(recomposed.slice(0, 8000)).slice(0, 32);
+                if (isKeyframe) nextImageSlice = slice;
+                else nextVideoSlice = slice;
+              }
+            } else {
+              await db.update(nodeState).set({ dirty: true }).where(and(
+                liveScope(nodeState, scope),
+                eq(nodeState.canvasId, stageRow.id),
+                eq(nodeState.nodeId, row.id),
+              ));
+            }
+          }
+          if (binding && (nextImageSlice + nextVideoSlice).length === 64
+            && (nextImageSlice + nextVideoSlice) !== binding.promptDigest) {
+            await db.update(shotCast)
+              .set({ promptDigest: nextImageSlice + nextVideoSlice })
+              .where(and(liveScope(shotCast, scope), eq(shotCast.shotId, shotId)));
           }
         }
       }
-      found(await repo.deleteCharacter(id), '角色');
       return detached;
     });
     return { deleted: true, id, detachedShotIds };

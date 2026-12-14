@@ -4,7 +4,9 @@ import type { ShotAngle, ShotSize } from '@ai-drama-studio/contracts';
 import { blobUrl } from './api-client.ts';
 import { AssetDrawer } from './asset-drawer.tsx';
 import { EstimateBar } from './estimate-bar.tsx';
-import { canRunNode, isRunInFlight, SHOT_STATUS_LABELS, shotBudgetFor, useStudioStore } from './studio-store.ts';
+import {
+  canRunNode, isRunInFlight, isWorkspaceReadOnly, SHOT_STATUS_LABELS, shotBudgetFor, useStudioStore,
+} from './studio-store.ts';
 
 const shotSizes: Record<ShotSize, string> = {
   extreme_wide: '大远景', wide: '远景', full: '全景', medium_full: '中全景', medium: '中景',
@@ -21,7 +23,9 @@ function StoryComposer() {
   const busy = useStudioStore((state) => state.busy);
   const busyLabel = useStudioStore((state) => state.busyLabel);
   const connection = useStudioStore((state) => state.connection);
+  const role = useStudioStore((state) => state.role);
   const activeRun = useStudioStore((state) => state.activeRun);
+  const readOnly = isWorkspaceReadOnly(connection, role);
   const [title, setTitle] = useState('');
   const [storyText, setStoryText] = useState('');
   const [ratio, setRatio] = useState<'16:9' | '9:16' | '1:1' | '4:3' | '3:4'>('16:9');
@@ -68,7 +72,7 @@ function StoryComposer() {
             placeholder="一句或一段故事，例如：夜雨刚停，许意在停运的站台等末班车，却先等到一封没有署名的信。" />
         </label>
         <div className="composer-actions">
-          <button className="primary" type="submit" disabled={busy || connection === 'probing' || isRunInFlight(activeRun)}>
+          <button className="primary" type="submit" disabled={busy || readOnly || connection === 'probing' || isRunInFlight(activeRun)}>
             {busy && busyLabel === 'AI 拆镜中' ? '拆镜中…' : '一键拆镜'}
           </button>
           <span className="form-status">
@@ -89,16 +93,19 @@ function ExportPanel() {
   const exportJob = useStudioStore((state) => state.exportJob);
   const busy = useStudioStore((state) => state.busy);
   const connection = useStudioStore((state) => state.connection);
+  const role = useStudioStore((state) => state.role);
+  const episodeAspectRatio = useStudioStore((state) => state.episodeAspectRatio);
   const [mode, setMode] = useState<'animatic' | 'render'>('animatic');
   const hasShots = useStudioStore((state) => state.shots.length > 0);
   const activeRun = useStudioStore((state) => state.activeRun);
+  const readOnly = isWorkspaceReadOnly(connection, role);
   const exporting = exportJob !== null && (exportJob.status === 'queued' || exportJob.status === 'running');
   const exportLabels = { queued: '排队中', running: '导出中', succeeded: '已完成', failed: '失败' } as const;
 
   return (
     <section className="export-panel" aria-label="导出成片与后期工程包">
       <div>
-        <p className="eyebrow">交付</p>
+        <p className="eyebrow">交付{episodeAspectRatio ? ` · ${episodeAspectRatio}` : ''}</p>
         <h2>导出成片 / 后期工程包</h2>
         <p className="export-copy">一次导出 MP4 成片、FCPXML 1.10 工程与 SRT 字幕文件。</p>
       </div>
@@ -110,7 +117,7 @@ function ExportPanel() {
             onClick={() => setMode('render')}>精渲成片包</button>
         </div>
         <button className="primary" type="button"
-          disabled={busy || exporting || !hasShots || connection === 'probing' || isRunInFlight(activeRun)}
+          disabled={busy || readOnly || exporting || !hasShots || connection === 'probing' || isRunInFlight(activeRun)}
           onClick={() => void triggerExport(mode)}>
           {exporting ? '导出中…' : '触发导出'}
         </button>
@@ -149,7 +156,10 @@ export function StoryStudio() {
   const productionTitle = useStudioStore((state) => state.productionTitle);
   const activeRun = useStudioStore((state) => state.activeRun);
   const connection = useStudioStore((state) => state.connection);
+  const role = useStudioStore((state) => state.role);
+  const episodeAspectRatio = useStudioStore((state) => state.episodeAspectRatio);
   const busy = useStudioStore((state) => state.busy);
+  const readOnly = isWorkspaceReadOnly(connection, role);
   const requestEstimate = useStudioStore((state) => state.requestEstimate);
   const characters = useStudioStore((state) => state.characters);
   const looks = useStudioStore((state) => state.looks);
@@ -249,7 +259,7 @@ export function StoryStudio() {
   return (
     <section aria-label="Story Studio">
       <div className="heading-row">
-        <div><p className="eyebrow">分镜工坊</p><h1>{productionTitle}</h1></div>
+        <div><p className="eyebrow">分镜工坊{episodeAspectRatio ? ` · ${episodeAspectRatio}` : ''}</p><h1>{productionTitle}</h1></div>
         <div className="heading-actions">
           <button className="ghost" type="button" onClick={() => setAssetDrawerOpen(true)}>
             角色与风格库{characters.length + looks.length > 0 ? ` (${characters.length}/${looks.length})` : ''}
@@ -262,9 +272,9 @@ export function StoryStudio() {
       </div>
       <StoryComposer />
       {shot && <div className="batch-actions">{batches.map(({ label, ids }) =>
-        <button key={label} className="ghost" disabled={busy || runActive || !ids.length}
+        <button key={label} className="ghost" disabled={busy || readOnly || runActive || !ids.length}
           onClick={() => void requestEstimate(ids, label)}>{label} · {ids.length} 项</button>)}
-        <small>已排除锁定节点，确认报价后开始生成</small>
+        <small>{readOnly ? '只读审片角色无权发起生成' : '已排除锁定节点，确认报价后开始生成'}</small>
       </div>}
       {shot ? (
         <>
@@ -303,7 +313,7 @@ export function StoryStudio() {
                   <p className="eyebrow">当前镜头</p>
                   <h2>{shot.title}</h2>
                 </div>
-                <button className="ghost compact-btn" type="button" disabled={busy || runActive}
+                <button className="ghost compact-btn" type="button" disabled={busy || readOnly || runActive}
                   onClick={() => (editingShot ? setEditingShot(false) : startEditShot())}>
                   {editingShot ? '取消' : '编辑本镜'}
                 </button>
@@ -349,7 +359,7 @@ export function StoryStudio() {
                   <label>对白
                     <input maxLength={2000} value={draftDialogue} onChange={(e) => setDraftDialogue(e.target.value)} />
                   </label>
-                  <button className="primary" type="submit" disabled={busy || runActive}>保存镜头</button>
+                  <button className="primary" type="submit" disabled={busy || readOnly || runActive}>保存镜头</button>
                 </form>
               ) : (
                 <>
@@ -359,17 +369,17 @@ export function StoryStudio() {
                 </>
               )}
               <div className="action-stack">
-                <button className="ghost" type="button" disabled={busy || runActive}
+                <button className="ghost" type="button" disabled={busy || readOnly || runActive}
                   onClick={() => setAssetDrawerOpen(true)}>
                   绑定角色 / 导演预设
                 </button>
                 <button className="ghost" type="button"
-                  disabled={!canRunNode(keyframeNode) || busy || runActive || connection === 'probing'}
+                  disabled={!canRunNode(keyframeNode) || busy || readOnly || runActive || connection === 'probing'}
                   onClick={() => keyframeNode && void requestEstimate([keyframeNode.id], `生成「${shot.title}」首帧`)}>
                   {keyframeBusy ? '首帧生成中…' : '生成首帧'}
                 </button>
                 <button className="ghost" type="button"
-                  disabled={!canRunNode(motionNode) || busy || runActive || connection === 'probing'}
+                  disabled={!canRunNode(motionNode) || busy || readOnly || runActive || connection === 'probing'}
                   onClick={() => motionNode && void requestEstimate([motionNode.id], `生成「${shot.title}」视频`)}>
                   {motionBusy ? '视频生成中…' : '生成视频'}
                 </button>

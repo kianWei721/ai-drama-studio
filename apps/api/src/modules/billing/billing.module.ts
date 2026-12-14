@@ -6,7 +6,7 @@ import type { Db, RepositoryScope } from '@ai-drama-studio/db';
 import { devTopupRequestSchema, runEstimateSchema } from '@ai-drama-studio/contracts';
 import { estimateShotCost } from '@ai-drama-studio/domain';
 import { MOTION_ENGINE, hashKey, liveScope } from '@ai-drama-studio/worker';
-import { apiError, parse, found, Studio } from '../../studio.module.ts';
+import { apiError, parse, found, OwnerOnly, Studio } from '../../studio.module.ts';
 
 @Injectable()
 export class Estimates {
@@ -25,7 +25,7 @@ export class Estimates {
         or(eq(artifact.canvasId, canvasId), isNull(artifact.canvasId)), eq(artifact.mediaKind, 'image'), inArray(artifact.id, references)));
       if (rows.length !== references.length) apiError(400, 'invalid_reference', '参考图必须属于当前画布或项目资产库');
     }
-    const items = selected.map((node) => {
+    const priced = selected.map((node) => {
       const capability = node.engineRef && capabilities.get(node.engineRef.engineId);
       if (!capability || node.intent !== 'produce') apiError(422, 'invalid_engine', '节点缺少可执行引擎');
       if (node.state.pinned) apiError(409, 'pinned_node', '执行范围包含已锁定节点');
@@ -40,14 +40,17 @@ export class Estimates {
       const price = estimateShotCost(capability, referenceCount);
       return { nodeId: node.id, engineId: capability.engineId, referenceCount, ...price };
     });
+    const costByNodeId = new Map<string, bigint>(priced.map((row) => [row.nodeId, BigInt(row.costMicros)]));
+    const items = priced.map(({ nodeId, engineId, referenceCount, computePoints, currency }) => ({
+      nodeId, engineId, referenceCount, computePoints, currency,
+    }));
     const estimate = runEstimateSchema.parse({
-      quoteDigest: hashKey({ scope, canvasId, items, revisions: selected.map(n => [n.id, n.state.rev, n.params,
+      quoteDigest: hashKey({ scope, canvasId, items: priced, revisions: selected.map(n => [n.id, n.state.rev, n.params,
         graph.bindings.filter(b => b.targetNodeId === n.id).map(b => [b.sourceNodeId, byId.get(b.sourceNodeId)?.state.rev]).sort()]) }),
       currency: items[0]?.currency ?? 'CNY', items,
       totalPoints: items.reduce((total, row) => total + row.computePoints, 0),
-      totalCostMicros: items.reduce((total, row) => total + row.costMicros, 0),
     });
-    return { estimate, graph, selected };
+    return { estimate, costByNodeId, graph, selected };
   }
 }
 
@@ -66,6 +69,7 @@ class BillingController {
     return { entries: await repo.listPublicEntries(), ...await repo.getBalanceSummary() };
   }
 
+  @OwnerOnly()
   @Post('dev-topup')
   async topup(@Req() request: FastifyRequest, @Body() body: unknown) {
     if (!this.studio.localBypassAllowed) apiError(404, 'not_found', '接口不存在');
