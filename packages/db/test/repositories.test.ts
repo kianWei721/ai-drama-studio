@@ -40,6 +40,7 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     tokens = {
       setIfAbsent: (key, value, ttl) => adapter.setIfAbsent(`${databaseName}:${key}`, value, ttl),
       get: (key) => adapter.get(`${databaseName}:${key}`),
+      delete: (key) => adapter.delete?.(`${databaseName}:${key}`) ?? Promise.resolve(),
     };
     assert.equal(await redis.ping(), 'PONG');
     await Promise.all([bootstrapSchema(pool), bootstrapSchema(pool), bootstrapSchema(pool)]);
@@ -280,6 +281,8 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     const canceledAgain = await env.execution.cancelQueuedTasks(created.run.id, (taskId) => idem(`refund:${taskId}`));
     assert.equal(canceledAgain?.run.status, 'cancelled');
     assert.equal(canceledAgain?.canceledTasks.length, 0);
+    assert.equal(canceledAgain?.changed, false);
+    assert.equal(canceledAgain?.run.updatedAt.getTime(), canceled?.run.updatedAt.getTime());
     assert.equal(summarizeRunStatus(['succeeded', 'canceled']), 'cancelled');
     assert.equal(summarizeRunStatus(['succeeded', 'skipped']), 'partially_failed');
 
@@ -293,5 +296,88 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     const loadedCast = await assets.getShotCast(env.shot.id);
     assert.deepEqual(loadedCast?.variantIds, [variant.id]);
     assert.equal(loadedCast?.presetId, 'cinematic_close');
+  });
+
+  test('F03 账本防互斥与 0 点任务防重复退款，创建失败回滚不污染 clientToken', async () => {
+    const a = await fixture(scope, 'f03-ledger');
+    // 1) 0 点免费任务成功并结算后，禁止用不同 idemKey 追加 refund(0) 或二次 settle(0)
+    const freeRun = await a.execution.createRun({
+      ...a.request,
+      clientToken: 'f03-free-client',
+      tasks: [{
+        nodeId: 'render',
+        idemKey: idem('f03-free-task'),
+        reserve: { idemKey: idem('f03-free-reserve'), currency: 'CNY', computePoints: 0, costMicros: 0n },
+      }],
+    });
+    const freeTaskId = freeRun.tasks[0]!.id;
+    await a.execution.persistTaskOutput(freeTaskId, {
+      blobDigest: idem('f03-free-blob'), storageKey: '00/' + idem('f03-free-blob'),
+      mediaKind: 'image', mediaType: 'image/png', rev: 0, upstreamRevs: { input: 0 },
+    });
+    await a.billing.recordLedgerEntry({
+      kind: 'settle', taskId: freeTaskId, idemKey: idem('f03-free-settle-1'),
+      currency: 'CNY', computePoints: 0, settledPoints: 0, costMicros: 0n,
+    });
+    await assert.rejects(a.billing.recordLedgerEntry({
+      kind: 'refund', taskId: freeTaskId, idemKey: idem('f03-free-refund-extra'),
+      currency: 'CNY', computePoints: 0, costMicros: 0n,
+    }), /全额结算/);
+    await assert.rejects(a.billing.recordLedgerEntry({
+      kind: 'settle', taskId: freeTaskId, idemKey: idem('f03-free-settle-extra'),
+      currency: 'CNY', computePoints: 0, settledPoints: 0, costMicros: 0n,
+    }), /已结算/);
+
+    // 2) 付费任务失败退款后，禁止用不同 idemKey 二次退款或迟到结算
+    const paidEnv = await fixture(scope, 'f03-paid');
+    await paidEnv.billing.recordLedgerEntry({
+      kind: 'grant', idemKey: idem('f03-grant'), currency: 'CNY', computePoints: 100, costMicros: 0n,
+    });
+    const paidRun = await paidEnv.execution.createRun({
+      ...paidEnv.request,
+      clientToken: 'f03-paid-client',
+      tasks: [{
+        nodeId: 'render',
+        idemKey: idem('f03-paid-task'),
+        reserve: { idemKey: idem('f03-paid-reserve'), currency: 'CNY', computePoints: -30, costMicros: 300_000n },
+      }],
+    });
+    const paidTaskId = paidRun.tasks[0]!.id;
+    await paidEnv.execution.updateTaskStatus(paidTaskId, { status: 'failed' });
+    await paidEnv.billing.recordLedgerEntry({
+      kind: 'refund', taskId: paidTaskId, idemKey: idem('f03-paid-refund-1'),
+      currency: 'CNY', computePoints: 30, costMicros: 0n,
+    });
+    await assert.rejects(paidEnv.billing.recordLedgerEntry({
+      kind: 'refund', taskId: paidTaskId, idemKey: idem('f03-paid-refund-2'),
+      currency: 'CNY', computePoints: 30, costMicros: 0n,
+    }), /禁止重复退款/);
+    await assert.rejects(paidEnv.billing.recordLedgerEntry({
+      kind: 'settle', taskId: paidTaskId, idemKey: idem('f03-paid-late-settle'),
+      currency: 'CNY', computePoints: 0, settledPoints: 30, costMicros: 300_000n,
+    }), /任务成功后才能结算/);
+
+    // 3) 余额不足回滚时自动清理 Redis tokenKey，允许同一 clientToken 修正预算后成功提交
+    const rollbackEnv = await fixture(scope, 'f03-rollback');
+    const sharedToken = 'f03-reusable-token';
+    await assert.rejects(rollbackEnv.execution.createRun({
+      ...rollbackEnv.request,
+      clientToken: sharedToken,
+      tasks: [{
+        nodeId: 'render',
+        idemKey: idem('f03-overbudget'),
+        reserve: { idemKey: idem('f03-overbudget-reserve'), currency: 'CNY', computePoints: -999_999, costMicros: 0n },
+      }],
+    }), /积分不足/);
+    const recovered = await rollbackEnv.execution.createRun({
+      ...rollbackEnv.request,
+      clientToken: sharedToken,
+      tasks: [{
+        nodeId: 'render',
+        idemKey: idem('f03-withinbudget'),
+        reserve: { idemKey: idem('f03-withinbudget-reserve'), currency: 'CNY', computePoints: -10, costMicros: 100_000n },
+      }],
+    });
+    assert.equal(recovered.tasks.length, 1);
   });
 });

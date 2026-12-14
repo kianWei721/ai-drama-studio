@@ -422,6 +422,56 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       assert.deepEqual(await balance(), before);
     });
 
+    await t.test('混合态取消：Task 1 运行中并发取消排队中的付费 Task 2，前者正常结算后者全额退款且不重跑', async () => {
+      const secondShot = shots.find((s) => s.id !== targetShot.id)!;
+      const secondKf = split.nodes.find((item) => item.slotRole === 'keyframe' && item.sourceShotId === secondShot.id)!;
+      const mixedScope = { canvasId: canvas.id, scopeNodeIds: [secondKf.id, node.id] };
+      const before = await balance();
+      const mixedQuote = await quote(mixedScope);
+      assert.equal(mixedQuote.totalPoints, 40);
+      const work = await json<Receipt>('/runs', {
+        ...mixedScope, quoteDigest: mixedQuote.quoteDigest, clientToken: randomUUID(),
+      });
+      assert.equal((await balance()).frozen, 40);
+      const firstTask = work.tasks.find((item) => item.nodeId === secondKf.id)!;
+      const secondTask = work.tasks.find((item) => item.nodeId === node.id)!;
+      // 将首个付费任务（20 点）置为 running，并发取消排队中的另一个付费任务（20 点），再启动真 Worker 完成运行中任务。
+      await db.update(nodeTask).set({ status: 'running', progress: 50 }).where(eq(nodeTask.id, firstTask.id));
+      const cancelRoute = '/runs/' + work.run.id + '/cancel';
+      const [c1, c2] = await Promise.all([
+        json<{ run: { status: string }; canceledCount: number }>(cancelRoute, {}),
+        json<{ run: { status: string }; canceledCount: number }>(cancelRoute, {}),
+      ]);
+      assert.equal(c1.canceledCount + c2.canceledCount, 1);
+      assert.equal(c1.run.status, 'running');
+      // 被取消的付费 Task 2（20 点）立即全额退款，剩余冻结精确为 Task 1 的 20 点。
+      await assertFullyRefunded(secondTask.id);
+      assert.deepEqual(await balance(), { ...before, balance: before.balance - 20, frozen: 20 });
+      // 启动真实 Worker 完成仍在 running 的 Task 1，并核实已取消的 Task 2 不会被执行或二次退款。
+      const workerRedis = new Redis(redisUrl, { maxRetriesPerRequest: 1 });
+      const workerRuntime = createWorkerRuntime({
+        redisUrl, prefix: name,
+        handlers: createPersistentHandlers({ db, redis: workerRedis, config: createStudioConfig(env) }),
+      });
+      try {
+        await workerRuntime.ready();
+        const stream = await readEvents(await call('/runs/' + work.run.id + '/events'));
+        assert.equal(stream.at(-1)?.status, 'cancelled');
+        assert.ok(stream.some((ev) => ev.taskId === firstTask.id && ev.status === 'succeeded'));
+        assert.ok(stream.some((ev) => ev.taskId === secondTask.id && ev.status === 'canceled'));
+      } finally {
+        await workerRuntime.close();
+        workerRedis.disconnect();
+      }
+      // Task 1 结算 20 点，Task 2 仅有 reserve + refund（无二次退款），最终余额净扣 20、冻结清零，重复取消返回 0。
+      assert.deepEqual((await db.select().from(ledger).where(eq(ledger.taskId, firstTask.id))).map(({ kind }) => kind).sort(), ['reserve', 'settle']);
+      await assertFullyRefunded(secondTask.id);
+      assert.deepEqual(await balance(), { ...before, balance: before.balance - 20, frozen: 0 });
+      const repeatCancel = await json<{ run: { status: string }; canceledCount: number }>(cancelRoute, {});
+      assert.equal(repeatCancel.run.status, 'cancelled');
+      assert.equal(repeatCancel.canceledCount, 0);
+    });
+
     const previousRuns = await db.select().from(run);
     const estimate = await quote(selection);
     assert.equal(estimate.totalPoints, 20);
@@ -437,9 +487,9 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     assert.equal((await changed.json() as { code: string }).code, 'quote_changed');
     const headers = { 'Idempotency-Key': hashKey({ canvasId: canvas.id, clientToken, scopeNodeIds: [node.id] }) };
     const createRun = () => json<Receipt>('/runs', submission, { headers });
-    const first = await createRun();
-    await createRun().then((response) => assert.deepEqual(response, first));
-    await createRun().then((response) => assert.deepEqual(response, first));
+    const [first, secondConcurrent, thirdConcurrent] = await Promise.all([createRun(), createRun(), createRun()]);
+    assert.deepEqual(secondConcurrent, first);
+    assert.deepEqual(thirdConcurrent, first);
     const replayed = await json<typeof first>('/runs', { ...submission, clientToken: randomUUID() });
     assert.deepEqual(replayed, first);
     assert.equal((await call('/runs', { ...submission, scopeNodeIds: [otherNode.id] })).status, 409);
@@ -489,6 +539,11 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       }, { method: 'PATCH' });
       const secondQuote = await quote(selection);
       const secondRun = await json<Receipt>('/runs', { ...selection, quoteDigest: secondQuote.quoteDigest, clientToken: randomUUID() });
+      // 模拟运行中 SSE 断线后重连，核实重连流仍完整收敛到终态与新产物。
+      const drop = new AbortController();
+      const dropped = await call('/runs/' + secondRun.run.id + '/events', undefined, { signal: drop.signal });
+      assert.equal(dropped.status, 200);
+      drop.abort();
       const secondEvents = await readEvents(await call('/runs/' + secondRun.run.id + '/events'));
       const secondCompleted = secondEvents.find((event) => event.taskId === secondRun.tasks[0]!.id && event.status === 'succeeded')!;
       assert.ok(secondCompleted.artifactId && secondCompleted.artifactId !== completed.artifactId);
@@ -601,6 +656,10 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       await assertFullyRefunded(task.id);
     }
     assert.deepEqual(await balance(), beforeFailure);
+    // 核实失败批次结束后刷新作品详情仍保留节点 failed 状态（不被刷新抹除回 draft/ready）。
+    const afterFailureDetail = await json<{ nodes: CanvasNode[]; activeRun: unknown }>(path);
+    assert.equal(afterFailureDetail.activeRun, null);
+    assert.equal(afterFailureDetail.nodes.find((entry) => entry.id === node.id)?.state.status, 'failed');
   } finally {
     await Promise.all(children.map(async (child) => {
       if (child.exitCode === null && child.signalCode === null && child.pid !== undefined) {
