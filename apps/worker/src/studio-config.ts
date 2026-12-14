@@ -183,25 +183,26 @@ export function mockAnalyzeScript(request: TextAnalysisRequest): TextAnalysisRes
     }
   }
   const rolePatterns: readonly RegExp[] = [
-    /(?:值夜邮差|邮差|巡警|侦探|律师|医生|船工|记者|保安|摄影师|店长|经理|学生|女孩|少年|老船长|师父|师傅)([\u4e00-\u9fa5]{2,3})/gu,
+    /(?:值夜邮差|邮差|巡警|侦探|律师|医生|船工|记者|保安|摄影师|店长|经理|学生|女孩|少年|老船长|审计员|研究员|外卖员|修灯匠|管事)([\u4e00-\u9fa5]{2})(?![\u4e00-\u9fa5]?(?:的|了|着))/gu,
     /([\u4e00-\u9fa5]{2,3})[：:][“"「]/gu,
   ];
+  const stopCharNames = /^(?:自己|大家|他们|我们|众人|所有人|这个|那个|指出|带保|立刻|决定|要求|拒绝|坚持|发现)$/u;
   for (const sentence of sentences) {
     for (const pattern of rolePatterns) {
       for (const m of sentence.matchAll(pattern)) {
         const name = m[1]?.trim();
-        if (name && !/^(?:自己|大家|他们|我们|众人|所有人|这个|那个)$/u.test(name)) {
+        if (name && !stopCharNames.test(name) && !/[在拦说看走站笑问喊拿推递追带指把将背冲捡翻从向往的]/u.test(name)) {
           addChar(name, `出场于：${sentence.slice(0, 40)}`, sentence);
         }
       }
     }
-    for (const m of sentence.matchAll(/(老[\u4e00-\u9fa5]|阿[\u4e00-\u9fa5]|小[\u4e00-\u9fa5])(?=[拦说看走站笑问喊拿推递追])/gu)) {
+    for (const m of sentence.matchAll(/(老[\u4e00-\u9fa5]|阿[\u4e00-\u9fa5]|小[\u4e00-\u9fa5])(?=[拦说看走站笑问喊拿推递追拒绝])/gu)) {
       const name = m[1]?.trim();
       if (name) addChar(name, `出场于：${sentence.slice(0, 40)}`, sentence);
     }
   }
 
-  // 提取场景
+  // 提取场景（按长词优先匹配标准地点名词，避免贪婪吞入前序动词或人名）
   const placeMap = new Map<string, { name: string; description: string; quote: string }>();
   const addPlace = (name: string, desc: string, quote: string) => {
     const clean = name.trim();
@@ -214,14 +215,11 @@ export function mockAnalyzeScript(request: TextAnalysisRequest): TextAnalysisRes
       if (cleaned) addPlace(cleaned, '剧本声明场景', m[0]);
     }
   }
-  const placeRegex = /([\u4e00-\u9fa5]{0,4}(?:旧站台|站台|渡口|钟楼|旧船厂|船厂|咖啡馆|天台|雨巷|车站|诊所|地铁站|档案馆|仓库|街口|客厅|走廊|实验室|码头|废墟|书店|阁楼|医院|教室))/gu;
+  const placeRegex = /(旧站台|旧船厂|地铁站|咖啡馆|档案馆|实验室|站台|渡口|钟楼|船厂|天台|雨巷|车站|诊所|仓库|街口|客厅|走廊|码头|废墟|书店|阁楼|医院|教室)/gu;
   for (const sentence of sentences) {
     for (const m of sentence.matchAll(placeRegex)) {
-      const rawPlace = m[1]?.trim();
-      if (rawPlace) {
-        const cleaned = rawPlace.replace(/^(?:在|到|进|于|从|去|向|往|这|那|把|将|是|的)+/u, '');
-        if (cleaned.length >= 2) addPlace(cleaned, `场景线索：${sentence.slice(0, 40)}`, sentence);
-      }
+      const cleaned = m[1]?.trim();
+      if (cleaned && cleaned.length >= 2) addPlace(cleaned, `场景线索：${sentence.slice(0, 40)}`, sentence);
     }
   }
 
