@@ -143,6 +143,22 @@ shot_cast(shot_id, tenant_id, region, look_id, place_id, preset_id, prompt_diges
   -- PK(tenant_id, region, shot_id)；FK → shot / look / place
 shot_cast_item(tenant_id, region, shot_id, asset_kind, asset_id, position)
   -- PK(tenant_id, region, shot_id, asset_kind, asset_id)；asset_kind ∈ character_variant|prop
+script_candidate(id, tenant_id, region, title, rev, active_analysis_id, status, created_at, updated_at, deleted_at)
+  -- 候选剧本聚合根；rev 单调递增（最新原文版本）；active_analysis_id 延迟循环 FK → script_analysis
+script_revision(id, tenant_id, region, candidate_id, rev, content, content_digest,
+                target_duration_ms, aspect_ratio, promoted_production_id, promotion_meta_json, created_by)
+  -- UNIQUE(tenant_id, region, candidate_id, rev)；不可变正文版本与 F15 特定版本立项幂等锚点
+  -- PARTIAL UNIQUE(tenant_id, region, promoted_production_id) WHERE promoted_production_id IS NOT NULL
+script_analysis(id, tenant_id, region, candidate_id, source_rev, status, engine_id, template_version,
+                latency_ms, prompt_tokens, completion_tokens, total_tokens, currency, points, cost_micros,
+                validation_summary_json, result_json, error_summary, created_at)
+  -- FK → script_revision(tenant_id, region, candidate_id, source_rev)
+  -- 不可变分析留痕：仅 status='succeeded' 更新 candidate.active_analysis_id；cost_micros 禁止走公开 API（G10）
+  -- dirty 由 analysis.source_rev !== candidate.rev 实时推导
+script_review_decision(id, tenant_id, region, candidate_id, target_kind, target_key, decision,
+                       source_analysis_id, source_rev, original_snapshot_json, override_payload_json, reason, decided_by)
+  -- PARTIAL UNIQUE(tenant_id, region, candidate_id, target_kind, target_key) WHERE deleted_at IS NULL
+  -- 人工复核与实体修正/合并叠加层：重跑分析不覆盖已作决策
 ```
 
 ### 3.4.3 现场（Stage）
@@ -492,6 +508,7 @@ interface CanonicalError {
 | 资源 | 端点（示意） |
 |---|---|
 | 身份与会话 | `POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me` |
+| 选题分析与立项（阶段 ②） | `GET/POST /api/candidates`、`GET /api/candidates/{candidateId}?rev=`（返回叠加人工复核后的视图与实时 `dirty` 标记）、`POST /api/candidates/{candidateId}/revisions`（升新 `rev`，相同摘要幂等）、`POST /api/candidates/{candidateId}/analyze`（同步预检 + 服务端 G11 原文引文精确校验/降级，失败不覆盖旧成功分析）、`GET /api/candidates/{candidateId}/analyses`（模型留痕历史，缺失 token 返 `null`，严禁泄露 `costMicros`）、`GET /api/candidates/compare?ids=a,b`（4 维量表并排对比，不输出爆款概率）、`POST /api/candidates/{candidateId}/decisions`（人工 `accept`/`edit`/`reject` 与实体修正/合并，显式允许 `reviewer` 审片提交）、`POST /api/candidates/{candidateId}/promote`（按选定 `sourceRev` 幂等立项建 `production`、60s 拆镜归一并默认自动导入复核生效人物与场景至资产库） |
 | 项目 / 集 / 镜 | `GET/POST /api/productions`、`GET /api/productions/{id}`、`POST /api/productions/{id}/split`、`PATCH /api/shots/{shotId}`、`POST /api/shots/{shotId}/primary` |
 | 资产库与参考图上传 | `GET /api/director-presets`、`POST /api/blobs/upload`、`GET /api/productions/{id}/assets`、`POST /api/productions/{id}/{characters,looks,places,props}`、`PATCH /api/characters/{id}`、`DELETE /api/characters/{id}`（仅 `owner`；默认绑定中返回 `409 asset_in_use`，`?force=true` 强制解除绑定，对未锁定节点同步移除已删角色参考图并重拼受管提示词，已锁定节点仅置脏不改参）、`POST /api/characters/{id}/variants` |
 | 镜头绑定角色与预设 | `POST /api/shots/{shotId}/cast`（持久化 `shot_cast` 与 `shot_cast_item`，注入 `referenceArtifactIds` 与四段提示词） |
@@ -542,6 +559,14 @@ type DirectorPresetId =
   | 'lonely_wide'
   | 'vintage_soft'
   | 'cold_hard';
+
+type CandidateStatus = 'draft' | 'analyzed' | 'promoted' | 'archived';
+type AnalysisStatus = 'succeeded' | 'failed' | 'rejected_schema' | 'rejected_citation';
+type EvidenceStatus = 'supported' | 'uncertain' | 'missing_evidence';
+type RubricDimension = 'opening_conflict' | 'character_goal' | 'complex_shots' | 'budget_risk';
+type RubricRating = 'clear' | 'uncertain' | 'missing_evidence';
+type ReviewTargetKind = 'structure_item' | 'character' | 'place' | 'rubric_dimension';
+type ReviewDecisionKind = 'accept' | 'edit' | 'reject';
 ```
 
 - 任务重试只允许 `failed(retryable)` → `retrying` → `submitted`，重试次数上限由任务策略配置。
@@ -553,7 +578,7 @@ type DirectorPresetId =
 ### M3 内测约束
 
 - 非本地模式只接受有效会话，注册邮箱必须在 `BETA_EMAILS` 逗号分隔名单内，缺省关闭注册。新租户赠送 `REGISTRATION_BONUS_POINTS` 点，默认 500。浏览器使用同源 Cookie，脚本无 Origin 且未声明 Web 客户端时可获取 Bearer 令牌。
-- 三角色权限边界：`owner` 拥有全部读写及删除角色、本地测试充值等管理权限；`editor` 拥有创作读写、生成、取消与导出权限，无权调用 `DELETE /api/characters/{id}` 与 `POST /api/billing/dev-topup`；`reviewer` 仅允许只读查询与 `POST /api/runs/estimate`，禁止任何资源写入与扣费生成。
+- 三角色权限边界：`owner` 拥有全部读写及删除角色、本地测试充值等管理权限；`editor` 拥有创作读写、生成、取消与导出权限，无权调用 `DELETE /api/characters/{id}` 与 `POST /api/billing/dev-topup`；`reviewer` 允许只读查询、`POST /api/runs/estimate` 与阶段 ② `POST /api/candidates/{candidateId}/decisions` 人工复核决策，禁止导入/编辑候选剧本、触发分析、人工立项与任何扣费生成。
 - 公开接口（`GET /api/engines`、`POST /api/runs/estimate`、`GET /api/billing/ledger`）统一裁剪内部供应商成本字段 `costMicros` / `totalCostMicros`，仅向客户端暴露整数算力点与币种。
 - 每个租户同时运行一批。报价摘要绑定画布、排序后的节点、参数、上下游版本与价格。新请求缺摘要返回 400，报价变化返回 409。活动批次相同范围、版本的重复提交复用当前执行，失败或取消后用新令牌重试。`runScopeDigest` 包含排序后的范围与本次请求令牌。
 - 取消只处理排队任务，运行中任务照常结算。同批上游失败导致下游 `skipped` 并退款。手动运行 Worker 的 `reconcile` 命令可处理超过十分钟且作业缺失或终止的孤儿批次，未完成的在途任务需人工核验。
