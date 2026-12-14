@@ -16,7 +16,8 @@ import {
   createDb, createDbPool, LOCAL_TENANT_ID, AuthRepository, artifact, ledger, nodeState, nodeTask, run,
 } from '@ai-drama-studio/db';
 import {
-  exportJobSchema, publicEngineCapabilitySchema, runEstimateSchema, runProgressEventSchema, shotSchema,
+  exportJobSchema, productionRunsResponseSchema, publicEngineCapabilitySchema, runDiagnosticsSchema,
+  runEstimateSchema, runProgressEventSchema, shotSchema,
 } from '@ai-drama-studio/contracts';
 import {
   DEFAULT_DATABASE_URL, DEFAULT_REDIS_URL, GENERATION_QUEUE, hashKey, KEYFRAME_ENGINE, UnrecoverableError,
@@ -444,6 +445,13 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       ]);
       assert.equal(c1.canceledCount + c2.canceledCount, 1);
       assert.equal(c1.run.status, 'running');
+      // 运行中时任务视图应将进行中的 run 标注为 resume_existing（恢复旧监听而非新生成扣费）。
+      const inFlightRuns = productionRunsResponseSchema.parse(await json(path + '/runs?status=running'));
+      const activeEntry = inFlightRuns.runs.find((item) => item.runId === work.run.id);
+      assert.ok(activeEntry);
+      assert.equal(activeEntry.retryMode, 'resume_existing');
+      assert.equal(activeEntry.summary.running, 1);
+      assert.equal(activeEntry.summary.canceled, 1);
       // 被取消的付费 Task 2（20 点）立即全额退款，剩余冻结精确为 Task 1 的 20 点。
       await assertFullyRefunded(secondTask.id);
       assert.deepEqual(await balance(), { ...before, balance: before.balance - 20, frozen: 20 });
@@ -660,6 +668,74 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     const afterFailureDetail = await json<{ nodes: CanvasNode[]; activeRun: unknown }>(path);
     assert.equal(afterFailureDetail.activeRun, null);
     assert.equal(afterFailureDetail.nodes.find((entry) => entry.id === node.id)?.state.status, 'failed');
+
+    await t.test('F05/F06 作品任务视图、脱敏运行诊断、筛选校验与跨租户隔离', async () => {
+      const allRunsRaw = await json<unknown>(path + '/runs?limit=10');
+      assert.doesNotMatch(JSON.stringify(allRunsRaw), /costMicros|cost_micros|idemKey|出售身份证号码|灯塔忽然熄灭/);
+      const allRuns = productionRunsResponseSchema.parse(allRunsRaw);
+      assert.ok(allRuns.runs.length >= 2);
+      assert.equal(allRuns.runs[0]?.runId, rejected.run.id);
+      assert.equal(allRuns.runs[0]?.status, 'failed');
+      assert.equal(allRuns.runs[0]?.retryMode, 'new_generation');
+      assert.ok(allRuns.runs[0]?.affectedShots.some((s) => s.shotId === targetShot.id));
+      const failedTaskView = allRuns.runs[0]?.tasks.find((task) => task.nodeId === node.id);
+      assert.equal(failedTaskView?.status, 'failed');
+      assert.equal(failedTaskView?.retryMode, 'new_generation');
+      assert.ok(failedTaskView?.errorSummary && failedTaskView.errorSummary.length > 0);
+
+      const succeededOnly = productionRunsResponseSchema.parse(await json(path + '/runs?status=succeeded'));
+      assert.ok(succeededOnly.runs.length >= 1);
+      assert.ok(succeededOnly.runs.every((item) => item.status === 'succeeded'));
+      const paidRunView = succeededOnly.runs.find((item) => item.runId === runId);
+      assert.ok(paidRunView);
+      assert.equal(paidRunView.retryMode, 'none');
+
+      const failedOnly = productionRunsResponseSchema.parse(await json(path + '/runs?status=failed&limit=1'));
+      assert.equal(failedOnly.runs.length, 1);
+      assert.equal(failedOnly.runs[0]?.runId, rejected.run.id);
+
+      assert.equal((await call(path + '/runs?status=not_a_status')).status, 400);
+      assert.equal((await call(path + '/runs?limit=0')).status, 400);
+      assert.equal((await call(path + '/runs?limit=99')).status, 400);
+
+      const paidDiagRaw = await json<unknown>('/runs/' + runId + '/diagnostics');
+      const paidDiagText = JSON.stringify(paidDiagRaw);
+      assert.doesNotMatch(paidDiagText, /costMicros|cost_micros|idemKey|灯塔忽然熄灭|出售身份证号码|Bearer\s+[A-Za-z0-9]/);
+      const paidDiag = runDiagnosticsSchema.parse(paidDiagRaw);
+      assert.equal(paidDiag.redacted, true);
+      assert.equal(paidDiag.retryMode, 'none');
+      assert.deepEqual(paidDiag.billingSummary, {
+        currency: 'CNY', reservedPoints: 20, settledPoints: 20, refundedPoints: 0,
+      });
+      assert.equal(paidDiag.tasks.length, 1);
+      const paidTaskDiag = paidDiag.tasks[0]!;
+      assert.equal(paidTaskDiag.taskId, taskId);
+      assert.equal(paidTaskDiag.artifact?.artifactId, completed.artifactId);
+      assert.ok((paidTaskDiag.artifact?.rev ?? 0) >= 1);
+      assert.ok(paidTaskDiag.attempts >= 1);
+      assert.ok(paidTaskDiag.promptLength > 0);
+      assert.equal(paidTaskDiag.referenceCount, 1);
+      assert.deepEqual(paidTaskDiag.ledger.map((item) => item.kind).sort(), ['reserve', 'settle']);
+
+      const failedDiagRaw = await json<unknown>('/runs/' + rejected.run.id + '/diagnostics');
+      const failedDiagText = JSON.stringify(failedDiagRaw);
+      assert.doesNotMatch(failedDiagText, /costMicros|cost_micros|idemKey|出售身份证号码|灯塔忽然熄灭/);
+      const failedDiag = runDiagnosticsSchema.parse(failedDiagRaw);
+      assert.equal(failedDiag.redacted, true);
+      assert.equal(failedDiag.retryMode, 'new_generation');
+      assert.equal(failedDiag.billingSummary.settledPoints, 0);
+      assert.equal(failedDiag.billingSummary.refundedPoints, failedDiag.billingSummary.reservedPoints);
+      assert.ok(failedDiag.billingSummary.reservedPoints > 0);
+      const failedNodeDiag = failedDiag.tasks.find((task) => task.nodeId === node.id);
+      assert.equal(failedNodeDiag?.status, 'failed');
+      assert.ok(failedNodeDiag?.errorSummary && failedNodeDiag.errorSummary.length > 0);
+
+      // 确认 otherHeaders 属于有效登录的另一租户，再校验跨租户读取任务视图与诊断均返回 404（G08 隔离）。
+      assert.equal((await call('/auth/me', undefined, { headers: otherHeaders })).status, 200);
+      assert.equal((await call(path + '/runs', undefined, { headers: otherHeaders })).status, 404);
+      assert.equal((await call('/runs/' + runId + '/diagnostics', undefined, { headers: otherHeaders })).status, 404);
+      assert.equal((await call('/runs/' + rejected.run.id + '/diagnostics', undefined, { headers: otherHeaders })).status, 404);
+    });
   } finally {
     await Promise.all(children.map(async (child) => {
       if (child.exitCode === null && child.signalCode === null && child.pid !== undefined) {

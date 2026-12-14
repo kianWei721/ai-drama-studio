@@ -3,8 +3,9 @@ import test from 'node:test';
 import {
   ALLOWED_KIND_INTENT, MEDIA_KINDS, NODE_INTENTS, NODE_KINDS, RUN_STATUSES, SHOT_ANGLES,
   SHOT_SIZES, TASK_STATUSES, bindingSchema, canonicalParamsSchema, engineCapabilitySchema,
-  ledgerEntrySchema, nodeKindSchema, nodeStateSchema, publicEngineCapabilitySchema,
-  readRuntimeProfile, regionCodeSchema, runEstimateSchema, toPublicEngineCapability,
+  ledgerEntrySchema, nodeKindSchema, nodeStateSchema, productionRunsResponseSchema,
+  publicEngineCapabilitySchema, readRuntimeProfile, regionCodeSchema, runDiagnosticsSchema,
+  runEstimateSchema, sanitizeDiagnosticText, TASK_RETRY_MODES, toPublicEngineCapability,
 } from '../src/index.ts';
 
 test('固定区域、节点种类和意图的契约', () => {
@@ -108,5 +109,136 @@ test('公开引擎能力与报价契约严格裁剪内部成本字段 costMicros
   assert.equal(runEstimateSchema.safeParse({
     ...quote,
     items: [{ ...quote.items[0]!, costMicros: 200_000 }],
+  }).success, false);
+});
+
+test('F05/F06 脱敏摘要与运行诊断契约禁止凭证、costMicros 及原始提示词字段', () => {
+  assert.deepEqual(TASK_RETRY_MODES, ['resume_existing', 'new_generation', 'none']);
+  assert.equal(sanitizeDiagnosticText(null), null);
+  assert.equal(sanitizeDiagnosticText('   \r\n\t '), null);
+  const leaked = '上游失败: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc Basic dXNlcjpwYXNz key=sk-secret12345678 '
+    + 'https://api.example.test/v1?token=tok999&api_key=k888 password=my-pass\ncookie=sid=xyz; studio_session=TOPSECRET';
+  const safe = sanitizeDiagnosticText(leaked, 300);
+  assert.ok(safe);
+  assert.doesNotMatch(safe, /eyJhbGci|dXNlcjpwYXNz|sk-secret12345678|tok999|k888|my-pass|sid=xyz|TOPSECRET/);
+  assert.match(safe, /Bearer \[REDACTED\]/);
+  assert.match(safe, /Basic \[REDACTED\]/);
+  assert.match(safe, /\[REDACTED_KEY\]/);
+
+  const infraLeak = 'connect ECONNREFUSED postgres://studio:myPass123@10.0.12.34:5432/drama '
+    + 'redis://:redisSec@127.0.0.1:6379 {"access_token":"tok_abc","api_key":"k_xyz","x-api-key":"x_999"} '
+    + "ENOENT open 'C:\\secret\\blobs\\a.png' /var/lib/studio/blobs/b.png db.internal:5432";
+  const safeInfra = sanitizeDiagnosticText(infraLeak, 400);
+  assert.ok(safeInfra);
+  assert.doesNotMatch(safeInfra, /myPass123|redisSec|10\.0\.12\.34|127\.0\.0\.1|tok_abc|k_xyz|x_999|C:\\secret|\/var\/lib\/studio|db\.internal/);
+  assert.match(safeInfra, /\[REDACTED_HOST\]/);
+  assert.match(safeInfra, /\[REDACTED_PATH\]/);
+  assert.equal(sanitizeDiagnosticText('内容审核未通过：命中违禁内容'), '内容审核未通过：命中违禁内容');
+  const truncated = sanitizeDiagnosticText('a'.repeat(250), 20);
+  assert.equal(truncated?.length, 20);
+  assert.ok(truncated?.endsWith('…'));
+
+  const now = '2026-01-01T00:00:00.000Z';
+  const taskView = {
+    taskId: '01ARZ3NDEKTSV4RRFFQ69G5FA1',
+    nodeId: '01ARZ3NDEKTSV4RRFFQ69G5FA2',
+    nodeTitle: '镜头 1 首帧',
+    slotRole: 'keyframe',
+    shotId: '01ARZ3NDEKTSV4RRFFQ69G5FA3',
+    shotTitle: '镜头 1',
+    engineId: 'cn.volc.seedream-5-5',
+    status: 'failed',
+    progress: 0,
+    errorSummary: '内容审核未通过',
+    retryMode: 'new_generation',
+    createdAt: now,
+    updatedAt: now,
+    durationMs: 120,
+  };
+  const runsPayload = {
+    productionId: '01ARZ3NDEKTSV4RRFFQ69G5FA0',
+    runs: [{
+      runId: '01ARZ3NDEKTSV4RRFFQ69G5FA4',
+      canvasId: '01ARZ3NDEKTSV4RRFFQ69G5FA5',
+      status: 'failed',
+      retryMode: 'new_generation',
+      createdAt: now,
+      updatedAt: now,
+      durationMs: 120,
+      summary: { total: 1, queued: 0, running: 0, succeeded: 0, failed: 1, canceled: 0, skipped: 0 },
+      affectedShots: [{ shotId: '01ARZ3NDEKTSV4RRFFQ69G5FA3', position: 0, title: '镜头 1' }],
+      tasks: [taskView],
+    }],
+  };
+  assert.equal(productionRunsResponseSchema.safeParse(runsPayload).success, true);
+  assert.equal(productionRunsResponseSchema.safeParse({
+    ...runsPayload,
+    runs: [{ ...runsPayload.runs[0]!, tasks: [{ ...taskView, prompt: '不能泄露正文' }] }],
+  }).success, false);
+
+  const diagPayload = {
+    runId: '01ARZ3NDEKTSV4RRFFQ69G5FA4',
+    productionId: '01ARZ3NDEKTSV4RRFFQ69G5FA0',
+    canvasId: '01ARZ3NDEKTSV4RRFFQ69G5FA5',
+    status: 'succeeded',
+    retryMode: 'none',
+    createdAt: now,
+    updatedAt: now,
+    durationMs: 500,
+    redacted: true,
+    billingSummary: { currency: 'CNY', reservedPoints: 20, settledPoints: 20, refundedPoints: 0 },
+    affectedShots: [{ shotId: '01ARZ3NDEKTSV4RRFFQ69G5FA3', position: 0, title: '镜头 1' }],
+    tasks: [{
+      taskId: taskView.taskId,
+      nodeId: taskView.nodeId,
+      nodeTitle: taskView.nodeTitle,
+      slotRole: 'keyframe',
+      shotId: taskView.shotId,
+      shotTitle: taskView.shotTitle,
+      engineId: taskView.engineId,
+      targetRev: 2,
+      promptLength: 42,
+      referenceCount: 1,
+      status: 'succeeded',
+      progress: 100,
+      attempts: 1,
+      retryCount: 0,
+      errorSummary: null,
+      createdAt: now,
+      updatedAt: now,
+      durationMs: 500,
+      artifact: {
+        artifactId: '01ARZ3NDEKTSV4RRFFQ69G5FA6',
+        rev: 2,
+        mediaKind: 'image',
+        mediaType: 'image/png',
+        blobDigest: 'b'.repeat(64),
+        createdAt: now,
+      },
+      ledger: [
+        { kind: 'reserve', points: 20, settledPoints: null, currency: 'CNY', createdAt: now },
+        { kind: 'settle', points: 20, settledPoints: 20, currency: 'CNY', createdAt: now },
+      ],
+    }],
+  };
+  assert.equal(runDiagnosticsSchema.safeParse(diagPayload).success, true);
+  assert.equal(runDiagnosticsSchema.safeParse({ ...diagPayload, redacted: false }).success, false);
+  assert.equal(runDiagnosticsSchema.safeParse({
+    ...diagPayload,
+    tasks: [{ ...diagPayload.tasks[0]!, prompt: 'raw prompt' }],
+  }).success, false);
+  assert.equal(runDiagnosticsSchema.safeParse({
+    ...diagPayload,
+    tasks: [{
+      ...diagPayload.tasks[0]!,
+      ledger: [{ ...diagPayload.tasks[0]!.ledger[0]!, costMicros: 200_000 }],
+    }],
+  }).success, false);
+  assert.equal(runDiagnosticsSchema.safeParse({
+    ...diagPayload,
+    tasks: [{
+      ...diagPayload.tasks[0]!,
+      ledger: [{ ...diagPayload.tasks[0]!.ledger[0]!, idemKey: 'secret-idem' }],
+    }],
   }).success, false);
 });
