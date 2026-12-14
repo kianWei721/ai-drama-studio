@@ -34,6 +34,26 @@
 
 ## 架构速览
 
+```mermaid
+flowchart TD
+    Story["Story Studio / Plan"] -->|单向投影| Canvas["Pro Canvas / Stage"]
+    Canvas -. 仅回写产物指针 .-> Story
+    Story --> API["API / NestJS + Fastify"]
+    Canvas --> API
+    API --> Precheck["同步输入预检"]
+    Precheck --> Quote["报价、冻结与任务创建"]
+    Quote --> Queue["BullMQ"]
+    Queue --> Worker["Worker / 引擎适配"]
+    Worker --> Review["异步产物复审"]
+    Review --> Export["通过后允许导出 / FFmpeg"]
+    Worker -. 进度事件 .-> API
+    API -. SSE .-> Canvas
+    API --- DB[("PostgreSQL")]
+    Queue --- Redis[("Redis")]
+```
+
+上图为核心业务逻辑示意，不代表所有异常分支或生产部署拓扑。权威契约及区域隔离边界见[架构文档](docs/02-ARCHITECTURE-CN-FIRST.md)与[领域契约](docs/03-DOMAIN-AND-CONTRACTS.md)。
+
 ```text
 React 19 + Vite + @xyflow/react + Zustand + TanStack Query   apps/web
 NestJS + Fastify（模块化单体，API 仅接单与事件流）             apps/api
