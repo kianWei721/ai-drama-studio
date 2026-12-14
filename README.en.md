@@ -60,17 +60,22 @@ S3-compatible BlobStore (OSS/TOS in CN, Cloudflare R2 Global) packages/adapters-
 
 ## Local Development & Verification
 
-Prerequisites: Node.js 22+, Docker (PostgreSQL 16 + Redis 7), and FFmpeg.
+Prerequisites: Node.js `>= 24.12.0`, Docker (PostgreSQL 16 + Redis 7), and FFmpeg.
 
 ```powershell
-# Start local PostgreSQL 16 & Redis 7
-docker compose up -d
+# Start local PostgreSQL 16 & Redis 7 (127.0.0.1:15432 & 127.0.0.1:16379)
+docker compose -f deploy/docker-compose.yml up -d --wait
 
-# Install dependencies and run workspace verification gates
-npm.cmd install
+# Install dependencies, run workspace gates, and run reproducible deploy + restart verification
+npm.cmd ci
 npm.cmd run typecheck
 npm.cmd run build
 npm.cmd run test
+npm.cmd run verify:deploy
+
+# Launch full local demo stack (API + Worker + Web, zero external API calls)
+$env:USE_MOCK_ENGINES = "true"
+npm.cmd run dev:studio
 ```
 
-See [`docs/engineering/03-LOCAL-DEV-AND-DEPLOYMENT.md`](docs/engineering/03-LOCAL-DEV-AND-DEPLOYMENT.md) for environment setup and service startup details.
+See [`docs/engineering/03-LOCAL-DEV-AND-DEPLOYMENT.md`](docs/engineering/03-LOCAL-DEV-AND-DEPLOYMENT.md) and [`docs/engineering/05-CANVAS-BENCHMARK-BASELINE.md`](docs/engineering/05-CANVAS-BENCHMARK-BASELINE.md) for deployment troubleshooting and canvas benchmark baseline.

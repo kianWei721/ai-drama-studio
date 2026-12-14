@@ -58,17 +58,22 @@ S3 协议 BlobStore：CN 用 OSS/TOS，Global 用 Cloudflare R2     packages/ada
 
 ## 本地开发与验证
 
-依赖：Node.js 22+、Docker（PostgreSQL 16 + Redis 7）、FFmpeg。
+依赖：Node.js `>= 24.12.0`、Docker（PostgreSQL 16 + Redis 7）、FFmpeg。
 
 ```powershell
-# 启动本地数据库与 Redis
-docker compose up -d
+# 启动本地数据库与 Redis（默认映射 127.0.0.1:15432 与 127.0.0.1:16379）
+docker compose -f deploy/docker-compose.yml up -d --wait
 
-# 安装依赖并运行全仓门禁
-npm.cmd install
+# 安装依赖、运行全仓门禁与独立部署重启恢复验证
+npm.cmd ci
 npm.cmd run typecheck
 npm.cmd run build
 npm.cmd run test
+npm.cmd run verify:deploy
+
+# 一键启动本地零外网演示环境（API + Worker + Web）
+$env:USE_MOCK_ENGINES = "true"
+npm.cmd run dev:studio
 ```
 
-更多环境配置与启动方式见 [`docs/engineering/03-LOCAL-DEV-AND-DEPLOYMENT.md`](docs/engineering/03-LOCAL-DEV-AND-DEPLOYMENT.md)。
+更多环境配置、故障排查与画布基准见 [`docs/engineering/03-LOCAL-DEV-AND-DEPLOYMENT.md`](docs/engineering/03-LOCAL-DEV-AND-DEPLOYMENT.md) 与 [`docs/engineering/05-CANVAS-BENCHMARK-BASELINE.md`](docs/engineering/05-CANVAS-BENCHMARK-BASELINE.md)。
