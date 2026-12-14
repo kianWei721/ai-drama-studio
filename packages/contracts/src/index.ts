@@ -577,3 +577,5 @@ export const runDiagnosticsSchema = z.strictObject({
   tasks: z.array(runDiagnosticTaskSchema),
 });
 export type RunDiagnostics = z.infer<typeof runDiagnosticsSchema>;
+
+export * from './intake.ts';

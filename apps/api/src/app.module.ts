@@ -7,10 +7,11 @@ import { StageModule } from './modules/stage/stage.module.ts';
 import { ExecutionModule } from './modules/execution/execution.module.ts';
 import { BillingModule } from './modules/billing/billing.module.ts';
 import { HealthModule } from './modules/health/health.module.ts';
+import { IntakeModule } from './modules/intake/intake.module.ts';
 import { RbacGuard, StudioModule } from './studio.module.ts';
 
 @Module({
-  imports: [StudioModule, AuthModule, AssetsModule, PlanModule, StageModule, ExecutionModule, BillingModule, HealthModule],
+  imports: [StudioModule, AuthModule, AssetsModule, PlanModule, IntakeModule, StageModule, ExecutionModule, BillingModule, HealthModule],
   providers: [{ provide: APP_GUARD, useClass: RbacGuard }],
 })
 export class AppModule {}

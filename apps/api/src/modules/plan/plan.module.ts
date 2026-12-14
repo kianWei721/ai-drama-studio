@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpException, Inject, Module, Param, Patch, Post, Req } from '@nestjs/common';
+import { Body, Controller, Get, HttpException, Inject, Injectable, Module, Param, Patch, Post, Req } from '@nestjs/common';
 import type { FastifyRequest } from 'fastify';
 import { and, asc, eq, inArray, notInArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -12,7 +12,7 @@ import {
   TERMINAL_RUN_STATUSES, bindShotCastRequestSchema, canonicalParamsSchema, exportRequestSchema, shotSchema,
   splitStoryRequestSchema, updateShotRequestSchema,
 } from '@ai-drama-studio/contracts';
-import type { Binding, Shot } from '@ai-drama-studio/contracts';
+import type { Binding, EngineRef, Shot, ShotBudget } from '@ai-drama-studio/contracts';
 import {
   composeShotPrompt, computeShotBudget, normalizeShotDurations, projectShotToNodes,
 } from '@ai-drama-studio/domain';
@@ -40,9 +40,125 @@ async function loadProduction(db: Db, scope: RepositoryScope, id: string) {
   return { plan, production, episode: found(first, '剧集'), canvas: found(stage, '画布') };
 }
 
+export interface PreparedStorySplit {
+  budget: ShotBudget;
+  rawShotCount: number;
+  rawDurationsSeconds: number[];
+  normalizedDurationsSeconds: number[];
+  normalizedShots: (Omit<z.infer<typeof splitOutput>['shots'][number], 'durationSeconds'> & { durationMs: number })[];
+}
+
+@Injectable()
+export class StorySplitService {
+  constructor(@Inject(Studio) private readonly studio: Studio) {}
+
+  async prepareSplit(
+    scope: RepositoryScope,
+    input: { storyText: string; targetDurationSeconds: number; engineRef?: EngineRef | undefined },
+    target: { productionId: string; canvasId: string },
+  ): Promise<PreparedStorySplit> {
+    const { ports, blobStore } = this.studio.config;
+    const engineRef = input.engineRef ?? { engineId: SPLIT_ENGINE };
+    const budget = computeShotBudget(input.targetDurationSeconds * 1000);
+    // 当前线协议以整数秒表达分镜，因此将镜数限制在整数秒可行区间。
+    const minSeconds = Math.ceil(budget.minShotDurationMs / 1000);
+    budget.maxShots = Math.min(budget.maxShots, Math.floor(input.targetDurationSeconds / minSeconds));
+    if (!ports.vendorAdapterRegistry.list('text').some(({ engineId }) => engineId === engineRef.engineId)) {
+      apiError(400, 'invalid_engine', '当前区域没有该拆镜引擎');
+    }
+    const work = {
+      scope: { ...scope, productionId: target.productionId, canvasId: target.canvasId },
+      engineRef,
+      idemKey: hashKey({ scope, target, input }),
+      shotBudget: budget,
+      params: { prompt: input.storyText },
+    };
+    const precheck = ports.compliancePipeline.precheckInput(work);
+    if (precheck.status !== 'approved') {
+      apiError(precheck.status === 'unavailable' ? 503 : 422, 'precheck_failed', precheck.reason);
+    }
+    let decoded: ReturnType<typeof splitOutput.safeParse>;
+    try {
+      let output: GeneratedOutput | undefined;
+      if (canonicalParamsSchema.safeParse(work.params).success) {
+        output = await ports.vendorAdapterRegistry.resolve(engineRef, 'text')?.generate(work);
+      } else {
+        // 故事契约容许的长度超过供应商提示词上限时，使用完整原文做确定性拆镜。
+        const info = await blobStore.put(Buffer.from(JSON.stringify({ shots: mockShots(input.storyText, budget) })));
+        output = { storageKey: info.storageKey, mediaType: info.mediaType, mediaKind: 'text' };
+      }
+      if (!output) apiError(503, 'engine_unavailable', '当前区域的拆镜引擎不可用');
+      const review = await ports.compliancePipeline.reviewOutput(work.scope, output);
+      if (review.status !== 'approved') apiError(422, 'review_failed', review.reason);
+      decoded = splitOutput.safeParse(JSON.parse(Buffer.from(await blobStore.get(blobDigest(output.storageKey))).toString('utf8')));
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      apiError(502, 'split_failed', '拆镜引擎未能返回有效结果');
+    }
+    if (!decoded.success || decoded.data.shots.length < budget.minShots || decoded.data.shots.length > budget.maxShots) {
+      apiError(502, 'invalid_shots', '拆镜结果未满足镜数预算或分镜字段契约');
+    }
+    const rawDurationsSeconds = decoded.data.shots.map((s) => s.durationSeconds);
+    const normalizedShots = normalizeShotDurations(decoded.data.shots.map(({ durationSeconds, ...draft }) => ({
+      ...draft, durationMs: durationSeconds,
+    })), input.targetDurationSeconds, { minMs: minSeconds, maxMs: Math.floor(budget.maxShotDurationMs / 1000) });
+    return {
+      budget,
+      rawShotCount: decoded.data.shots.length,
+      rawDurationsSeconds,
+      normalizedDurationsSeconds: normalizedShots.map((s) => s.durationMs),
+      normalizedShots,
+    };
+  }
+
+  async persistSplitToCanvas(
+    db: Db,
+    scope: RepositoryScope,
+    params: {
+      episodeId: string;
+      canvasId: string;
+      aspectRatio: string;
+      prepared: PreparedStorySplit;
+    },
+  ) {
+    const { episodeId, canvasId, prepared } = params;
+    const aspectRatio = canonicalParamsSchema.shape.aspectRatio.safeParse(params.aspectRatio);
+    const plan = new PlanRepository(db, scope);
+    await db.update(episode).set({ targetDurationMs: prepared.budget.targetDurationMs }).where(and(liveScope(episode, scope),
+      eq(episode.id, episodeId)));
+    const shots = (await plan.createShots(episodeId, prepared.normalizedShots.map((entry, position) => ({
+      ...entry, position, durationMs: entry.durationMs * 1000,
+    })))).map(wireShot);
+    const nodes = shots.flatMap((shotItem) => projectShotToNodes(shotItem, [], {
+      keyframe: { engineId: KEYFRAME_ENGINE }, motion: { engineId: MOTION_ENGINE },
+    }));
+    const bindings: Binding[] = shots.flatMap(({ id }) => {
+      const related = nodes.filter(({ sourceShotId }) => sourceShotId === id);
+      const slot = (role: string) => related.find(({ slotRole }) => slotRole === role)!.id;
+      return [
+        { sourceNodeId: slot('script'), targetNodeId: slot('keyframe'), inputSlot: 'story', position: 0 },
+        { sourceNodeId: slot('keyframe'), targetNodeId: slot('motion'), inputSlot: 'image', position: 0 },
+        { sourceNodeId: slot('voice'), targetNodeId: slot('motion'), inputSlot: 'audio', position: 0 },
+      ];
+    });
+    await new StageRepository(db, scope).saveNodesAndBindings(canvasId, nodes.map(({ state: _state, ...nodeItem }) => ({
+      ...nodeItem, params: canonicalParamsSchema.parse({
+        ...nodeItem.params,
+        ...(nodeItem.engineRef && { prompt: nodeItem.text.trim().slice(0, 8000) || undefined }),
+        ...(nodeItem.kind === 'visual' && aspectRatio.data && { aspectRatio: aspectRatio.data }),
+      }),
+    })), bindings);
+    const stored = found(await new StageRepository(db, scope).getCanvas(canvasId), '画布');
+    return { budget: prepared.budget, shots: shots satisfies Shot[], ...wireGraph(stored) };
+  }
+}
+
 @Controller('productions')
 class ProductionController {
-  constructor(@Inject(Studio) private readonly studio: Studio) {}
+  constructor(
+    @Inject(Studio) private readonly studio: Studio,
+    @Inject(StorySplitService) private readonly splitService: StorySplitService,
+  ) {}
 
   @Get()
   async list(@Req() request: FastifyRequest) {
@@ -108,47 +224,8 @@ class ProductionController {
     const input = parse(splitStoryRequestSchema, body);
     const scope = await this.studio.scope(request);
     const result = await loadProduction(this.studio.db, scope, id);
-    const { ports, blobStore } = this.studio.config;
-    const engineRef = input.engineRef ?? { engineId: SPLIT_ENGINE };
-    const budget = computeShotBudget(input.targetDurationSeconds * 1000);
-    // 当前线协议以整数秒表达分镜，因此将镜数限制在整数秒可行区间。
-    const minSeconds = Math.ceil(budget.minShotDurationMs / 1000);
-    budget.maxShots = Math.min(budget.maxShots, Math.floor(input.targetDurationSeconds / minSeconds));
-    if (!ports.vendorAdapterRegistry.list('text').some(({ engineId }) => engineId === engineRef.engineId)) {
-      apiError(400, 'invalid_engine', '当前区域没有该拆镜引擎');
-    }
-    const work = {
-      scope: { ...scope, productionId: id, canvasId: result.canvas.id },
-      engineRef, idemKey: hashKey({ scope, id, input }), shotBudget: budget, params: { prompt: input.storyText },
-    };
-    const precheck = ports.compliancePipeline.precheckInput(work);
-    if (precheck.status !== 'approved') apiError(precheck.status === 'unavailable' ? 503 : 422, 'precheck_failed', precheck.reason);
-    let decoded: ReturnType<typeof splitOutput.safeParse>;
-    try {
-      let output: GeneratedOutput | undefined;
-      if (canonicalParamsSchema.safeParse(work.params).success) {
-        output = await ports.vendorAdapterRegistry.resolve(engineRef, 'text')?.generate(work);
-      } else {
-        // 故事契约容许的长度超过供应商提示词上限时，使用完整原文做确定性拆镜。
-        const info = await blobStore.put(Buffer.from(JSON.stringify({ shots: mockShots(input.storyText, budget) })));
-        output = { storageKey: info.storageKey, mediaType: info.mediaType, mediaKind: 'text' };
-      }
-      if (!output) apiError(503, 'engine_unavailable', '当前区域的拆镜引擎不可用');
-      const review = await ports.compliancePipeline.reviewOutput(work.scope, output);
-      if (review.status !== 'approved') apiError(422, 'review_failed', review.reason);
-      decoded = splitOutput.safeParse(JSON.parse(Buffer.from(await blobStore.get(blobDigest(output.storageKey))).toString('utf8')));
-    } catch (error) {
-      if (error instanceof HttpException) throw error;
-      apiError(502, 'split_failed', '拆镜引擎未能返回有效结果');
-    }
-    if (!decoded.success || decoded.data.shots.length < budget.minShots || decoded.data.shots.length > budget.maxShots) {
-      apiError(502, 'invalid_shots', '拆镜结果未满足镜数预算或分镜字段契约');
-    }
-    const normalized = normalizeShotDurations(decoded.data.shots.map(({ durationSeconds, ...draft }) => ({
-      ...draft, durationMs: durationSeconds,
-    })), input.targetDurationSeconds, { minMs: minSeconds, maxMs: Math.floor(budget.maxShotDurationMs / 1000) });
+    const prepared = await this.splitService.prepareSplit(scope, input, { productionId: id, canvasId: result.canvas.id });
     const canvasId = result.canvas.id;
-    const aspectRatio = canonicalParamsSchema.shape.aspectRatio.safeParse(result.episode.aspectRatio);
     return this.studio.transaction(async (db) => {
       const [locked] = await db.select().from(canvas).where(and(liveScope(canvas, scope), eq(canvas.id, canvasId))).for('update');
       found(locked, '画布');
@@ -179,32 +256,12 @@ class ProductionController {
         }
         await db.update(shot).set({ deletedAt }).where(and(liveScope(shot, scope), inArray(shot.id, previousIds)));
       }
-      await db.update(episode).set({ targetDurationMs: budget.targetDurationMs }).where(and(liveScope(episode, scope),
-        eq(episode.id, result.episode.id)));
-      const shots = (await plan.createShots(result.episode.id, normalized.map((entry, position) => ({
-        ...entry, position, durationMs: entry.durationMs * 1000,
-      })))).map(wireShot);
-      const nodes = shots.flatMap((shot) => projectShotToNodes(shot, [], {
-        keyframe: { engineId: KEYFRAME_ENGINE }, motion: { engineId: MOTION_ENGINE },
-      }));
-      const bindings: Binding[] = shots.flatMap(({ id }) => {
-        const related = nodes.filter(({ sourceShotId }) => sourceShotId === id);
-        const slot = (role: string) => related.find(({ slotRole }) => slotRole === role)!.id;
-        return [
-          { sourceNodeId: slot('script'), targetNodeId: slot('keyframe'), inputSlot: 'story', position: 0 },
-          { sourceNodeId: slot('keyframe'), targetNodeId: slot('motion'), inputSlot: 'image', position: 0 },
-          { sourceNodeId: slot('voice'), targetNodeId: slot('motion'), inputSlot: 'audio', position: 0 },
-        ];
+      return this.splitService.persistSplitToCanvas(db, scope, {
+        episodeId: result.episode.id,
+        canvasId,
+        aspectRatio: result.episode.aspectRatio,
+        prepared,
       });
-      await new StageRepository(db, scope).saveNodesAndBindings(canvasId, nodes.map(({ state: _state, ...node }) => ({
-        ...node, params: canonicalParamsSchema.parse({
-          ...node.params,
-          ...(node.engineRef && { prompt: node.text.trim().slice(0, 8000) || undefined }),
-          ...(node.kind === 'visual' && aspectRatio.data && { aspectRatio: aspectRatio.data }),
-        }),
-      })), bindings);
-      const stored = found(await new StageRepository(db, scope).getCanvas(canvasId), '画布');
-      return { budget, shots: shots satisfies Shot[], ...wireGraph(stored) };
     });
   }
 
@@ -521,5 +578,9 @@ class ShotsController {
   }
 }
 
-@Module({ controllers: [ProductionController, ShotsController] })
+@Module({
+  controllers: [ProductionController, ShotsController],
+  providers: [StorySplitService],
+  exports: [StorySplitService],
+})
 export class PlanModule {}

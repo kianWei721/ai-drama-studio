@@ -15,9 +15,29 @@ export type GenerationRequest = {
 
 export type GeneratedOutput = { storageKey: string; mediaKind: MediaKind; mediaType: string };
 
+export type TextAnalysisRequest = {
+  scope: Pick<ExecutionScope, 'tenantId' | 'region'>;
+  engineRef: EngineRef;
+  templateVersion: string;
+  systemPrompt: string;
+  userPrompt: string;
+};
+
+export type TextAnalysisResult = {
+  rawText: string;
+  engineId: string;
+  latencyMs: number;
+  usage: {
+    promptTokens: number | null;
+    completionTokens: number | null;
+    totalTokens: number | null;
+  };
+};
+
 export interface VendorAdapter {
   readonly capability: EngineCapability;
   generate(request: GenerationRequest): Promise<GeneratedOutput>;
+  analyzeText?(request: TextAnalysisRequest): Promise<TextAnalysisResult>;
 }
 
 export interface VendorAdapterRegistry {
@@ -101,6 +121,14 @@ export function scopedRegistry(
           }
           return adapter.generate(request);
         },
+        ...(adapter.analyzeText ? {
+          async analyzeText(request: TextAnalysisRequest) {
+            if (request.scope.region !== region || request.engineRef.engineId !== engineId) {
+              throw new RegionRoutingError('分析请求与区域路由不匹配');
+            }
+            return adapter.analyzeText!(request);
+          },
+        } : {}),
       };
     },
   };
