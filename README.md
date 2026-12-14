@@ -1,5 +1,8 @@
 # ai-drama-studio
 
+![AI Drama Studio — Storyboard to canvas. Preview to precision render.](docs/branding/banner.svg)
+
+
 中文 | [English](./README.en.md)
 
 **分镜即画布、先预演后精渲的双模 AI 漫剧 / 短片工作台。**
