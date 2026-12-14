@@ -34,7 +34,7 @@ flowchart TB
 | `@ai-drama-studio/domain` | `packages/domain/test/domain.test.ts`<br/>`packages/domain/test/shot-durations.test.ts` | `kind × intent` 矩阵、`detectCycle` 环检测、`computeDirty` / `shouldRecompute`（`pinned` 保护）、Plan→Stage 幂等投影与保产物、`computeShotBudget` 镜数硬预算、`normalizeShotDurations` 0% 误差确定性时长归一化 | 无 |
 | `@ai-drama-studio/adapters-engine` | `packages/adapters-engine/test/registry.test.ts`<br/>`packages/adapters-engine/test/vendors.test.ts` | `scopedRegistry` 区域隔离与 `RegionRoutingError` fail-closed、智谱/火山适配器白名单拼装、精确尺寸映射、错误码与重试退避 | 无（内置桩/Mock） |
 | `@ai-drama-studio/adapters-region` | `packages/adapters-region/test/blob-store.test.ts` | `LocalFsBlobStore` SHA-256 去重、二进制魔数 MIME 识别、路径穿越防护、CN/Global 4 区域端口装配 | 本地临时目录 |
-| `@ai-drama-studio/db` | `packages/db/test/repositories.test.ts` | 并发 `bootstrapSchema` 咨询锁迁移、15 张表约束与 `apply-invariants.sql`、`ledger_append_only` 触发器拦截 UPDATE/DELETE/TRUNCATE、跨租户/跨区复合外键阻断、三层幂等（连点 3 次同 `clientToken`/`idemKey` 仅落 1 条任务与 1 条冻结流水） | **需 Docker PG16 + Redis7**（未配 env 时自动 skip） |
+| `@ai-drama-studio/db` | `packages/db/test/repositories.test.ts` | 并发 `bootstrapSchema` 咨询锁迁移、23 张表约束与 `apply-invariants.sql`、`ledger_append_only` 触发器拦截 UPDATE/DELETE/TRUNCATE、跨租户/跨区复合外键阻断、三层幂等（连点 3 次同 `clientToken`/`idemKey` 仅落 1 条任务与 1 条冻结流水） | **需 Docker PG16 + Redis7**（未配 env 时自动 skip） |
 | `@ai-drama-studio/worker` | `apps/worker/test/exporter.test.ts` | 真实调用本机 `ffmpeg` / `ffprobe` 拼接异构分辨率与缺音轨片段、验证 H.264/AAC/30fps 与时长误差 ≤ 0.05s、校验 GB 45438-2025 元数据（`title=AI生成`、`comment`、`AIGC.ProduceID`）、特殊字符 XML 转义 FCPXML 1.10 与 SRT 字幕、BullMQ 队列端到端消费 | **需本机 `ffmpeg`/`ffprobe`**（可选 Redis） |
 
 ---
@@ -64,9 +64,9 @@ npm.cmd run build
 # 先确保本地 Docker 服务健康
 docker compose -f deploy/docker-compose.yml up -d
 
-# 注入测试连接串（测试脚本会自动新建独立 m1_test_* 库并在结束后清理）
-$env:TEST_DATABASE_URL = "postgres://postgres:postgres@127.0.0.1:5432/postgres"
-$env:TEST_REDIS_URL = "redis://127.0.0.1:6379"
+# 注入测试连接串（匹配 deploy/docker-compose.yml 默认端口 15432/16379；测试脚本会自动新建独立 m1_test_* 库并在结束后清理）
+$env:TEST_DATABASE_URL = "postgresql://postgres:postgres@127.0.0.1:15432/postgres"
+$env:TEST_REDIS_URL = "redis://127.0.0.1:16379"
 npm.cmd run test -w @ai-drama-studio/db
 ```
 

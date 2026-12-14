@@ -54,7 +54,7 @@ S3-compatible BlobStore (OSS/TOS in CN, Cloudflare R2 Global) packages/adapters-
 
 - **M1 (End-to-End Closed Loop)**: Completed — Story split, node projection, transparent quote, 3-layer idempotent billing, SSE progress, and MP4/FCPXML/SRT export.
 - **M2 (Assets & Animatic)**: Completed — Character Bible & Variants, reference image uploads, Looks/Places/Props, director presets, inline shot editing with `pinned` protection, Ken Burns Animatic export, and worker terminal-failure refund safety net (18 tenant+region isolated tables, 49 passing integration & E2E tests).
-- **M3 (Precision Render Beta)**: In progress — Batch scheduling & cancel-with-refund, multi-tenant auth & RBAC, live balance/ledger drawer, 9:16 portrait export, and artifact revision history.
+- **M3 (Precision Render Beta)**: Implemented & verified — Batch scheduling & cancel-with-refund, cookie auth & 3-role RBAC (`owner`/`editor`/`reviewer`), live balance/ledger drawer, 9:16 portrait export, `rev` artifact history, and `shot_cast` persistence (23 tenant+region isolated tables).
 
 ---
 

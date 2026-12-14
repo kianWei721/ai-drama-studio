@@ -1,115 +1,102 @@
-# AGENTS.md · 研发与 AI Agent 工作规范
+# ai-drama-studio · 仓库工作规范
 
-本文件约束所有在本仓库工作的工程师与 AI Agent。开始任何任务前，先读本文件，再读 `docs/03`（命名权威）与 `docs/02`（架构边界）。
+## 1. 适用范围与文档优先级
 
----
+本文件随项目版本生效，不依赖个人目录或特定客户端。跨工作树执行时确认目标基线和适用规则，涉及本次工作的规则差异须先核实。草案与排期不自动授权开发。
 
-## 1. 仓库定位与权威顺序
+先按 §2 定位任务，依次查 `docs/03`、`docs/02` 的相关章节。文档冲突按以下顺序裁决，完整路径见 §6。
 
-- 本仓库是 **ai-drama-studio** 的产品与工程单一事实源：文档先行，代码随后。
-- 文档权威顺序：
-  1. `docs/03-DOMAIN-AND-CONTRACTS.md` —— 命名、实体、契约（冲突时最高优先）
-  2. `docs/02-ARCHITECTURE-CN-FIRST.md` —— 架构边界、ADR、区域端口
-  3. `docs/04-MVP-ROADMAP-AND-COMPLIANCE.md` —— 范围、里程碑、验收、合规
-  4. `docs/01-PRODUCT-CHARTER.md` —— 产品定位、卖点、商业与成本框架
-  5. `README.md` —— 导航与简介
-- 任何实现与文档冲突：先修订文档并评审，再改代码；禁止“代码即事实”的倒挂。
+`docs/03` 契约与命名 → `docs/02` 架构与 ADR → `docs/04` 范围、验收与合规 → `docs/01` 产品与商业 → `README.md` 导航。
 
-## 2. 目录导航（目标形态）
+契约与实现不符时标明差异。设计以已评审文档为准，现状以代码和实测为准。修订规范须先改文档并评审，再改代码。字段或枚举查无定义时先问，勿自创。
 
-```text
-apps/
-  web/                 React 19 + Vite + @xyflow/react + Zustand + TanStack Query
-  api/                 NestJS + Fastify（模块化单体）
-  worker/              BullMQ + FFmpeg CLI（独立进程）
-packages/
-  contracts/           API DTO、SSE 事件、区域端口、CanonicalParams Schema（Zod）
-  domain/              纯领域逻辑，无框架依赖
-  adapters-engine/     供应商适配器与能力注册表
-  adapters-region/     4 个区域端口的 CN / Global 实现
-  db/                  Drizzle schema、迁移、仓储
-docs/                  01~04 权威文档
-```
+## 2. 按改动选择入口
 
-当前仓库已落地 `docs/01~04`、`apps/`、`packages/` 与 `deploy/profiles/` 工程骨架；新增模块须先对齐 `docs/03` 契约并通过 `npm.cmd run typecheck` / `npm.cmd run test` / `npm.cmd run build`。
+| 任务 | 先核对 | 实现位置 |
+|---|---|---|
+| 契约与表结构 | `docs/03` §3.1–3.4、3.11–3.12 | `packages/contracts` 共享 Zod 契约，`packages/db` 管迁移与仓储 |
+| 分镜、画布、参数 | `docs/03` §3.5–3.7、`docs/02` §2.5 | `apps/web` 展示，`packages/domain` 无框架和 I/O |
+| 执行、计费与合规 | `docs/03` §3.8–3.11、`docs/02` §2.3、2.6 | `apps/api` 接单，`apps/worker` 执行，`packages/adapters-engine` 和 `packages/adapters-region` 负责适配 |
 
-## 3. 命名铁律（违反即打回）
+命名或契约变更先更新 `docs/03`，评审后全仓核对引用并附契约测试。枚举只可评审后追加，重命名须迁移并升版。表结构变更同步[数据库规范](docs/engineering/01-DATABASE-SCHEMA-AND-INVARIANTS.md)，区域端口变更同步 `docs/02` ADR。范围变更先修订 `docs/04`。
 
-- 版本字段只叫 `rev`（API 字段与 DB 列同名）；禁止任何带 `current-` / `content-` 前缀的变体。
-- 过期状态只叫 `dirty`；任何旧名、竞品名写法一律禁用。
-- 依赖关系唯一事实源是 `binding`；`edge` 只是派生视图，**禁止落库、禁止写入**。
-- ID：业务实体 ULID（26 字符）；内容寻址 SHA-256；供应商任务号原样透传。
-- 金额：用户侧 `points` 只允许整数；币种 `currency` 用 ISO-4217；内部成本 `cost_micros` 为 BIGINT；禁止浮点计费。
-- 命名风格：API `camelCase` / DB `snake_case` / 枚举 `lower_snake_case` / TS 类型 `PascalCase`，禁止跨层混用。
-- 字段语义固定：`kind`（渲染维度）、`intent`（执行维度）、`engineRef`（引擎引用）、`mediaKind`（媒体类型），不得互相替代。
-- `kind` 枚举 8 种，但 Phase 1 画布只实现 `visual` / `prose` / `sound` / `frame` 四种渲染器；`script` 落 Story Studio 分镜表，`cut` 落独立导出页。
-- 参数表单只用受限 `CanonicalParams`（8~10 个标准控件）+ `CanonicalParamForm`；禁止逐引擎写死表单，禁止引入重型通用表单库。
-- 枚举取值只允许 `docs/03` 定义的全集，禁止自创；新增需契约评审。
+## 3. 保持领域语义
 
-## 4. 洁净室红线
+- API 用 `camelCase`，数据库用 `snake_case`，枚举用 `lower_snake_case`，TS 类型用 `PascalCase`。业务 ID 用 26 位 ULID，内容寻址用 SHA-256，供应商任务号原样透传。
+- 节点产物版本只用 `rev`，过期只用 `dirty`，锁定用 `pinned`。依赖只写 `binding`，`edge` 仅派生，禁止写入或落库。
+- 区分渲染 `kind`、执行 `intent`、引擎引用 `engineRef` 和媒体类型 `mediaKind`。保留 8 种 `kind`，Phase 1 画布只渲染 `visual`、`prose`、`sound`、`frame`。`script` 归分镜表，`cut` 归导出页。
+- 参数仅用受限 `CanonicalParams` 和共用 `CanonicalParamForm`，控件见 `docs/03` §3.6。禁止逐引擎复制表单或引入重型表单库。
 
-- 禁止把任何外部预研材料、竞品提示词原文、竞品字段名、样本数据或外部路径写入本仓库的文档、代码、测试、注释与提交信息。
-- 禁止提交真实 API Key、令牌、数据库口令；`.env` 不入库。
-- 文档与代码中禁止出现内部主机地址、真实 IP、真实凭证。
-- 提示词模板、参数 Schema、审核规则、角色圣经结构必须在本仓库内自主设计与评审。
-- 引用外部资料只能以“自主工程决策”的形式表述，不得携带原文与出处路径。
+## 4. 架构与执行边界
 
-## 5. 架构边界速查
+- 读写租户数据时校验租户、区域和资源归属。隔离条件不能替代鉴权，业务层不得根据区域切换实现。
+- CN 与 Global 的数据库、缓存、存储、账号完全隔离。区域差异只经 `VendorAdapterRegistry`、`CompliancePipeline`、`ContentLabeler`、`PaymentProvider`。业务层不读区域配置、不按区域分支。CN 缺能力即报错，禁止跨区降级。
+- Plan 单向投影到 Stage，保留历史产物。反向只许回写 `shot.outputs` 的 `keyframeNodeId`、`videoNodeId`、`audioNodeId`。
+- 按 `docs/03` §3.10.1 在提交前同步预检，拒绝则不创建任务。生成、转码等长任务只走 BullMQ 与 Worker，进度走 SSE。产物异步自动复审，通过后方可导出，CN 导出需显式和隐式标识。Phase 1 不建人工复审后台。
+- 报价后在同一事务内冻结并创建任务，再结算或退款。请求、执行、账本分别用 `clientToken`、`node_task.idem_key`、`ledger_entry.idem_key` 防重。`points` 只用整数，`currency` 按 ISO-4217，内部 `cost_micros` 用 BIGINT 且不对外公开。禁用浮点计费。
 
-- 双区 Cell：CN Cell（Phase 1）与 Global Cell（Phase 2）Shared-Nothing，数据库/缓存/对象存储/账号完全隔离。
-- 区域差异只允许收敛到 4 个端口：`VendorAdapterRegistry`、`CompliancePipeline`、`ContentLabeler`、`PaymentProvider`；业务层禁止 `if (region)` 分支。
-- 路由 fail-closed：CN 缺引擎时报错，严禁降级到海外模型或海外服务。
-- Plan→Stage 单向投影：Stage→Plan 只允许回写 `shot.outputs` 白名单指针（`keyframeNodeId` / `videoNodeId` / `audioNodeId`）。
-- 长任务只走 BullMQ + Worker；API 不做同步生成。进度用 SSE。
-- 计费三阶段：报价 → 冻结 → 结算/退款；三层幂等（`clientToken` / `node_task.idem_key` / 账本 `idem_key`）。
-- 合规：Phase 1 同步输入预检 + 异步输出自动复审 + 合规标识；不建自建人工复审后台。
+## 5. 洁净室与提交规范
 
-## 6. 本地验证命令
+- 文档、代码、注释、测试与提交信息不得包含外部预研材料、竞品提示词或字段名、外部样本与路径、内部主机地址、真实 IP 或凭据。`.env` 不入库。外部参考只保留自主工程决策。提示词模板、参数 Schema、审核规则和角色圣经结构在仓内自主设计并评审。
+- 只改授权文件，扩大范围须先确认。保护他人改动与并行工作区。新增或升级依赖须任务明确要求且通过评审。
+- 按 Conventional Commits 分开提交 `docs`、`feat`、`fix`、`refactor`、`test`、`chore`。禁止 `git reset --hard` 等破坏性操作。未经明确授权不得推送。
 
-当前文档基线下，在仓库根执行：
+## 6. 本地验证与合并条件
+
+### 6.1 确认验证对象
+
+在目标工作树内用 PowerShell 定位仓库根。不要照抄工程文档中的固定主仓路径。先核对下列输出，若与任务不符，停止在该目录执行。存在未提交改动时记录实际差异范围，不能只用 HEAD 代表验证对象。
 
 ```powershell
-# 1) 六份文档存在
-Get-ChildItem README.md, AGENTS.md, docs\01-PRODUCT-CHARTER.md, `
-  docs\02-ARCHITECTURE-CN-FIRST.md, docs\03-DOMAIN-AND-CONTRACTS.md, `
-  docs\04-MVP-ROADMAP-AND-COMPLIANCE.md
-
-# 2) UTF-8 有效性（Node.js）
-node -e "const fs=require('fs');const files=['README.md','AGENTS.md','docs/01-PRODUCT-CHARTER.md','docs/02-ARCHITECTURE-CN-FIRST.md','docs/03-DOMAIN-AND-CONTRACTS.md','docs/04-MVP-ROADMAP-AND-COMPLIANCE.md'];for(const f of files){const b=fs.readFileSync(f);const s=new TextDecoder('utf-8',{fatal:true}).decode(b);if(s.includes('\uFFFD'))throw new Error(f+' 存在替换字符');console.log('OK',f);}"
-
-# 3) 禁用词扫描（模式串见 docs/03 §3.2；只允许该节“禁止使用”规则句命中）
-Select-String -Path README.md, AGENTS.md, docs\*.md `
-  -Pattern 'is[_]?Stale','current[_]?[Rr]ev','content[_]?[Rr]ev'
-
-# 4) 严格检查：除 docs/03 命名规范外，其余文档 0 命中
-Select-String -Path README.md, AGENTS.md, docs\01-PRODUCT-CHARTER.md, `
-  docs\02-ARCHITECTURE-CN-FIRST.md, docs\04-MVP-ROADMAP-AND-COMPLIANCE.md `
-  -Pattern 'is[_]?Stale','current[_]?[Rr]ev','content[_]?[Rr]ev'
+$root = git rev-parse --show-toplevel
+if ($LASTEXITCODE -ne 0 -or -not $root) { throw "无法定位目标工作树" }
+Set-Location -LiteralPath $root -ErrorAction Stop
+Get-Location
+git status --short --branch
+if ($LASTEXITCODE -ne 0) { throw "无法获取工作树状态" }
+git rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw "无法获取基线提交" }
 ```
 
-代码落地后（以根 `package.json` 实际脚本为准，禁止杜撰不存在的命令）：
+### 6.2 文档及差异检查
 
-```bash
-npm install
-npm run lint
-npm run test
-npm run build
+文档变更核对引用并运行下列检查。禁用词按 `docs/03` §3.2 逐项核对，以下扫描覆盖版本和过期状态的常见错误写法，仅该节规则说明可命中。
+
+```powershell
+Get-Item README.md, AGENTS.md, docs/01-PRODUCT-CHARTER.md, `
+  docs/02-ARCHITECTURE-CN-FIRST.md, docs/03-DOMAIN-AND-CONTRACTS.md, `
+  docs/04-MVP-ROADMAP-AND-COMPLIANCE.md -ErrorAction Stop
+$docs = @(Get-ChildItem -File *.md) + @(Get-ChildItem docs -Recurse -File -Filter *.md)
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+foreach ($file in $docs) {
+  try { $s = $utf8.GetString([IO.File]::ReadAllBytes($file.FullName)) } catch { throw $file.FullName }
+  if ($s.Contains([char]0xFFFD)) { throw $file.FullName }
+}
+Select-String -LiteralPath $docs.FullName -Encoding UTF8 -Pattern 'is_?stale|(?:current|content)_?rev'
+git diff --check
+if ($LASTEXITCODE -ne 0) { throw "工作区差异检查失败" }
+git diff --cached --check
+if ($LASTEXITCODE -ne 0) { throw "暂存区差异检查失败" }
 ```
 
-## 7. 变更与提交规范
+### 6.3 代码与提交前检查
 
-- 一次提交只做一类事：`docs:` 与 `feat:` / `fix:` 分开。
-- Conventional Commits：`feat` / `fix` / `docs` / `refactor` / `test` / `chore`。
-- 命名或契约变更：先改 `docs/03`，再全仓检索替换，并附契约测试。
-- 架构端口变更：先改 `docs/03` 端口契约与 `docs/02` ADR。
-- 范围变更：先改 `docs/04`。
-- 禁止 `git push` 除非任务明确授权；禁止 `git reset --hard` 等破坏性操作。
-- 不修改与本任务无关的并行 worker 目录；不触碰 `apps/**`、`packages/**` 中的他人改动。
+代码变更先做针对性验证。新增模块及每次提交前按[测试与合并规范](docs/engineering/04-TESTING-AND-CI-GATES.md) §3.1 在目标工作树根逐项执行以下命令并记录退出码。测试前确认数据库和 Redis 的实际连接目标及默认值均指向已隔离的测试环境。无法确认时暂停相关测试，标明缺失条件，继续其他安全检查。未通过必跑项不得宣称达到提交条件。
 
-## 8. 给 AI Agent 的特别约定
+```powershell
+npm.cmd run typecheck
+$typecheckExit = $LASTEXITCODE
+npm.cmd run test
+$testExit = $LASTEXITCODE
+npm.cmd run build
+$buildExit = $LASTEXITCODE
+if ($typecheckExit -ne 0 -or $testExit -ne 0 -or $buildExit -ne 0) {
+  throw "提交前检查失败，typecheck=$typecheckExit test=$testExit build=$buildExit"
+}
+```
 
-- 命名不确定时禁止猜测：查 `docs/03`，仍无答案则提问，不得自创字段。
-- 只改任务允许的文件；超出范围先说明并等待确认。
-- 汇报必须基于真实命令输出；禁止编造测试结果、扫描结果或提交 SHA。
-- 不引入新依赖、不升级依赖版本，除非任务明确要求且完成评审。
-- 不在文档中写入任何密钥、内部地址或外部预研材料内容。
+### 6.4 合并与交付
+
+- 依测试与合并规范 §4 核对全部合并条件，发布前另查 §5。根脚本成功不能代替 CI、架构检查或真实集成证明。未取得流水线结果时标明未核实。
+- 契约、DDL、权限、租户、计费幂等、FFmpeg 或外部调用变更须独立审查，合并前解决全部 P0/P1。符合要求且覆盖最终变更的同一次独立审查可满足多处要求。自检、只读纪律检查和任务完成通知不能代替审查结论。
+- 依据实际输出报告验证对象、命令、退出码、覆盖范围、失败、跳过与未验证原因。区分模拟、处理函数直调、真实队列、数据库及外部服务调用。未配置测试脚本的模块不得记为已测。提交号须经 Git 核实。

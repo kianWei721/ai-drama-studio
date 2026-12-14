@@ -12,7 +12,7 @@
 
 ## 1. 核心数据建模原则
 
-1. **多租户与区域复合强隔离（Shared-Nothing + 复合外键）**：除根表 `tenant` 外，全部 17 张业务表均携带 `(tenant_id, region)` 作用域列与软删除时间戳（`created_at`、`updated_at`、`deleted_at`，均为 `timestamptz`），所有外键均采用 `(tenant_id, region, ...)` 复合外键，从数据库引擎层彻底杜绝跨租户、跨区域脏引用。
+1. **多租户与区域复合强隔离（Shared-Nothing + 复合外键）**：除根表 `tenant` 与按区域隔离的 `app_user` 外，全部租户级业务表均携带 `(tenant_id, region)` 作用域列与时间戳（`created_at`、`updated_at`、`deleted_at`，均为 `timestamptz`），所有租户内关系均采用 `(tenant_id, region, ...)` 复合外键，从数据库引擎层彻底杜绝跨租户、跨区域脏引用。
 2. **依赖唯一事实源**：画布连线只存输入绑定表 `node_binding`，**严禁建立任何 `edge` 持久化表**。
 3. **版本与状态命名铁律**：节点版本号在 `node_state` 与 `artifact` 中列名一律为 `rev`（`bigint`）；过期标记一律为 `dirty`（`boolean`）；锁定标记一律为 `pinned`（`boolean`）。
 4. **金额全整数防浮点**：`ledger.points` 与 `ledger.settled_points` 为 `bigint` 整数算力点；`ledger.cost_micros` 为 `bigint` 微元（本币 10⁻⁶）；范围全部受限于 JS 安全整数上限 `9007199254740991`。
@@ -20,7 +20,7 @@
 
 ---
 
-## 2. 实体关系图（ER Diagram · 18 张核心表）
+## 2. 实体关系图（ER Diagram · 核心创作与执行 18 表；另含 M3 账号/选角 5 表共 23 表）
 
 ```mermaid
 erDiagram
@@ -51,7 +51,7 @@ erDiagram
 
 ---
 
-## 3. PostgreSQL 枚举定义（11 个）
+## 3. PostgreSQL 枚举定义（12 个）
 
 与 `packages/contracts/src/index.ts` 与 `migrations/0000_m1_initial.sql` 逐字对齐：
 
@@ -72,11 +72,11 @@ erDiagram
 
 ---
 
-## 4. 18 张核心表结构与约束明细
+## 4. 23 张业务表结构与约束明细
 
-> 通用列说明：除 `tenant` 外，每张业务表均包含 `tenant_id text NOT NULL`、`region region_code NOT NULL`、`created_at timestamptz NOT NULL DEFAULT now()`、`updated_at timestamptz NOT NULL DEFAULT now()`、`deleted_at timestamptz`。下文聚焦各表专属列与不变量。
+> 通用列说明：除 `tenant` 与 `app_user` 外，每张租户级业务表均包含 `tenant_id text NOT NULL`、`region region_code NOT NULL`、`created_at timestamptz NOT NULL DEFAULT now()`、`updated_at timestamptz NOT NULL DEFAULT now()`、`deleted_at timestamptz`。下文聚焦各表专属列与不变量。
 
-### 4.1 租户与计划层（Plan · 9 张表）
+### 4.1 租户、账号与计划层（Plan & Auth · 14 张表）
 
 | # | 表名 | 主键 / 复合唯一键 | 核心业务列 | 关键外键、检查约束与部分唯一索引 |
 |---|---|---|---|---|
@@ -154,7 +154,7 @@ erDiagram
 
 ## 6. M2~M4 规划扩展表与保留策略
 
-随 Phase 1 后续里程碑推进，在保持现有 15 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
+随 Phase 1 后续里程碑推进，在保持现有 23 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
 
 | 规划表 | 引入里程碑 | 核心职责 | 保留与分区策略 |
 |---|---|---|---|

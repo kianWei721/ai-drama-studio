@@ -52,7 +52,7 @@ docker compose -f deploy/docker-compose.yml ps
 - **手动核对 / 回滚不变量**（仅限本地排障）：
 
 ```powershell
-# 查看已建 15 张表
+# 查看已建 23 张表
 docker compose -f deploy/docker-compose.yml exec postgres psql -U postgres -d ai_drama_studio -c "\dt"
 
 # 如需单独回滚附加触发器与循环外键

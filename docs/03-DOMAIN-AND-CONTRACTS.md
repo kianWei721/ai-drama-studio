@@ -493,13 +493,13 @@ interface CanonicalError {
 |---|---|
 | 身份与会话 | `POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me` |
 | 项目 / 集 / 镜 | `GET/POST /api/productions`、`GET /api/productions/{id}`、`POST /api/productions/{id}/split`、`PATCH /api/shots/{shotId}`、`POST /api/shots/{shotId}/primary` |
-| 资产库与参考图上传 | `GET /api/director-presets`、`POST /api/blobs/upload`、`GET /api/productions/{id}/assets`、`POST /api/productions/{id}/{characters,looks,places,props}`、`PATCH /api/characters/{id}`、`DELETE /api/characters/{id}`（默认绑定中返回 `409 asset_in_use`，`?force=true` 强制解除绑定并置脏受影响节点）、`POST /api/characters/{id}/variants` |
+| 资产库与参考图上传 | `GET /api/director-presets`、`POST /api/blobs/upload`、`GET /api/productions/{id}/assets`、`POST /api/productions/{id}/{characters,looks,places,props}`、`PATCH /api/characters/{id}`、`DELETE /api/characters/{id}`（仅 `owner`；默认绑定中返回 `409 asset_in_use`，`?force=true` 强制解除绑定，对未锁定节点同步移除已删角色参考图并重拼受管提示词，已锁定节点仅置脏不改参）、`POST /api/characters/{id}/variants` |
 | 镜头绑定角色与预设 | `POST /api/shots/{shotId}/cast`（持久化 `shot_cast` 与 `shot_cast_item`，注入 `referenceArtifactIds` 与四段提示词） |
 | 画布 / 节点 / 历史版本 | `PATCH /api/nodes/{nodeId}/params`、`GET /api/nodes/{nodeId}/artifacts?canvasId=...`、`GET /api/blobs/{digest}` |
-| 报价与执行 | `POST /api/runs/estimate`（返回 `quoteDigest`）、`POST /api/runs`（必校验 `quoteDigest`）、`POST /api/runs/{runId}/cancel`（仅取消排队任务并幂等退款）、`GET /api/runs/{runId}/events`（SSE） |
-| 余额与账本 | `GET /api/billing/balance`、`GET /api/billing/ledger`（仅返回 `points` / `settledPoints`，严格裁剪 `cost_micros`）、`POST /api/billing/dev-topup`（仅 `local` 注册） |
-| 导出 | `POST /api/productions/{id}/export`（按 `episode.aspect_ratio` 动态画幅导出）、`GET /api/exports/{exportId}` |
-| 引擎与健康 | `GET /api/health`、`GET /api/engines` |
+| 报价与执行 | `POST /api/runs/estimate`（返回 `quoteDigest`、点数与币种，严格裁剪 `costMicros` / `totalCostMicros`）、`POST /api/runs`（必校验 `quoteDigest`）、`POST /api/runs/{runId}/cancel`（仅取消排队任务并幂等退款）、`GET /api/runs/{runId}/events`（SSE） |
+| 余额与账本 | `GET /api/billing/balance`、`GET /api/billing/ledger`（仅返回 `points` / `settledPoints`，严格裁剪 `cost_micros`）、`POST /api/billing/dev-topup`（仅 `local` 且仅 `owner`） |
+| 导出 | `POST /api/productions/{id}/export`（按 `episode.aspect_ratio` 动态画幅导出；SRT 仅输出镜头对白 `dialogue`，不以镜头标题覆盖）、`GET /api/exports/{exportId}` |
+| 引擎与健康 | `GET /api/health`、`GET /api/engines`（公开能力视图仅返回点数与币种，严格裁剪 `costMicros`） |
 
 ### 3.11.3 领域事件
 
@@ -553,6 +553,8 @@ type DirectorPresetId =
 ### M3 内测约束
 
 - 非本地模式只接受有效会话，注册邮箱必须在 `BETA_EMAILS` 逗号分隔名单内，缺省关闭注册。新租户赠送 `REGISTRATION_BONUS_POINTS` 点，默认 500。浏览器使用同源 Cookie，脚本无 Origin 且未声明 Web 客户端时可获取 Bearer 令牌。
+- 三角色权限边界：`owner` 拥有全部读写及删除角色、本地测试充值等管理权限；`editor` 拥有创作读写、生成、取消与导出权限，无权调用 `DELETE /api/characters/{id}` 与 `POST /api/billing/dev-topup`；`reviewer` 仅允许只读查询与 `POST /api/runs/estimate`，禁止任何资源写入与扣费生成。
+- 公开接口（`GET /api/engines`、`POST /api/runs/estimate`、`GET /api/billing/ledger`）统一裁剪内部供应商成本字段 `costMicros` / `totalCostMicros`，仅向客户端暴露整数算力点与币种。
 - 每个租户同时运行一批。报价摘要绑定画布、排序后的节点、参数、上下游版本与价格。新请求缺摘要返回 400，报价变化返回 409。活动批次相同范围、版本的重复提交复用当前执行，失败或取消后用新令牌重试。`runScopeDigest` 包含排序后的范围与本次请求令牌。
 - 取消只处理排队任务，运行中任务照常结算。同批上游失败导致下游 `skipped` 并退款。手动运行 Worker 的 `reconcile` 命令可处理超过十分钟且作业缺失或终止的孤儿批次，未完成的在途任务需人工核验。
 - 作品详情返回 `casts`、`artifacts` 与 `activeRun`。镜头绑定的 `promptDigest` 由首帧和视频提示词各自 SHA-256 的前 32 个十六进制字符拼接，用于分别保护手改内容。主产物接口允许传入 `artifactId: null` 恢复跟随最新，保留节点版本。

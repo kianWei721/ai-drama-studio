@@ -52,7 +52,7 @@ S3 协议 BlobStore：CN 用 OSS/TOS，Global 用 Cloudflare R2     packages/ada
 
 ## 当前进展
 
-已完成 **M1（全链路闭环）** 与 **M2（角色圣经、导演预设、镜头内联编辑、Ken Burns Animatic 导出与 Worker 终态退款兜底）**，18 张租户+区域隔离表与全链路端到端测试（PostgreSQL 16 + Redis 7 + FFmpeg）已通过验证，正在推进 **M3（批量调度与取消、账号权限、算力余额与 9:16 竖屏动态画幅导出）**。
+已完成 **M1（全链路闭环）**、**M2（角色圣经、导演预设、镜头内联编辑、Ken Burns Animatic 导出与 Worker 终态退款兜底）** 与 **M3（批量调度与取消退款、账号三角色鉴权、算力余额流水、9:16 竖屏动态画幅导出、`rev` 历史版本与 `shot_cast` 持久化）**，23 张租户+区域隔离表与全链路端到端测试（PostgreSQL 16 + Redis 7 + FFmpeg）已通过验证，正在收口基础加固并推进 **M4 / 下一阶段扩展**。
 
 ---
 
