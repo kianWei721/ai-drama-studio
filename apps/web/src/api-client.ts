@@ -1,8 +1,12 @@
-import { publicEngineCapabilitySchema, runEstimateSchema, runProgressEventSchema } from '@ai-drama-studio/contracts';
+import {
+  productionRunsResponseSchema, publicEngineCapabilitySchema, runDiagnosticsSchema,
+  runEstimateSchema, runProgressEventSchema,
+} from '@ai-drama-studio/contracts';
 import type {
   AspectRatio, Binding, CanonicalParams, CreateRunRequest, DirectorPresetId, EngineRef,
-  ExportJob, ExportRequest, MediaKind, PublicEngineCapability, RegionCode, RunEstimate,
-  RunProgressEvent, RunStatus, Shot, ShotAngle, ShotBudget, ShotSize, SplitStoryRequest, TaskStatus,
+  ExportJob, ExportRequest, MediaKind, ProductionRunsResponse, PublicEngineCapability, RegionCode,
+  RunDiagnostics, RunEstimate, RunProgressEvent, RunStatus, Shot, ShotAngle, ShotBudget, ShotSize,
+  SplitStoryRequest, TaskStatus,
 } from '@ai-drama-studio/contracts';
 import type { CanvasNode } from '@ai-drama-studio/domain';
 import { reconnectDelayMs } from './run-progress.ts';
@@ -504,6 +508,27 @@ export function updateShot(shotId: string, body: UpdateShotInput): Promise<Updat
     method: 'PATCH',
     body,
   });
+}
+
+export async function listProductionRuns(
+  productionId: string,
+  options: { status?: RunStatus; limit?: number } = {},
+): Promise<ProductionRunsResponse> {
+  const params = new URLSearchParams();
+  if (options.status) params.set('status', options.status);
+  if (options.limit !== undefined) params.set('limit', String(options.limit));
+  const query = params.size ? `?${params.toString()}` : '';
+  const response = await request<unknown>(`/productions/${encodeURIComponent(productionId)}/runs${query}`);
+  const result = productionRunsResponseSchema.safeParse(response);
+  if (!result.success) throw new ApiError('后端任务列表不符合契约', 'invalid_response');
+  return result.data;
+}
+
+export async function getRunDiagnostics(runId: string): Promise<RunDiagnostics> {
+  const response = await request<unknown>(`/runs/${encodeURIComponent(runId)}/diagnostics`);
+  const result = runDiagnosticsSchema.safeParse(response);
+  if (!result.success) throw new ApiError('后端诊断记录不符合契约', 'invalid_response');
+  return result.data;
 }
 
 export function bindShotCast(shotId: string, body: BindShotCastInput): Promise<BindShotCastResponse> {

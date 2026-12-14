@@ -283,6 +283,7 @@ type StudioState = {
   triggerExport(mode: ExportMode): Promise<void>;
   refreshProduction(options?: { force?: boolean }): Promise<void>;
   applyCancelResult(runId: string, status: RunStatus): void;
+  resumeRunTracking(runId: string, scopeNodeIds: string[], status: RunStatus): void;
   setAssetDrawerOpen(open: boolean): void;
   loadProductionAssets(productionId?: string): Promise<void>;
   uploadReferenceFile(file: File): Promise<{ artifactId: string; url: string } | null>;
@@ -1093,6 +1094,23 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         ...(!isRunInFlight(next) && state.errorBanner?.includes('生成进度') ? { errorBanner: null } : {}),
       }));
       void get().refreshProduction({ force: true });
+    },
+
+    resumeRunTracking: (runId, scopeNodeIds, status) => {
+      if (get().connection !== 'online') return;
+      sseClose?.();
+      sseClose = null;
+      sseWatchedRunId = null;
+      sseTaskMarks = new Map();
+      sseOuterRetries = 0;
+      const nextRun: ActiveRun = { runId, scopeNodeIds, status, demo: false };
+      set({ activeRun: nextRun, errorBanner: null });
+      if (isRunInFlight(nextRun)) {
+        watchRun(runId);
+        showToast('已恢复旧请求进度监听（未发起新扣费）', 'info');
+      } else {
+        void get().refreshProduction({ force: true });
+      }
     },
 
     setAssetDrawerOpen: (open) => {

@@ -4,6 +4,7 @@ import type { RunStatus } from '@ai-drama-studio/contracts';
 import { ApiError, blobUrl, request, setShotPrimary } from './api-client.ts';
 import type { ProductionSummary } from './api-client.ts';
 import { isRunInFlight, isWorkspaceReadOnly, useStudioStore } from './studio-store.ts';
+import { TaskPanel } from './task-panel.tsx';
 
 type Session = {
   authenticated: boolean;
@@ -31,7 +32,7 @@ export function WorkspaceControls() {
   const [session, setSession] = useState<Session>();
   const [ledger, setLedger] = useState<Ledger>();
   const [projects, setProjects] = useState<ProductionSummary[]>([]);
-  const [panel, setPanel] = useState<'login' | 'register' | 'ledger' | null>(null);
+  const [panel, setPanel] = useState<'login' | 'register' | 'ledger' | 'tasks' | null>(null);
   const [pending, setPending] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const running = isRunInFlight(active);
@@ -111,6 +112,7 @@ export function WorkspaceControls() {
         <option disabled value="">历史作品</option>
         {projects.map(p => <option key={p.id} value={p.id}>{p.title}</option>)}
       </select>
+      {productionId && <button onClick={() => setPanel('tasks')}>任务与诊断</button>}
       {ledger && <button onClick={() => { setPanel('ledger'); setRefresh(v => v + 1); }}>
         {ledger.balance} 点 · 冻结 {ledger.frozen}</button>}
       {session?.authenticated
@@ -123,7 +125,8 @@ export function WorkspaceControls() {
       <button disabled={pending || isWorkspaceReadOnly(connection, session?.role ?? null)}
         onClick={() => void perform('/runs/' + active.runId + '/cancel', {})}>取消排队任务</button>
     </div>}
-    {panel && <div className="account-overlay">
+    {panel === 'tasks' && <TaskPanel onClose={() => setPanel(null)} />}
+    {panel && panel !== 'tasks' && <div className="account-overlay">
       <section role="dialog" aria-modal="true" className="account-panel">
         <button className="ghost close-panel" onClick={() => setPanel(null)}>关闭</button>
         {panel === 'ledger' && ledger ? <>

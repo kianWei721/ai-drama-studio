@@ -7,7 +7,7 @@ import {
 import type { Db, RepositoryScope } from '@ai-drama-studio/db';
 import { blobDigest } from '@ai-drama-studio/adapters-region';
 import {
-  ASPECT_RATIOS, runProgressEventSchema, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES,
+  ASPECT_RATIOS, runProgressEventSchema, sanitizeDiagnosticText, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES,
 } from '@ai-drama-studio/contracts';
 import type { AspectRatio, RunProgressEvent, RunStatus, TaskStatus } from '@ai-drama-studio/contracts';
 import type { Redis } from 'ioredis';
@@ -65,7 +65,8 @@ export function createPersistentHandlers(options: {
     // 事务提交后再缓存错误、通知客户端，Redis 故障不影响结算。
     try {
       if (event.taskId && event.errorMessage) {
-        await redis.set('studio:task-error:' + event.taskId, event.errorMessage, 'EX', 86400);
+        const safeError = sanitizeDiagnosticText(event.errorMessage);
+        if (safeError) await redis.set('studio:task-error:' + event.taskId, safeError, 'EX', 86400);
       }
       await redis.publish(runChannel(event.runId), JSON.stringify(event));
     } catch {
@@ -114,6 +115,12 @@ export function createPersistentHandlers(options: {
     }
     try {
       await publish(taskEvent(await repository.updateTaskStatus(liveTask.id, { status: 'running', progress: 1 })));
+      try {
+        const key = 'studio:task-attempts:' + liveTask.id;
+        await redis.multi().incr(key).expire(key, 86400).exec();
+      } catch {
+        // 诊断重试计数写入失败不影响任务执行。
+      }
     } catch (error) {
       // 若与取消接口并发竞争，重读最新终态并跳过。
       const latest = await repository.getTask(liveTask.id);

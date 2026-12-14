@@ -1,11 +1,16 @@
 import { PassThrough } from 'node:stream';
-import { Body, Controller, Get, Inject, Module, Param, Post, Req, Res, StreamableFile } from '@nestjs/common';
+import { Body, Controller, Get, Inject, Module, Param, Post, Query, Req, Res, StreamableFile } from '@nestjs/common';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { and, eq, notInArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
-import { ExecutionRepository, artifact, canvas, createRedisRunTokenStore, nodeTask, run, tenant } from '@ai-drama-studio/db';
-import { TERMINAL_RUN_STATUSES, createRunRequestSchema, exportJobSchema, runProgressEventSchema } from '@ai-drama-studio/contracts';
-import type { RunProgressEvent } from '@ai-drama-studio/contracts';
+import {
+  ExecutionRepository, artifact, canvas, createRedisRunTokenStore, ledger, node, nodeTask, production, run, shot, tenant,
+} from '@ai-drama-studio/db';
+import {
+  TERMINAL_RUN_STATUSES, createRunRequestSchema, exportJobSchema, productionRunsResponseSchema,
+  runDiagnosticsSchema, runProgressEventSchema, runStatusSchema, sanitizeDiagnosticText,
+} from '@ai-drama-studio/contracts';
+import type { Currency, RunProgressEvent, RunStatus, TaskRetryMode, TaskStatus } from '@ai-drama-studio/contracts';
 import { completedEvent, hashKey, isRunComplete, isTaskComplete, liveScope, runChannel, taskEvent } from '@ai-drama-studio/worker';
 import type { ExportWork } from '@ai-drama-studio/worker';
 import { apiError, found, parse, ReviewerAllowed, Studio } from '../../studio.module.ts';
@@ -14,6 +19,42 @@ import { shouldAcceptSseTaskEvent } from './sse-ordering.ts';
 
 const estimateSchema = createRunRequestSchema.pick({ canvasId: true, scopeNodeIds: true });
 const receiptSchema = z.strictObject({ digest: z.string(), runId: z.string() });
+const listRunsQuerySchema = z.strictObject({
+  status: runStatusSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(50).optional(),
+});
+
+function durationBetween(start: Date, end: Date, inFlight = false): number {
+  const effectiveEnd = inFlight ? Math.max(end.getTime(), Date.now()) : end.getTime();
+  return Math.max(0, effectiveEnd - start.getTime());
+}
+
+function taskRetryModeFor(runStatus: RunStatus, taskStatus: TaskStatus): TaskRetryMode {
+  if (!isRunComplete(runStatus)) {
+    return isTaskComplete(taskStatus) ? 'none' : 'resume_existing';
+  }
+  return taskStatus === 'succeeded' ? 'none' : 'new_generation';
+}
+
+function runRetryModeFor(runStatus: RunStatus, statuses: readonly TaskStatus[]): TaskRetryMode {
+  if (!isRunComplete(runStatus)) return 'resume_existing';
+  return statuses.some((status) => status !== 'succeeded') ? 'new_generation' : 'none';
+}
+
+async function readTaskRedisMap(redis: Studio['redis'], prefix: string, taskIds: readonly string[]): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (!taskIds.length) return result;
+  try {
+    const values = await redis.mget(...taskIds.map((id) => prefix + id));
+    taskIds.forEach((id, index) => {
+      const value = values[index];
+      if (typeof value === 'string' && value.length > 0) result.set(id, value);
+    });
+  } catch {
+    // Redis 诊断辅数据读取失败时降级为空，不阻塞核心查询。
+  }
+  return result;
+}
 
 @Controller('runs')
 class RunController {
@@ -130,6 +171,143 @@ class RunController {
     return { run: { id: runId, status: result.run.status }, canceledCount: result.canceledTasks.length };
   }
 
+  @Get(':runId/diagnostics')
+  async diagnostics(@Req() request: FastifyRequest, @Param('runId') runId: string) {
+    const scope = await this.studio.scope(request);
+    const snapshot = await this.studio.db.transaction(async (tx) => {
+      const [runRow] = await tx.select().from(run).where(and(liveScope(run, scope), eq(run.id, runId)));
+      const savedRun = found(runRow, '执行');
+      const [stageRow] = await tx.select({ id: canvas.id, productionId: canvas.productionId }).from(canvas)
+        .where(and(liveScope(canvas, scope), eq(canvas.id, savedRun.canvasId)));
+      const stage = found(stageRow, '画布');
+      const taskRows = await tx.select().from(nodeTask)
+        .where(and(liveScope(nodeTask, scope), eq(nodeTask.runId, savedRun.id)))
+        .orderBy(asc(nodeTask.createdAt), asc(nodeTask.id));
+      const nodeIds = [...new Set(taskRows.map((row) => row.nodeId))];
+      const taskIds = taskRows.map((row) => row.id);
+      const nodeRows = nodeIds.length
+        ? await tx.select({
+          id: node.id, title: node.title, slotRole: node.slotRole, sourceShotId: node.sourceShotId, engineRef: node.engineRef,
+        }).from(node).where(and(liveScope(node, scope), eq(node.canvasId, savedRun.canvasId), inArray(node.id, nodeIds)))
+        : [];
+      const shotIds = [...new Set(nodeRows.flatMap((row) => (row.sourceShotId ? [row.sourceShotId] : [])))];
+      const shotRows = shotIds.length
+        ? await tx.select({ id: shot.id, position: shot.position, title: shot.title }).from(shot)
+          .where(and(liveScope(shot, scope), inArray(shot.id, shotIds)))
+          .orderBy(asc(shot.position))
+        : [];
+      const artifactRows = taskIds.length
+        ? await tx.select({
+          id: artifact.id, taskId: artifact.taskId, rev: artifact.rev, mediaKind: artifact.mediaKind,
+          mediaType: artifact.mediaType, blobDigest: artifact.blobDigest, createdAt: artifact.createdAt,
+        }).from(artifact).where(and(liveScope(artifact, scope), inArray(artifact.taskId, taskIds)))
+        : [];
+      // 严格仅查公开账本列，禁止读取 costMicros 与 idemKey。
+      const ledgerRows = taskIds.length
+        ? await tx.select({
+          taskId: ledger.taskId, kind: ledger.kind, computePoints: ledger.computePoints,
+          settledPoints: ledger.settledPoints, currency: ledger.currency, createdAt: ledger.createdAt,
+        }).from(ledger).where(and(liveScope(ledger, scope), inArray(ledger.taskId, taskIds)))
+          .orderBy(asc(ledger.createdAt))
+        : [];
+      return { savedRun, stage, taskRows, nodeRows, shotRows, artifactRows, ledgerRows };
+    }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
+
+    const taskIds = snapshot.taskRows.map((row) => row.id);
+    const errorTaskIds = snapshot.taskRows
+      .filter((row) => row.status === 'failed' || row.status === 'skipped')
+      .map((row) => row.id);
+    const [errorMap, attemptMap] = await Promise.all([
+      readTaskRedisMap(this.studio.redis, 'studio:task-error:', errorTaskIds),
+      readTaskRedisMap(this.studio.redis, 'studio:task-attempts:', taskIds),
+    ]);
+
+    const nodeById = new Map(snapshot.nodeRows.map((row) => [row.id, row]));
+    const shotById = new Map(snapshot.shotRows.map((row) => [row.id, row]));
+    const planByNodeId = new Map(snapshot.savedRun.planJson.map((item) => [item.nodeId, item]));
+    const artifactByTaskId = new Map(snapshot.artifactRows.flatMap((row) => (row.taskId ? [[row.taskId, row] as const] : [])));
+    const ledgerByTaskId = new Map<string, typeof snapshot.ledgerRows>();
+    for (const row of snapshot.ledgerRows) {
+      if (!row.taskId) continue;
+      const list = ledgerByTaskId.get(row.taskId) ?? [];
+      list.push(row);
+      ledgerByTaskId.set(row.taskId, list);
+    }
+
+    let reservedPoints = 0;
+    let settledPoints = 0;
+    let refundedPoints = 0;
+    let currency: Currency = this.studio.config.ports.vendorAdapterRegistry.list()[0]?.pricing.currency ?? 'CNY';
+    for (const entry of snapshot.ledgerRows) {
+      currency = entry.currency;
+      if (entry.kind === 'reserve') reservedPoints += Math.max(0, -entry.computePoints);
+      if (entry.kind === 'settle') settledPoints += entry.settledPoints ?? 0;
+      if (entry.kind === 'refund') refundedPoints += Math.max(0, entry.computePoints);
+    }
+
+    const tasks = snapshot.taskRows.map((taskRow) => {
+      const nodeRow = nodeById.get(taskRow.nodeId);
+      const shotRow = nodeRow?.sourceShotId ? shotById.get(nodeRow.sourceShotId) : undefined;
+      const planItem = planByNodeId.get(taskRow.nodeId);
+      const art = artifactByTaskId.get(taskRow.id);
+      const entries = ledgerByTaskId.get(taskRow.id) ?? [];
+      const rawAttempts = attemptMap.get(taskRow.id);
+      const parsedAttempts = rawAttempts ? Number(rawAttempts) : NaN;
+      const inferredAttempts = ['queued', 'canceled', 'skipped'].includes(taskRow.status) ? 0 : 1;
+      const attempts = Number.isInteger(parsedAttempts) && parsedAttempts >= 0 ? parsedAttempts : inferredAttempts;
+      return {
+        taskId: taskRow.id,
+        nodeId: taskRow.nodeId,
+        nodeTitle: nodeRow?.title ?? taskRow.nodeId,
+        slotRole: nodeRow?.slotRole ?? null,
+        shotId: shotRow?.id ?? null,
+        shotTitle: shotRow?.title ?? null,
+        engineId: planItem?.engineRef?.engineId ?? nodeRow?.engineRef?.engineId ?? null,
+        targetRev: planItem ? planItem.rev + 1 : null,
+        promptLength: planItem?.params.prompt?.length ?? 0,
+        referenceCount: planItem?.params.referenceArtifactIds?.length ?? 0,
+        status: taskRow.status,
+        progress: taskRow.progress,
+        attempts,
+        retryCount: Math.max(0, attempts - 1),
+        errorSummary: sanitizeDiagnosticText(errorMap.get(taskRow.id)),
+        createdAt: taskRow.createdAt.toISOString(),
+        updatedAt: taskRow.updatedAt.toISOString(),
+        durationMs: durationBetween(taskRow.createdAt, taskRow.updatedAt, !isTaskComplete(taskRow.status)),
+        artifact: art ? {
+          artifactId: art.id,
+          rev: art.rev,
+          mediaKind: art.mediaKind,
+          mediaType: art.mediaType,
+          blobDigest: art.blobDigest,
+          createdAt: art.createdAt.toISOString(),
+        } : null,
+        ledger: entries.map((entry) => ({
+          kind: entry.kind,
+          points: entry.computePoints,
+          settledPoints: entry.settledPoints,
+          currency: entry.currency,
+          createdAt: entry.createdAt.toISOString(),
+        })),
+      };
+    });
+
+    return runDiagnosticsSchema.parse({
+      runId: snapshot.savedRun.id,
+      productionId: snapshot.stage.productionId,
+      canvasId: snapshot.savedRun.canvasId,
+      status: snapshot.savedRun.status,
+      retryMode: runRetryModeFor(snapshot.savedRun.status, snapshot.taskRows.map((row) => row.status)),
+      createdAt: snapshot.savedRun.createdAt.toISOString(),
+      updatedAt: snapshot.savedRun.updatedAt.toISOString(),
+      durationMs: durationBetween(snapshot.savedRun.createdAt, snapshot.savedRun.updatedAt, !isRunComplete(snapshot.savedRun.status)),
+      redacted: true,
+      billingSummary: { currency, reservedPoints, settledPoints, refundedPoints },
+      affectedShots: snapshot.shotRows.map((row) => ({ shotId: row.id, position: row.position, title: row.title })),
+      tasks,
+    });
+  }
+
   @Get(':runId/events')
   async events(@Req() request: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply, @Param('runId') runId: string) {
     const scope = await this.studio.scope(request);
@@ -236,6 +414,118 @@ class RunController {
   }
 }
 
+@Controller('productions')
+class ProductionRunsController {
+  constructor(@Inject(Studio) private readonly studio: Studio) {}
+
+  @Get(':id/runs')
+  async list(@Req() request: FastifyRequest, @Param('id') productionId: string, @Query() rawQuery: Record<string, unknown>) {
+    const query = parse(listRunsQuerySchema, {
+      ...(rawQuery.status !== undefined && rawQuery.status !== '' && { status: rawQuery.status }),
+      ...(rawQuery.limit !== undefined && rawQuery.limit !== '' && { limit: rawQuery.limit }),
+    });
+    const scope = await this.studio.scope(request);
+    const limit = query.limit ?? 20;
+    const snapshot = await this.studio.db.transaction(async (tx) => {
+      const [prod] = await tx.select({ id: production.id }).from(production)
+        .where(and(liveScope(production, scope), eq(production.id, productionId)));
+      found(prod, '作品');
+      const canvases = await tx.select({ id: canvas.id }).from(canvas)
+        .where(and(liveScope(canvas, scope), eq(canvas.productionId, productionId)));
+      const canvasIds = canvases.map((row) => row.id);
+      if (!canvasIds.length) return { runRows: [], taskRows: [], nodeRows: [], shotRows: [] };
+      const runRows = await tx.select().from(run).where(and(
+        liveScope(run, scope),
+        inArray(run.canvasId, canvasIds),
+        ...(query.status ? [eq(run.status, query.status)] : []),
+      )).orderBy(desc(run.createdAt), desc(run.id)).limit(limit);
+      if (!runRows.length) return { runRows, taskRows: [], nodeRows: [], shotRows: [] };
+      const runIds = runRows.map((row) => row.id);
+      const taskRows = await tx.select().from(nodeTask)
+        .where(and(liveScope(nodeTask, scope), inArray(nodeTask.runId, runIds)))
+        .orderBy(asc(nodeTask.createdAt), asc(nodeTask.id));
+      const nodeIds = [...new Set(taskRows.map((row) => row.nodeId))];
+      const nodeRows = nodeIds.length
+        ? await tx.select({
+          id: node.id, canvasId: node.canvasId, title: node.title, slotRole: node.slotRole,
+          sourceShotId: node.sourceShotId, engineRef: node.engineRef,
+        }).from(node).where(and(liveScope(node, scope), inArray(node.canvasId, canvasIds), inArray(node.id, nodeIds)))
+        : [];
+      const shotIds = [...new Set(nodeRows.flatMap((row) => (row.sourceShotId ? [row.sourceShotId] : [])))];
+      const shotRows = shotIds.length
+        ? await tx.select({ id: shot.id, position: shot.position, title: shot.title }).from(shot)
+          .where(and(liveScope(shot, scope), inArray(shot.id, shotIds)))
+          .orderBy(asc(shot.position))
+        : [];
+      return { runRows, taskRows, nodeRows, shotRows };
+    }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
+
+    const errorTaskIds = snapshot.taskRows
+      .filter((row) => row.status === 'failed' || row.status === 'skipped')
+      .map((row) => row.id);
+    const errorMap = await readTaskRedisMap(this.studio.redis, 'studio:task-error:', errorTaskIds);
+
+    const nodeByKey = new Map(snapshot.nodeRows.map((row) => [`${row.canvasId}:${row.id}`, row]));
+    const shotById = new Map(snapshot.shotRows.map((row) => [row.id, row]));
+    const tasksByRunId = new Map<string, typeof snapshot.taskRows>();
+    for (const row of snapshot.taskRows) {
+      const list = tasksByRunId.get(row.runId) ?? [];
+      list.push(row);
+      tasksByRunId.set(row.runId, list);
+    }
+
+    const runs = snapshot.runRows.map((runRow) => {
+      const tasks = tasksByRunId.get(runRow.id) ?? [];
+      const planByNodeId = new Map(runRow.planJson.map((item) => [item.nodeId, item]));
+      const summary = { total: tasks.length, queued: 0, running: 0, succeeded: 0, failed: 0, canceled: 0, skipped: 0 };
+      const affectedShotMap = new Map<string, { shotId: string; position: number; title: string }>();
+      const taskViews = tasks.map((taskRow) => {
+        if (taskRow.status === 'queued') summary.queued += 1;
+        else if (taskRow.status === 'submitted' || taskRow.status === 'running' || taskRow.status === 'retrying') summary.running += 1;
+        else if (taskRow.status === 'succeeded') summary.succeeded += 1;
+        else if (taskRow.status === 'failed') summary.failed += 1;
+        else if (taskRow.status === 'canceled') summary.canceled += 1;
+        else if (taskRow.status === 'skipped') summary.skipped += 1;
+        const nodeRow = nodeByKey.get(`${runRow.canvasId}:${taskRow.nodeId}`);
+        const shotRow = nodeRow?.sourceShotId ? shotById.get(nodeRow.sourceShotId) : undefined;
+        if (shotRow) affectedShotMap.set(shotRow.id, { shotId: shotRow.id, position: shotRow.position, title: shotRow.title });
+        const planItem = planByNodeId.get(taskRow.nodeId);
+        return {
+          taskId: taskRow.id,
+          nodeId: taskRow.nodeId,
+          nodeTitle: nodeRow?.title ?? taskRow.nodeId,
+          slotRole: nodeRow?.slotRole ?? null,
+          shotId: shotRow?.id ?? null,
+          shotTitle: shotRow?.title ?? null,
+          engineId: planItem?.engineRef?.engineId ?? nodeRow?.engineRef?.engineId ?? null,
+          status: taskRow.status,
+          progress: taskRow.progress,
+          errorSummary: sanitizeDiagnosticText(errorMap.get(taskRow.id)),
+          retryMode: taskRetryModeFor(runRow.status, taskRow.status),
+          createdAt: taskRow.createdAt.toISOString(),
+          updatedAt: taskRow.updatedAt.toISOString(),
+          durationMs: durationBetween(taskRow.createdAt, taskRow.updatedAt, !isTaskComplete(taskRow.status)),
+        };
+      });
+      const affectedShots = [...affectedShotMap.values()].sort((a, b) => a.position - b.position);
+      return {
+        runId: runRow.id,
+        canvasId: runRow.canvasId,
+        status: runRow.status,
+        retryMode: runRetryModeFor(runRow.status, tasks.map((row) => row.status)),
+        createdAt: runRow.createdAt.toISOString(),
+        updatedAt: runRow.updatedAt.toISOString(),
+        durationMs: durationBetween(runRow.createdAt, runRow.updatedAt, !isRunComplete(runRow.status)),
+        summary,
+        affectedShots,
+        tasks: taskViews,
+      };
+    });
+
+    return productionRunsResponseSchema.parse({ productionId, runs });
+  }
+}
+
 @Controller('exports')
 class ExportController {
   constructor(@Inject(Studio) private readonly studio: Studio) {}
@@ -259,5 +549,5 @@ class ExportController {
   }
 }
 
-@Module({ imports: [BillingModule], controllers: [RunController, ExportController] })
+@Module({ imports: [BillingModule], controllers: [RunController, ProductionRunsController, ExportController] })
 export class ExecutionModule {}

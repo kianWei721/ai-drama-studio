@@ -231,3 +231,13 @@ button:disabled { opacity: .55; }
 .ledger-row { justify-content: space-between; border-top: 1px solid var(--border); padding: 10px 0; font-size: .86rem; }
 .version-list button { width: 100%; margin: 4px 0; display: flex; gap: 8px; align-items: center; }
 .version-list img, .version-list video { width: 68px; height: 48px; object-fit: contain; }
+.task-panel { width: min(760px, 94vw); max-height: 86vh; overflow-y: auto; }
+.task-toolbar { display: flex; gap: 10px; align-items: end; margin: 10px 0 12px; }
+.task-run-list { display: grid; gap: 10px; margin-top: 10px; }
+.task-card, .diag-box { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--surface); }
+.diag-box { margin: 10px 0; background: var(--panel); }
+.task-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.task-card-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.affected-shots { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 6px 0; font-size: 0.85rem; }
+.diag-task-list { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; font-size: 0.85rem; }
+.diag-task-list li { display: grid; gap: 2px; }

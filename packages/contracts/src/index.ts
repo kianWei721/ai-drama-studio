@@ -432,3 +432,148 @@ export const devTopupRequestSchema = z.strictObject({
   idemKey: z.string().trim().min(4).max(128),
 });
 export type DevTopupRequest = z.infer<typeof devTopupRequestSchema>;
+
+export const TASK_RETRY_MODES = ['resume_existing', 'new_generation', 'none'] as const;
+export const taskRetryModeSchema = z.enum(TASK_RETRY_MODES);
+export type TaskRetryMode = z.infer<typeof taskRetryModeSchema>;
+
+const REDACT_RULES: readonly [RegExp, string][] = [
+  [/([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/giu, '$1[REDACTED]@'],
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, '$1 [REDACTED]'],
+  [/\b(?:sk|ark|ak|pk|ghp|gho|glpat)-[A-Za-z0-9._-]{6,}\b/giu, '[REDACTED_KEY]'],
+  [/([?&](?:token|access_?token|refresh_?token|key|api_?key|secret|signature|sig|auth|password|passwd|session_?id)=)[^&\s]+/giu, '$1[REDACTED]'],
+  [/(["']?cookie["']?\s*[:=]\s*["'])[^"'\r\n]+(["'])/giu, '$1[REDACTED]$2'],
+  [/\b(cookie\s*[:=]\s*)(?:[^\s;,=]+=[^\s;,]+(?:\s*;\s*[^\s;,=]+=[^\s;,]+)*|[^\s,;]+)/giu, '$1[REDACTED]'],
+  [/((?:["'])(?:api_?key|x-api-key|secret|password|passwd|authorization|token|access_?token|refresh_?token|session_?id)(?:["'])\s*[:=]\s*(?:["']))(?!(?:Bearer|Basic)\s+\[REDACTED\])[^"'\r\n]+(["'])/giu, '$1[REDACTED]$2'],
+  [/\b((?:api_?key|x-api-key|secret|password|passwd|authorization|token|access_?token|refresh_?token|session_?id)\s*[:=]\s*)(?!(?:Bearer|Basic)\s+\[REDACTED\])[^\s,;}'"`]+/giu, '$1[REDACTED]'],
+  [/\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|localhost|[a-z0-9-]+\.internal)(?::\d{1,5})?\b/giu, '[REDACTED_HOST]'],
+  [/[A-Za-z]:\\[^\s'"`,;)]+/gu, '[REDACTED_PATH]'],
+  [/(^|[\s'"`(])\/(?:var|etc|home|Users|tmp|opt|srv|root|app|mnt|data|proc|sys|usr|Library|Volumes)\/[^\s'"`,;)]+/gu, '$1[REDACTED_PATH]'],
+];
+
+export function sanitizeDiagnosticText(raw: string | null | undefined, maxLength = 200): string | null {
+  if (!raw) return null;
+  let cleaned = raw.replace(/\r?\n/gu, ' ').replace(/\s+/gu, ' ').trim();
+  if (!cleaned) return null;
+  for (const [pattern, replacement] of REDACT_RULES) {
+    cleaned = cleaned.replace(pattern, replacement);
+  }
+  return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength - 1)}…` : cleaned;
+}
+
+export const runAffectedShotSchema = z.strictObject({
+  shotId: idSchema,
+  position: z.int().nonnegative(),
+  title: z.string().min(1).max(200),
+});
+export type RunAffectedShot = z.infer<typeof runAffectedShotSchema>;
+
+export const runTaskViewSchema = z.strictObject({
+  taskId: idSchema,
+  nodeId: idSchema,
+  nodeTitle: z.string().min(1).max(200),
+  slotRole: shotSlotRoleSchema.nullable(),
+  shotId: idSchema.nullable(),
+  shotTitle: z.string().max(200).nullable(),
+  engineId: engineRefSchema.shape.engineId.nullable(),
+  status: taskStatusSchema,
+  progress: z.int().min(0).max(100),
+  errorSummary: z.string().max(200).nullable(),
+  retryMode: taskRetryModeSchema,
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+  durationMs: z.int().nonnegative(),
+});
+export type RunTaskView = z.infer<typeof runTaskViewSchema>;
+
+export const productionRunViewSchema = z.strictObject({
+  runId: idSchema,
+  canvasId: idSchema,
+  status: runStatusSchema,
+  retryMode: taskRetryModeSchema,
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+  durationMs: z.int().nonnegative(),
+  summary: z.strictObject({
+    total: z.int().nonnegative(),
+    queued: z.int().nonnegative(),
+    running: z.int().nonnegative(),
+    succeeded: z.int().nonnegative(),
+    failed: z.int().nonnegative(),
+    canceled: z.int().nonnegative(),
+    skipped: z.int().nonnegative(),
+  }),
+  affectedShots: z.array(runAffectedShotSchema),
+  tasks: z.array(runTaskViewSchema),
+});
+export type ProductionRunView = z.infer<typeof productionRunViewSchema>;
+
+export const productionRunsResponseSchema = z.strictObject({
+  productionId: idSchema,
+  runs: z.array(productionRunViewSchema),
+});
+export type ProductionRunsResponse = z.infer<typeof productionRunsResponseSchema>;
+
+export const runDiagnosticLedgerItemSchema = z.strictObject({
+  kind: z.enum(['reserve', 'settle', 'refund', 'grant', 'expire']),
+  points: z.int(),
+  settledPoints: z.int().nonnegative().nullable(),
+  currency: currencySchema,
+  createdAt: z.iso.datetime(),
+});
+export type RunDiagnosticLedgerItem = z.infer<typeof runDiagnosticLedgerItemSchema>;
+
+export const runDiagnosticArtifactSchema = z.strictObject({
+  artifactId: idSchema,
+  rev: revSchema.nullable(),
+  mediaKind: mediaKindSchema,
+  mediaType: z.string().min(1).max(200),
+  blobDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  createdAt: z.iso.datetime(),
+});
+export type RunDiagnosticArtifact = z.infer<typeof runDiagnosticArtifactSchema>;
+
+export const runDiagnosticTaskSchema = z.strictObject({
+  taskId: idSchema,
+  nodeId: idSchema,
+  nodeTitle: z.string().min(1).max(200),
+  slotRole: shotSlotRoleSchema.nullable(),
+  shotId: idSchema.nullable(),
+  shotTitle: z.string().max(200).nullable(),
+  engineId: engineRefSchema.shape.engineId.nullable(),
+  targetRev: revSchema.nullable(),
+  promptLength: z.int().nonnegative(),
+  referenceCount: z.int().min(0).max(16),
+  status: taskStatusSchema,
+  progress: z.int().min(0).max(100),
+  attempts: z.int().nonnegative(),
+  retryCount: z.int().nonnegative(),
+  errorSummary: z.string().max(200).nullable(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+  durationMs: z.int().nonnegative(),
+  artifact: runDiagnosticArtifactSchema.nullable(),
+  ledger: z.array(runDiagnosticLedgerItemSchema),
+});
+export type RunDiagnosticTask = z.infer<typeof runDiagnosticTaskSchema>;
+
+export const runDiagnosticsSchema = z.strictObject({
+  runId: idSchema,
+  productionId: idSchema,
+  canvasId: idSchema,
+  status: runStatusSchema,
+  retryMode: taskRetryModeSchema,
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+  durationMs: z.int().nonnegative(),
+  redacted: z.literal(true),
+  billingSummary: z.strictObject({
+    currency: currencySchema,
+    reservedPoints: z.int().nonnegative(),
+    settledPoints: z.int().nonnegative(),
+    refundedPoints: z.int().nonnegative(),
+  }),
+  affectedShots: z.array(runAffectedShotSchema),
+  tasks: z.array(runDiagnosticTaskSchema),
+});
+export type RunDiagnostics = z.infer<typeof runDiagnosticsSchema>;
