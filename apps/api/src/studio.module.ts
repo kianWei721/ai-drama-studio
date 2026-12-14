@@ -182,6 +182,11 @@ export class Studio {
       // 非 local 模式下彻底忽略 x-tenant-id 头，必须凭有效会话访问。
       apiError(401, 'unauthorized', '请先登录');
     }
+    const rawHost = typeof request.headers.host === 'string' ? request.headers.host : '';
+    const hostname = rawHost.startsWith('[') ? rawHost.slice(0, rawHost.indexOf(']') + 1) : (rawHost.split(':')[0] ?? '');
+    if (rawHost && !['127.0.0.1', 'localhost', '[::1]', '::1'].includes(hostname.toLowerCase())) {
+      apiError(403, 'invalid_host', '本地免登模式仅允许回环主机头访问');
+    }
 
     const scope: RepositoryScope = { tenantId: LOCAL_TENANT_ID, region: this.config.profile.region };
     await this.ensureLocalTenantSeeded();

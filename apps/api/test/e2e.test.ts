@@ -264,6 +264,21 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       const blocked = await call('/characters/' + character.id, undefined, { method: 'DELETE' });
       assert.equal(blocked.status, 409);
       assert.equal((await blocked.json() as { code: string }).code, 'asset_in_use');
+      // 新建临时角色绑定后再验证 ?force=true 强制解除并软删
+      const { character: tempChar } = await json<{ character: { id: string } }>(path + '/characters', {
+        name: '临时路人', description: '雨伞',
+      });
+      const { variant: tempVar } = await json<{ variant: { id: string } }>('/characters/' + tempChar.id + '/variants', {
+        name: '默认', description: '雨衣', referenceArtifactIds: [],
+      });
+      const secondShot = shots.find((s) => s.id !== targetShot.id)!;
+      await json('/shots/' + secondShot.id + '/cast', { variantIds: [tempVar.id] });
+      assert.equal((await call('/characters/' + tempChar.id, undefined, { method: 'DELETE' })).status, 409);
+      const forced = await json<{ deleted: boolean; detachedShotIds: string[] }>(
+        '/characters/' + tempChar.id + '?force=true', undefined, { method: 'DELETE' },
+      );
+      assert.equal(forced.deleted, true);
+      assert.deepEqual(forced.detachedShotIds, [secondShot.id]);
     });
 
     const selection = { canvasId: canvas.id, scopeNodeIds: [node.id] };

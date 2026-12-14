@@ -1,14 +1,15 @@
-import { Body, Controller, Delete, Get, Inject, Module, Param, Patch, Post, Req } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Inject, Module, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import type { FastifyRequest } from 'fastify';
-import { and, eq } from 'drizzle-orm';
+import { and, asc, eq, inArray, notInArray } from 'drizzle-orm';
 import { liveScope } from '@ai-drama-studio/worker';
-import { AssetRepository, PlanRepository, character } from '@ai-drama-studio/db';
+import { AssetRepository, PlanRepository, canvas, character, node, nodeState, run } from '@ai-drama-studio/db';
 import {
   createCharacterRequestSchema,
   createCharacterVariantRequestSchema,
   createLookRequestSchema,
   createPlaceRequestSchema,
   createPropRequestSchema,
+  TERMINAL_RUN_STATUSES,
 } from '@ai-drama-studio/contracts';
 import { DIRECTOR_PRESETS } from '@ai-drama-studio/domain';
 import { z } from 'zod';
@@ -199,15 +200,50 @@ class CharactersController {
   }
 
   @Delete(':id')
-  async remove(@Req() request: FastifyRequest, @Param('id') id: string) {
+  async remove(@Req() request: FastifyRequest, @Param('id') id: string, @Query('force') force?: string) {
     const scope = await this.studio.scope(request);
-    await this.studio.transaction(async db => {
-      await db.select({ id: character.id }).from(character).where(and(liveScope(character, scope), eq(character.id, id))).for('update');
+    const forceDetach = force === 'true';
+    const detachedShotIds = await this.studio.transaction(async (db) => {
       const repo = new AssetRepository(db, scope);
-      if ((await repo.findShotIdsUsingCharacter(id)).length) apiError(409, 'asset_in_use', '角色已绑定镜头，请先解除绑定');
+      const existing = found(await repo.getCharacter(id), '角色');
+      const [stageRow] = await db.select().from(canvas)
+        .where(and(liveScope(canvas, scope), eq(canvas.productionId, existing.productionId)))
+        .orderBy(asc(canvas.createdAt)).limit(1).for('update');
+      if (stageRow && forceDetach) {
+        const [active] = await db.select({ id: run.id }).from(run)
+          .where(and(liveScope(run, scope), eq(run.canvasId, stageRow.id),
+            notInArray(run.status, [...TERMINAL_RUN_STATUSES]))).limit(1);
+        if (active) apiError(409, 'run_active', '请等待当前执行完成后再强制删除角色');
+      }
+      await db.select({ id: character.id }).from(character)
+        .where(and(liveScope(character, scope), eq(character.id, id))).for('update');
+      const usedShotIds = await repo.findShotIdsUsingCharacter(id);
+      if (usedShotIds.length && !forceDetach) {
+        apiError(409, 'asset_in_use', '角色已绑定镜头，请先解除绑定或传 force=true 强制解除');
+      }
+      let detached: string[] = [];
+      if (usedShotIds.length && forceDetach) {
+        detached = await repo.detachCharacterFromCasts(id);
+        if (stageRow && detached.length) {
+          const affectedNodes = await db.select({ id: node.id }).from(node).where(and(
+            liveScope(node, scope),
+            eq(node.canvasId, stageRow.id),
+            inArray(node.sourceShotId, detached),
+            inArray(node.slotRole, ['keyframe', 'motion']),
+          ));
+          if (affectedNodes.length) {
+            await db.update(nodeState).set({ dirty: true }).where(and(
+              liveScope(nodeState, scope),
+              eq(nodeState.canvasId, stageRow.id),
+              inArray(nodeState.nodeId, affectedNodes.map((n) => n.id)),
+            ));
+          }
+        }
+      }
       found(await repo.deleteCharacter(id), '角色');
+      return detached;
     });
-    return { deleted: true, id };
+    return { deleted: true, id, detachedShotIds };
   }
 
   @Post(':id/variants')

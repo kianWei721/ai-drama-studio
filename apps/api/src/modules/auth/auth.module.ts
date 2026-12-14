@@ -74,8 +74,10 @@ class AuthController {
         bonusPoints: this.registrationBonusPoints(),
       });
     } catch (error) {
-      if (error instanceof Error && error.message === '该邮箱已注册') {
-        apiError(409, 'email_exists', error.message);
+      const pgCode = (error as { code?: string; cause?: { code?: string } } | null)?.code
+        ?? (error as { cause?: { code?: string } } | null)?.cause?.code;
+      if ((error instanceof Error && error.message === '该邮箱已注册') || pgCode === '23505') {
+        apiError(409, 'email_exists', '该邮箱已注册');
       }
       throw error;
     }

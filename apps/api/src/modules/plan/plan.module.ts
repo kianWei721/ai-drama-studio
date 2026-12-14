@@ -310,10 +310,6 @@ class ShotsController {
       const wiredShot = wireShot(updatedRow);
       const compose = binding && await prepareCast(db, scope, ep.productionId, binding);
       const next = compose?.(wiredShot);
-      if (binding && next) {
-        const { imagePrompt, videoPrompt } = next;
-        await assets.saveShotCast(shotId, { ...binding, promptDigest: promptDigest(imagePrompt, videoPrompt) });
-      }
       const stageRepo = new StageRepository(db, scope);
       const graph = found(await stageRepo.getCanvas(canvasRow.id), '画布');
       const existingNodes = graph.nodes.map(wireNode);
@@ -322,6 +318,8 @@ class ShotsController {
         motion: { engineId: MOTION_ENGINE },
       });
       const updatedManaged: typeof projected = [];
+      let nextImageSlice = binding?.promptDigest?.slice(0, 32) ?? '';
+      let nextVideoSlice = binding?.promptDigest?.slice(32, 64) ?? '';
       for (const nextNode of projected) {
         if (nextNode.sourceShotId !== shotId) continue;
         const prev = existingNodes.find((n) => n.id === nextNode.id);
@@ -369,6 +367,8 @@ class ShotsController {
           }
           await db.update(node).set({ title: nextNode.title, text: nextNode.text, params: nextParams })
             .where(and(liveScope(node, scope), eq(node.canvasId, canvasRow.id), eq(node.id, nextNode.id)));
+          if (managed && key === 'imagePrompt') nextImageSlice = hashKey(next.imagePrompt.slice(0, 8000)).slice(0, 32);
+          if (managed && key === 'videoPrompt') nextVideoSlice = hashKey(next.videoPrompt.slice(0, 8000)).slice(0, 32);
           updatedManaged.push({
             ...nextNode,
             params: nextParams,
@@ -377,6 +377,10 @@ class ShotsController {
         } else {
           updatedManaged.push(prev);
         }
+      }
+      if (binding && next && (nextImageSlice + nextVideoSlice).length === 64
+        && (nextImageSlice + nextVideoSlice) !== binding.promptDigest) {
+        await assets.saveShotCast(shotId, { ...binding, promptDigest: nextImageSlice + nextVideoSlice });
       }
       return { shot: wiredShot, nodes: updatedManaged };
     });
@@ -400,13 +404,9 @@ class ShotsController {
           notInArray(run.status, [...TERMINAL_RUN_STATUSES]))).limit(1);
       if (active) apiError(409, 'run_active', '请等待当前执行完成后再绑定角色与预设');
       const wiredShot = wireShot(found(await plan.getShot(shotId), '镜头'));
+      const existingCast = await assets.getShotCast(shotId);
       const compose = await prepareCast(db, scope, ep.productionId, input);
       const { imagePrompt, videoPrompt, uniqueRefIds } = compose(wiredShot);
-      await assets.saveShotCast(shotId, {
-        variantIds: [...new Set(input.variantIds)], propIds: [...new Set(input.propIds)],
-        presetId: input.presetId ?? null, placeId: input.placeId ?? null, lookId: input.lookId ?? null,
-        promptDigest: promptDigest(imagePrompt, videoPrompt),
-      });
 
       const stageRepo = new StageRepository(db, scope);
       const graph = found(await stageRepo.getCanvas(canvasRow.id), '画布');
@@ -424,6 +424,9 @@ class ShotsController {
       let effectiveRefIds = uniqueRefIds;
       let engineSwitchedTo: string | null = null;
       let warning: string | null = null;
+      const fullDigest = promptDigest(imagePrompt, videoPrompt);
+      let imageSlice = existingCast?.promptDigest?.slice(0, 32) ?? fullDigest.slice(0, 32);
+      let videoSlice = existingCast?.promptDigest?.slice(32, 64) ?? fullDigest.slice(32, 64);
 
       for (const target of targets) {
         if (target.state.pinned) {
@@ -472,6 +475,8 @@ class ShotsController {
             params: nextParams,
             ...(nextEngineRef && nextEngineRef.engineId !== target.engineRef?.engineId ? { engineRef: nextEngineRef } : {}),
           });
+          if (target.slotRole === 'keyframe') imageSlice = fullDigest.slice(0, 32);
+          if (target.slotRole === 'motion') videoSlice = fullDigest.slice(32, 64);
           updatedNodes.push(wireNode(saved));
         } catch (error) {
           if (error instanceof Error && error.message === '已锁定节点禁止覆盖内容') {
@@ -480,6 +485,11 @@ class ShotsController {
           throw error;
         }
       }
+      await assets.saveShotCast(shotId, {
+        variantIds: [...new Set(input.variantIds)], propIds: [...new Set(input.propIds ?? [])],
+        presetId: input.presetId ?? null, placeId: input.placeId ?? null, lookId: input.lookId ?? null,
+        promptDigest: imageSlice + videoSlice,
+      });
       return {
         shotId,
         referenceArtifactIds: effectiveRefIds,

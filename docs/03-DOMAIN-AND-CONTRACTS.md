@@ -493,7 +493,7 @@ interface CanonicalError {
 |---|---|
 | 身份与会话 | `POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me` |
 | 项目 / 集 / 镜 | `GET/POST /api/productions`、`GET /api/productions/{id}`、`POST /api/productions/{id}/split`、`PATCH /api/shots/{shotId}`、`POST /api/shots/{shotId}/primary` |
-| 资产库与参考图上传 | `GET /api/director-presets`、`POST /api/blobs/upload`、`GET /api/productions/{id}/assets`、`POST /api/productions/{id}/{characters,looks,places,props}`、`PATCH/DELETE /api/characters/{id}`、`POST /api/characters/{id}/variants` |
+| 资产库与参考图上传 | `GET /api/director-presets`、`POST /api/blobs/upload`、`GET /api/productions/{id}/assets`、`POST /api/productions/{id}/{characters,looks,places,props}`、`PATCH /api/characters/{id}`、`DELETE /api/characters/{id}`（默认绑定中返回 `409 asset_in_use`，`?force=true` 强制解除绑定并置脏受影响节点）、`POST /api/characters/{id}/variants` |
 | 镜头绑定角色与预设 | `POST /api/shots/{shotId}/cast`（持久化 `shot_cast` 与 `shot_cast_item`，注入 `referenceArtifactIds` 与四段提示词） |
 | 画布 / 节点 / 历史版本 | `PATCH /api/nodes/{nodeId}/params`、`GET /api/nodes/{nodeId}/artifacts?canvasId=...`、`GET /api/blobs/{digest}` |
 | 报价与执行 | `POST /api/runs/estimate`（返回 `quoteDigest`）、`POST /api/runs`（必校验 `quoteDigest`）、`POST /api/runs/{runId}/cancel`（仅取消排队任务并幂等退款）、`GET /api/runs/{runId}/events`（SSE） |

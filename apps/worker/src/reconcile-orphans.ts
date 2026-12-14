@@ -38,13 +38,18 @@ export async function reconcileOrphanRuns(options: {
       (taskId) => hashKey({ taskId, kind: 'refund' }),
     );
     if (!result) continue;
-    for (const task of result.canceledTasks) {
-      await redis.publish(runChannel(candidate.id), JSON.stringify(taskEvent(task)));
+    try {
+      for (const task of result.canceledTasks) {
+        await redis.publish(runChannel(candidate.id), JSON.stringify(taskEvent(task)));
+      }
+      if (isRunComplete(result.run.status)) {
+        await redis.publish(runChannel(candidate.id), JSON.stringify(completedEvent(result.run)));
+      }
+    } catch {
+      // Redis 通知失败不中断其余孤儿任务的数据库对账退款。
     }
-    if (isRunComplete(result.run.status)) {
-      await redis.publish(runChannel(candidate.id), JSON.stringify(completedEvent(result.run)));
-      reconciled.push(candidate.id);
-    } else unresolved.push(candidate.id);
+    if (isRunComplete(result.run.status)) reconciled.push(candidate.id);
+    else unresolved.push(candidate.id);
   }
   return { scanned: candidates.length, reconciled, unresolved };
 }
