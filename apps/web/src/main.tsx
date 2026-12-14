@@ -7,6 +7,7 @@ import '@xyflow/react/dist/style.css';
 import './studio.css';
 
 const ProCanvas = lazy(() => import('./pro-canvas.tsx').then((module) => ({ default: module.ProCanvas })));
+const CanvasBenchmark = lazy(() => import('./canvas-benchmark.tsx').then((module) => ({ default: module.CanvasBenchmark })));
 
 function ConnectionBadge() {
   const connection = useStudioStore((state) => state.connection);
@@ -82,11 +83,19 @@ function Workspace() {
   );
 }
 
+const benchParams = new URLSearchParams(window.location.search);
+const isCanvasBench = benchParams.get('bench') === 'canvas';
+const benchNodeCount = Number(benchParams.get('nodes') ?? '300');
+
 const host = document.getElementById('root');
 if (!host) throw new Error('缺少工作台挂载点');
 
 const root = createRoot(host);
 import.meta.hot?.dispose(() => root.unmount());
 root.render(
-  <StrictMode><Workspace /></StrictMode>,
+  <StrictMode>
+    {isCanvasBench
+      ? <Suspense fallback={<p role="status">基准画布加载中</p>}><CanvasBenchmark initialNodeCount={benchNodeCount} /></Suspense>
+      : <Workspace />}
+  </StrictMode>,
 );

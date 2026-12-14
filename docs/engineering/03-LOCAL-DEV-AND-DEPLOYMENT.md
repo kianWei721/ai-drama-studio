@@ -3,9 +3,9 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ENG-03` |
-| 文档版本 | v1.0 · 本地 Docker 开发闭环 + CN Cell 生产部署基线 |
-| 配置文件对照 | [docker-compose.yml](../../deploy/docker-compose.yml)、[region.cn.yaml](../../deploy/profiles/region.cn.yaml)、[region.global.yaml](../../deploy/profiles/region.global.yaml)、[package.json](../../package.json) |
-| 最后更新 | 2026-12-12 |
+| 文档版本 | v1.1 · 本地 Docker 开发闭环、可复现部署验收与 CN Cell 生产部署基线 |
+| 配置文件对照 | [docker-compose.yml](../../deploy/docker-compose.yml)、[region.cn.yaml](../../deploy/profiles/region.cn.yaml)、[region.global.yaml](../../deploy/profiles/region.global.yaml)、[package.json](../../package.json)、[verify-deploy.mjs](../../scripts/verify-deploy.mjs) |
+| 最后更新 | 2026-12-14 |
 
 ---
 
@@ -23,8 +23,8 @@
 ### 1.2 安装依赖与构建工作区
 
 ```powershell
-Set-Location E:\IDEA_Project\ai-drama-studio
-npm.cmd install
+# 在克隆后的仓库根目录执行
+npm.cmd ci
 npm.cmd run build
 ```
 
@@ -92,15 +92,13 @@ Get-Content packages/db/sql/revert-invariants.sql | docker compose -f deploy/doc
 仓库已内置 [apps/api/scripts/dev.mjs](../../apps/api/scripts/dev.mjs)，自动拉起 Docker PG16/Redis7、构建工作区并并行启动 API、Worker 与 Web：
 
 ```powershell
-Set-Location E:\IDEA_Project\ai-drama-studio
-# 零外网演示模式（若本机 3000 端口被占用可额外设 $env:API_PORT = "3010"）
+# 在仓库根目录执行（零外网演示模式；若本机 3000 端口被占用可额外设 $env:API_PORT = "3010"）
 $env:USE_MOCK_ENGINES = "true"
-node apps/api/scripts/dev.mjs
+npm.cmd run dev:studio
 
 # 或连接智谱免费线真出图/真出视频（不要设置 USE_MOCK_ENGINES）
 # $env:ZHIPU_API_KEY = "<your-key>"
-# $env:HTTPS_PROXY = "socks5h://127.0.0.1:10820"   # 如需代理
-# node apps/api/scripts/dev.mjs
+# npm.cmd run dev:studio
 ```
 
 ### 4.2 分终端启动（便于单进程调试）
@@ -125,15 +123,67 @@ npm.cmd run start -w @ai-drama-studio/worker
 npm.cmd run dev -w @ai-drama-studio/web
 ```
 
-### 快速冒烟验证
+### 4.3 独立环境可复现部署与重启恢复验收（F08 / G12）
+
+仓库提供零污染、可复现的端到端部署验收脚本 [scripts/verify-deploy.mjs](../../scripts/verify-deploy.mjs)。脚本自动在本机 Docker PostgreSQL 中创建随机临时库、独立临时 `BLOB_STORE_DIR` 与独立 Redis `BULLMQ_PREFIX`（默认严格限制仅连接本机回环地址），完整验证「**启动 → 健康检查 → 示例作品拆镜 → 透明报价与 SSE 生成 → 脱敏诊断 → Animatic 导出与 `ffprobe` 合规标识校验 → 全进程停机冷重启 → 重启后数据/诊断/MP4 HTTP 206 Range 恢复**」，并在结束后自动清理临时资源、输出完全脱敏 JSON 摘要：
 
 ```powershell
-# 1) API 健康检查
-Invoke-RestMethod -Uri "http://127.0.0.1:3000/api/health"
+# 1. 拉起本地依赖基础设施（默认映射 127.0.0.1:15432 与 127.0.0.1:16379）
+docker compose -f deploy/docker-compose.yml up -d --wait
 
-# 2) 查看当前区域注册引擎
-Invoke-RestMethod -Uri "http://127.0.0.1:3000/api/engines"
+# 2. 构建并运行独立部署与重启恢复验证
+npm.cmd run build
+npm.cmd run verify:deploy
 ```
+
+#### 去敏验证样本（2026-12-14 实测）
+
+```json
+{
+  "schemaVersion": "f08-deploy-verify/v1",
+  "ok": true,
+  "redacted": true,
+  "environment": {
+    "node": "v24.15.0",
+    "platform": "win32",
+    "region": "cn",
+    "appMode": "local",
+    "useMockEngines": true
+  },
+  "checks": {
+    "initialHealth": true,
+    "splitShotCount": 2,
+    "quoteTotalPoints": 0,
+    "sseEventsCount": 4,
+    "runFinalStatus": "succeeded",
+    "diagnosticsRedacted": true,
+    "exportStatus": "succeeded",
+    "exportResolution": "1280x720",
+    "exportDurationSeconds": 8.02,
+    "explicitAndImplicitAigcLabel": true,
+    "restartRecoveryArtifactMatch": true,
+    "restartRecoveryRange206": true
+  },
+  "timingsMs": {
+    "bootMs": 4386,
+    "generateFlowMs": 551,
+    "exportMs": 2858,
+    "restartRecoverMs": 2614,
+    "totalMs": 10584
+  }
+}
+```
+
+### 4.4 常见故障排查与已知限制
+
+| 现象 | 常见原因与排查方式 |
+|---|---|
+| `docker compose up` 报错找不到配置文件 | 须指定 `-f deploy/docker-compose.yml`，或直接运行 `npm.cmd run dev:studio` |
+| API 启动提示连不上 PostgreSQL / Redis | 检查 `docker compose -f deploy/docker-compose.yml ps` 是否均 `healthy`，并核对本机端口 `15432` / `16379` 未被占用 |
+| `EADDRINUSE` 监听 3000 端口失败 | 通过环境变量设置 `$env:API_PORT = "3010"` 后重启 |
+| 导出任务失败提示 `ffmpeg` / `ffprobe` 不可用 | 确认 `ffmpeg -version` 与 `ffprobe -version` 均在当前终端 `PATH` 中，且包含 `libx264` 与 `aac` |
+| `APP_MODE=production` 启动拒绝 | 生产模式强制 fail-closed：禁止开启 `USE_MOCK_ENGINES=true`，且必须显式提供 `DATABASE_URL` 与 `REDIS_URL` |
+| 已知限制（当前阶段） | 1）默认验收运行在 `USE_MOCK_ENGINES=true` 模拟模式，验证真实模型质量与供应商账单需显式配置对应 API Key；2）本地默认使用 `LocalFsBlobStore`，生产部署须切换境内 S3 兼容对象存储（OSS/TOS）；3）当前 M4 生产外部复审与 2,500 节点画布优化尚未结项，详见 [05-CANVAS-BENCHMARK-BASELINE.md](05-CANVAS-BENCHMARK-BASELINE.md) |
 
 ---
 
