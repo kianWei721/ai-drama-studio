@@ -496,7 +496,7 @@ interface CanonicalError {
 | 资产库与参考图上传 | `GET /api/director-presets`、`POST /api/blobs/upload`、`GET /api/productions/{id}/assets`、`POST /api/productions/{id}/{characters,looks,places,props}`、`PATCH /api/characters/{id}`、`DELETE /api/characters/{id}`（仅 `owner`；默认绑定中返回 `409 asset_in_use`，`?force=true` 强制解除绑定，对未锁定节点同步移除已删角色参考图并重拼受管提示词，已锁定节点仅置脏不改参）、`POST /api/characters/{id}/variants` |
 | 镜头绑定角色与预设 | `POST /api/shots/{shotId}/cast`（持久化 `shot_cast` 与 `shot_cast_item`，注入 `referenceArtifactIds` 与四段提示词） |
 | 画布 / 节点 / 历史版本 | `PATCH /api/nodes/{nodeId}/params`、`GET /api/nodes/{nodeId}/artifacts?canvasId=...`、`GET /api/blobs/{digest}` |
-| 报价与执行 | `POST /api/runs/estimate`（返回 `quoteDigest`、点数与币种，严格裁剪 `costMicros` / `totalCostMicros`）、`POST /api/runs`（必校验 `quoteDigest`）、`POST /api/runs/{runId}/cancel`（仅取消排队任务并幂等退款）、`GET /api/runs/{runId}/events`（SSE） |
+| 报价与执行 | `POST /api/runs/estimate`（返回 `quoteDigest`、点数与币种，严格裁剪 `costMicros` / `totalCostMicros`）、`POST /api/runs`（必校验 `quoteDigest`）、`POST /api/runs/{runId}/cancel`（仅取消排队任务并幂等退款）、`GET /api/runs/{runId}/events`（SSE）、`GET /api/productions/{id}/runs?status=&limit=`（按作品与状态查询任务视图、脱敏失败原因、受影响镜头与重试模式区分）、`GET /api/runs/{runId}/diagnostics`（单次运行脱敏诊断：任务/耗时/重试/产物/公开结算，严禁返回 `costMicros`、凭据或原始正文） |
 | 余额与账本 | `GET /api/billing/balance`、`GET /api/billing/ledger`（仅返回 `points` / `settledPoints`，严格裁剪 `cost_micros`）、`POST /api/billing/dev-topup`（仅 `local` 且仅 `owner`） |
 | 导出 | `POST /api/productions/{id}/export`（按 `episode.aspect_ratio` 动态画幅导出；SRT 仅输出镜头对白 `dialogue`，不以镜头标题覆盖）、`GET /api/exports/{exportId}` |
 | 引擎与健康 | `GET /api/health`、`GET /api/engines`（公开能力视图仅返回点数与币种，严格裁剪 `costMicros`） |
