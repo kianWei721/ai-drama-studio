@@ -1,14 +1,17 @@
 import {
-  productionRunsResponseSchema, publicEngineCapabilitySchema, runDiagnosticsSchema,
-  runEstimateSchema, runProgressEventSchema,
+  candidateListItemSchema, compareCandidatesResponseSchema, productionRunsResponseSchema,
+  publicEngineCapabilitySchema, publicScriptAnalysisRecordSchema, reviewDecisionViewSchema,
+  runDiagnosticsSchema, runEstimateSchema, runProgressEventSchema, scriptRevisionViewSchema,
 } from '@ai-drama-studio/contracts';
 import type {
-  AspectRatio, Binding, CanonicalParams, CreateRunRequest, DirectorPresetId, EngineRef,
-  ExportJob, ExportRequest, MediaKind, ProductionRunsResponse, PublicEngineCapability, RegionCode,
-  RunDiagnostics, RunEstimate, RunProgressEvent, RunStatus, Shot, ShotAngle, ShotBudget, ShotSize,
-  SplitStoryRequest, TaskStatus,
+  AspectRatio, Binding, CandidateListItem, CandidateStatus, CanonicalParams,
+  CompareCandidatesResponse, CreateRunRequest, DirectorPresetId, EngineRef, ExportJob, ExportRequest,
+  MediaKind, ProductionRunsResponse, PromotionMeta, PublicEngineCapability,
+  PublicScriptAnalysisRecord, RegionCode, ReviewDecisionKind, ReviewDecisionOverride,
+  ReviewDecisionView, ReviewTargetKind, RunDiagnostics, RunEstimate, RunProgressEvent, RunStatus,
+  ScriptRevisionView, Shot, ShotAngle, ShotBudget, ShotSize, SplitStoryRequest, TaskStatus,
 } from '@ai-drama-studio/contracts';
-import type { CanvasNode } from '@ai-drama-studio/domain';
+import type { CanvasNode, MergedCandidateAnalysisView } from '@ai-drama-studio/domain';
 import { reconnectDelayMs } from './run-progress.ts';
 
 
@@ -536,4 +539,159 @@ export function bindShotCast(shotId: string, body: BindShotCastInput): Promise<B
     method: 'POST',
     body,
   });
+}
+
+// --- 阶段二：选题分析与人工立项客户端（F09–F15） ---
+
+export type CandidateRevisionMeta = {
+  rev: number;
+  contentDigest: string;
+  targetDurationSeconds: number;
+  aspectRatio: AspectRatio;
+  promotedProductionId: string | null;
+  promotionMeta: PromotionMeta | null;
+  createdAt: string;
+};
+
+export type CandidateDetailResponse = {
+  candidate: {
+    id: string;
+    title: string;
+    rev: number;
+    status: CandidateStatus;
+    activeAnalysisId: string | null;
+    dirty: boolean;
+    createdAt: string;
+    updatedAt: string;
+  };
+  revision: ScriptRevisionView;
+  revisions: CandidateRevisionMeta[];
+  activeAnalysis: PublicScriptAnalysisRecord | null;
+  merged: MergedCandidateAnalysisView;
+  decisions: ReviewDecisionView[];
+};
+
+export type AnalyzeCandidateResponse = {
+  accepted: boolean;
+  activeAnalysisId: string | null;
+  analysis: PublicScriptAnalysisRecord;
+};
+
+export type PromoteCandidateResponse = {
+  reused: boolean;
+  production: { id: string; title: string };
+  episode: { id: string; title: string; aspectRatio?: AspectRatio };
+  canvas: { id: string; productionId: string; episodeId: string };
+  promotionMeta: PromotionMeta | null;
+};
+
+export async function listCandidates(): Promise<CandidateListItem[]> {
+  const res = await request<{ candidates: unknown[] }>('/candidates');
+  const parsed = candidateListItemSchema.array().safeParse(res.candidates);
+  if (!parsed.success) throw new ApiError('后端候选列表不符合契约', 'invalid_response');
+  return parsed.data;
+}
+
+export async function createCandidate(body: {
+  title: string;
+  content: string;
+  targetDurationSeconds: number;
+  aspectRatio: AspectRatio;
+}): Promise<{ candidate: { id: string; title: string; rev: number }; revision: ScriptRevisionView }> {
+  const res = await request<{ candidate: { id: string; title: string; rev: number }; revision: unknown }>(
+    '/candidates',
+    { method: 'POST', body },
+  );
+  return { candidate: res.candidate, revision: scriptRevisionViewSchema.parse(res.revision) };
+}
+
+export async function getCandidateDetail(candidateId: string, rev?: number): Promise<CandidateDetailResponse> {
+  const suffix = rev !== undefined ? `?rev=${encodeURIComponent(String(rev))}` : '';
+  const res = await request<CandidateDetailResponse>(`/candidates/${encodeURIComponent(candidateId)}${suffix}`);
+  return {
+    ...res,
+    revision: scriptRevisionViewSchema.parse(res.revision),
+    activeAnalysis: res.activeAnalysis ? publicScriptAnalysisRecordSchema.parse(res.activeAnalysis) : null,
+    decisions: reviewDecisionViewSchema.array().parse(res.decisions),
+  };
+}
+
+export async function addCandidateRevision(
+  candidateId: string,
+  body: { content: string; targetDurationSeconds?: number; aspectRatio?: AspectRatio },
+): Promise<{ created: boolean; candidate: { id: string; rev: number }; revision: ScriptRevisionView }> {
+  const res = await request<{ created: boolean; candidate: { id: string; rev: number }; revision: unknown }>(
+    `/candidates/${encodeURIComponent(candidateId)}/revisions`,
+    { method: 'POST', body },
+  );
+  return { created: res.created, candidate: res.candidate, revision: scriptRevisionViewSchema.parse(res.revision) };
+}
+
+export async function analyzeCandidate(
+  candidateId: string,
+  body: { sourceRev?: number; engineRef?: EngineRef } = {},
+): Promise<AnalyzeCandidateResponse> {
+  const res = await request<{ accepted: boolean; activeAnalysisId: string | null; analysis: unknown }>(
+    `/candidates/${encodeURIComponent(candidateId)}/analyze`,
+    { method: 'POST', body, timeoutMs: 45_000 },
+  );
+  return {
+    accepted: res.accepted,
+    activeAnalysisId: res.activeAnalysisId,
+    analysis: publicScriptAnalysisRecordSchema.parse(res.analysis),
+  };
+}
+
+export async function listCandidateAnalyses(
+  candidateId: string,
+): Promise<{ candidateId: string; activeAnalysisId: string | null; analyses: PublicScriptAnalysisRecord[] }> {
+  const res = await request<{ candidateId: string; activeAnalysisId: string | null; analyses: unknown[] }>(
+    `/candidates/${encodeURIComponent(candidateId)}/analyses`,
+  );
+  return {
+    candidateId: res.candidateId,
+    activeAnalysisId: res.activeAnalysisId,
+    analyses: publicScriptAnalysisRecordSchema.array().parse(res.analyses),
+  };
+}
+
+export async function compareCandidates(ids: readonly string[]): Promise<CompareCandidatesResponse> {
+  const res = await request<unknown>(`/candidates/compare?ids=${encodeURIComponent(ids.join(','))}`);
+  const parsed = compareCandidatesResponseSchema.safeParse(res);
+  if (!parsed.success) throw new ApiError('后端选题对比响应不符合契约', 'invalid_response');
+  return parsed.data;
+}
+
+export async function submitCandidateDecision(
+  candidateId: string,
+  body: {
+    targetKind: ReviewTargetKind;
+    targetKey: string;
+    decision: ReviewDecisionKind;
+    sourceAnalysisId?: string | null;
+    overridePayload?: ReviewDecisionOverride | null;
+    reason: string;
+  },
+): Promise<{ decision: ReviewDecisionView; merged: MergedCandidateAnalysisView }> {
+  const res = await request<{ decision: unknown; merged: MergedCandidateAnalysisView }>(
+    `/candidates/${encodeURIComponent(candidateId)}/decisions`,
+    { method: 'POST', body },
+  );
+  return { decision: reviewDecisionViewSchema.parse(res.decision), merged: res.merged };
+}
+
+export function promoteCandidate(
+  candidateId: string,
+  body: {
+    sourceRev?: number;
+    title?: string;
+    targetDurationSeconds?: number;
+    aspectRatio?: AspectRatio;
+    importAssets?: boolean;
+  } = {},
+): Promise<PromoteCandidateResponse> {
+  return request<PromoteCandidateResponse>(
+    `/candidates/${encodeURIComponent(candidateId)}/promote`,
+    { method: 'POST', body, timeoutMs: 60_000 },
+  );
 }

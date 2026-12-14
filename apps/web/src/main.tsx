@@ -7,6 +7,7 @@ import '@xyflow/react/dist/style.css';
 import './studio.css';
 
 const ProCanvas = lazy(() => import('./pro-canvas.tsx').then((module) => ({ default: module.ProCanvas })));
+const IntakeStudio = lazy(() => import('./intake-studio.tsx').then((module) => ({ default: module.IntakeStudio })));
 const CanvasBenchmark = lazy(() => import('./canvas-benchmark.tsx').then((module) => ({ default: module.CanvasBenchmark })));
 
 function ConnectionBadge() {
@@ -68,6 +69,7 @@ function Workspace() {
       <header className="topbar">
         <strong>AI Drama Studio</strong>
         <nav aria-label="工作台">
+          <button type="button" aria-pressed={view === 'intake'} onClick={() => setView('intake')}>选题分析</button>
           <button type="button" aria-pressed={view === 'story'} onClick={() => setView('story')}>Story Studio</button>
           <button type="button" aria-pressed={view === 'canvas'} onClick={() => setView('canvas')}>Pro Canvas</button>
         </nav>
@@ -76,8 +78,13 @@ function Workspace() {
       </header>
       <Notices />
       <main>
-        {view === 'story' ? <StoryStudio /> :
-          <Suspense fallback={<p role="status">画布加载中</p>}><ProCanvas /></Suspense>}
+        {view === 'intake' ? (
+          <Suspense fallback={<p role="status">选题分析加载中</p>}><IntakeStudio /></Suspense>
+        ) : view === 'story' ? (
+          <StoryStudio />
+        ) : (
+          <Suspense fallback={<p role="status">画布加载中</p>}><ProCanvas /></Suspense>
+        )}
       </main>
     </>
   );
