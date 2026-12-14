@@ -27,3 +27,19 @@ tmp/
 # Local IDE & runtime blob store
 .idea/
 .local-blobs/
+
+# Local secrets and runtime data (never commit)
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+application-local.yml
+application-local.yaml
+application-local.properties
+*.sqlite
+*.sqlite3
+*.db
+*.dump
