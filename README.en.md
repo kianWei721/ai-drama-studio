@@ -1,5 +1,8 @@
 # ai-drama-studio
 
+![AI Drama Studio — Storyboard to canvas. Preview to precision render.](docs/branding/banner.svg)
+
+
 [中文](./README.md) | English
 
 **A dual-cockpit AI comic-drama and short-film studio: Storyboard-as-Canvas, Animatic Pre-vis First, Pinned Precision Render.**
