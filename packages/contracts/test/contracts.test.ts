@@ -3,7 +3,8 @@ import test from 'node:test';
 import {
   ALLOWED_KIND_INTENT, MEDIA_KINDS, NODE_INTENTS, NODE_KINDS, RUN_STATUSES, SHOT_ANGLES,
   SHOT_SIZES, TASK_STATUSES, bindingSchema, canonicalParamsSchema, engineCapabilitySchema,
-  ledgerEntrySchema, nodeKindSchema, nodeStateSchema, readRuntimeProfile, regionCodeSchema,
+  ledgerEntrySchema, nodeKindSchema, nodeStateSchema, publicEngineCapabilitySchema,
+  readRuntimeProfile, regionCodeSchema, runEstimateSchema, toPublicEngineCapability,
 } from '../src/index.ts';
 
 test('固定区域、节点种类和意图的契约', () => {
@@ -67,4 +68,45 @@ test('流水金额接受安全整数微元和区域货币代码', () => {
     assert.equal(ledgerEntrySchema.safeParse({ ...entry, costMicros }).success, false);
   }
   assert.equal(ledgerEntrySchema.safeParse({ ...entry, currency: 'cny' }).success, false);
+});
+
+test('公开引擎能力与报价契约严格裁剪内部成本字段 costMicros', () => {
+  const internal = engineCapabilitySchema.parse({
+    engineId: 'cn.volc.seedream-5-5',
+    regions: ['cn'],
+    mediaKind: 'image',
+    maxReferenceCount: 4,
+    pricing: {
+      currency: 'CNY',
+      computePoints: 20,
+      costMicros: 200_000,
+      referenceSurcharge: [
+        { upTo: 2, computePoints: 0, costMicros: 0 },
+        { upTo: 4, computePoints: 5, costMicros: 50_000 },
+      ],
+    },
+  });
+  const pub = toPublicEngineCapability(internal);
+  assert.doesNotMatch(JSON.stringify(pub), /costMicros/);
+  assert.equal(publicEngineCapabilitySchema.safeParse(internal).success, false);
+  assert.deepEqual(pub.pricing, {
+    currency: 'CNY',
+    computePoints: 20,
+    referenceSurcharge: [
+      { upTo: 2, computePoints: 0 },
+      { upTo: 4, computePoints: 5 },
+    ],
+  });
+  const quote = {
+    currency: 'CNY',
+    totalPoints: 20,
+    quoteDigest: 'a'.repeat(64),
+    items: [{ nodeId: 'n1', engineId: 'cn.volc.seedream-5-5', referenceCount: 1, computePoints: 20, currency: 'CNY' }],
+  };
+  assert.equal(runEstimateSchema.safeParse(quote).success, true);
+  assert.equal(runEstimateSchema.safeParse({ ...quote, totalCostMicros: 200_000 }).success, false);
+  assert.equal(runEstimateSchema.safeParse({
+    ...quote,
+    items: [{ ...quote.items[0]!, costMicros: 200_000 }],
+  }).success, false);
 });

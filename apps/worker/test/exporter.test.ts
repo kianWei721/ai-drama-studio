@@ -190,6 +190,45 @@ test('9:16 竖屏短剧动态画幅导出：ffprobe 验证 720x1280 与 FCPXML �
     const fcpxml = await readFile(join(outputDir, 'output.fcpxml'), 'utf8');
     assert.match(fcpxml, /width="720" height="1280"/);
     assert.doesNotMatch(fcpxml, /FFVideoFormat720p30/);
+    const srt = await readFile(join(outputDir, 'output.srt'), 'utf8');
+    assert.match(srt, /你好世界/);
+    assert.doesNotMatch(srt, /竖屏开场/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('9:16 竖屏视频精渲模式导出：ffprobe 验证 720x1280 与音视频流', { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'studio-portrait-video-test-'));
+  try {
+    const clip = join(directory, 'portrait-clip.mp4');
+    await run('ffmpeg', [
+      '-v', 'error', '-f', 'lavfi', '-i', 'color=c=purple:s=360x640:r=24',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100',
+      '-t', '1.2', '-c:v', 'libx264', '-c:a', 'aac', '-pix_fmt', 'yuv420p', clip,
+    ]);
+    const store = new LocalFsBlobStore(join(directory, 'blobs'));
+    const labeler = createCnPorts().contentLabeler;
+    const outputDir = join(directory, 'out');
+    await exportMp4Bundle({
+      ...labeler.exportLabels('portrait-render-export'),
+      aspectRatio: '9:16',
+      projectTitle: '竖屏视频精渲测试',
+      clips: [{ shotNumber: 1, title: '竖屏视频镜', sourcePath: clip, mediaKind: 'video', durationSeconds: 1.2, dialogue: '风起于青萍之末' }],
+      outputDir,
+      blobStore: store,
+    });
+    const { stdout } = await run('ffprobe', [
+      '-v', 'error', '-show_entries', 'stream=codec_name,codec_type,width,height,r_frame_rate', '-of', 'json',
+      join(outputDir, 'output.mp4'),
+    ]);
+    const streams = JSON.parse(stdout).streams as Array<{ codec_type: string; codec_name: string; width?: number; height?: number; r_frame_rate?: string }>;
+    const video = streams.find((s) => s.codec_type === 'video');
+    assert.deepEqual([video?.codec_name, video?.width, video?.height, video?.r_frame_rate], ['h264', 720, 1280, '30/1']);
+    assert.ok(streams.some((s) => s.codec_type === 'audio' && s.codec_name === 'aac'));
+    const srt = await readFile(join(outputDir, 'output.srt'), 'utf8');
+    assert.match(srt, /风起于青萍之末/);
+    assert.doesNotMatch(srt, /竖屏视频镜/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

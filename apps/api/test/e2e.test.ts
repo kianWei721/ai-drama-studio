@@ -16,12 +16,13 @@ import {
   createDb, createDbPool, LOCAL_TENANT_ID, AuthRepository, artifact, ledger, nodeState, nodeTask, run,
 } from '@ai-drama-studio/db';
 import {
-  engineCapabilitySchema, exportJobSchema, runEstimateSchema, runProgressEventSchema, shotSchema,
+  exportJobSchema, publicEngineCapabilitySchema, runEstimateSchema, runProgressEventSchema, shotSchema,
 } from '@ai-drama-studio/contracts';
 import {
-  DEFAULT_DATABASE_URL, DEFAULT_REDIS_URL, hashKey, KEYFRAME_ENGINE, UnrecoverableError,
-  createPersistentHandlers, createStudioConfig, createWorkerRuntime,
+  DEFAULT_DATABASE_URL, DEFAULT_REDIS_URL, GENERATION_QUEUE, hashKey, KEYFRAME_ENGINE, UnrecoverableError,
+  createPersistentHandlers, createStudioConfig, createWorkerRuntime, reconcileOrphanRuns,
 } from '@ai-drama-studio/worker';
+import { Queue } from 'bullmq';
 import type { RunProgressEvent } from '@ai-drama-studio/contracts';
 import type { CanvasNode } from '@ai-drama-studio/domain';
 
@@ -112,7 +113,9 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       return JSON.parse(text) as T;
     }
     assert.deepEqual(await json('/health'), { ok: true, region: 'cn', mode: 'local', db: 'ok', redis: 'ok' });
-    const engines = engineCapabilitySchema.array().parse(await json('/engines?mediaKind=image'));
+    const rawEngines = await json<unknown>('/engines?mediaKind=image');
+    assert.doesNotMatch(JSON.stringify(rawEngines), /costMicros|cost_micros/);
+    const engines = publicEngineCapabilitySchema.array().parse(rawEngines);
     assert.ok(engines.some(({ engineId }) => engineId === KEYFRAME_ENGINE));
     assert.ok(engines.every(({ mediaKind, regions }) => mediaKind === 'image' && regions.includes('cn')));
     const { production, episode, canvas } = await json<{
@@ -139,14 +142,42 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       const input = { title: '独立租户', targetDurationSeconds: 9, aspectRatio: '9:16' };
       const crossSite = { ...otherHeaders, origin: 'https://example.invalid' };
       assert.equal((await call('/productions', input, { headers: crossSite })).status, 403);
-      const own = await json<{ production: { id: string } }>('/productions', input, { headers: otherHeaders });
+      const own = await json<{ production: { id: string }; episode: { id: string }; canvas: { id: string } }>('/productions', input, { headers: otherHeaders });
       const forged = { headers: { 'x-tenant-id': account.tenant.id } };
       assert.equal((await call('/productions/' + own.production.id, undefined, forged)).status, 404);
+      const ownChar = await json<{ character: { id: string } }>(
+        '/productions/' + own.production.id + '/characters',
+        { name: '权限角色', description: '测试角色' },
+        { headers: otherHeaders },
+      );
+      // 降为 editor：允许创作写操作，禁止 owner 专属删除角色与本地充值。
+      await new AuthRepository(db, 'cn').addMembership(account.tenant.id, account.user.id, 'editor');
+      const ownSplit = await json<{ nodes: CanvasNode[] }>(
+        '/productions/' + own.production.id + '/split',
+        { storyText: '雨夜中两人擦肩而过，留下一封没有署名的信。', targetDurationSeconds: 9 },
+        { headers: otherHeaders },
+      );
+      const ownKeyframe = ownSplit.nodes.find((n) => n.slotRole === 'keyframe')!;
+      assert.equal((await call('/characters/' + ownChar.character.id, undefined, { method: 'DELETE', headers: otherHeaders })).status, 403);
+      assert.equal((await call('/%63haracters/' + ownChar.character.id + '?force=true', undefined, { method: 'DELETE', headers: otherHeaders })).status, 403);
+      assert.equal((await call('/billing/dev-topup', { computePoints: 100, idemKey: randomUUID() }, { headers: otherHeaders })).status, 403);
+      assert.equal((await call('/billing/dev%2Dtopup', { computePoints: 100, idemKey: randomUUID() }, { headers: otherHeaders })).status, 403);
+      // 降为 reviewer：允许只读查询与只读报价，禁止所有写操作与扣费生成。
       await new AuthRepository(db, 'cn').addMembership(account.tenant.id, account.user.id, 'reviewer');
       assert.equal((await call('/productions/' + own.production.id, undefined, { headers: otherHeaders })).status, 200);
-      for (const route of ['/productions', '/runs', '/billing/dev-topup']) {
+      const reviewerEstimate = await call('/runs/estimate', { canvasId: own.canvas.id, scopeNodeIds: [ownKeyframe.id] }, { headers: otherHeaders });
+      assert.equal(reviewerEstimate.ok, true);
+      assert.doesNotMatch(await reviewerEstimate.text(), /costMicros|cost_micros|totalCostMicros/);
+      for (const route of [
+        '/productions',
+        '/runs',
+        '/billing/dev-topup',
+        '/productions/' + own.production.id + '/split',
+        '/productions/' + own.production.id + '/export',
+      ]) {
         assert.equal((await call(route, input, { headers: otherHeaders })).status, 403);
       }
+      assert.equal((await call('/characters/' + ownChar.character.id, undefined, { method: 'DELETE', headers: otherHeaders })).status, 403);
       assert.equal((await call('/auth/login', { ...credentials, password: randomUUID() }, browser)).status, 401);
       const login = await call('/auth/login', credentials, browser);
       assert.ok(login.ok);
@@ -264,28 +295,51 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       const blocked = await call('/characters/' + character.id, undefined, { method: 'DELETE' });
       assert.equal(blocked.status, 409);
       assert.equal((await blocked.json() as { code: string }).code, 'asset_in_use');
-      // 新建临时角色绑定后再验证 ?force=true 强制解除并软删
+      // 新建带参考图的临时角色绑定后再验证 ?force=true 强制解除、软删并清理节点残留参考图与受管提示词
       const { character: tempChar } = await json<{ character: { id: string } }>(path + '/characters', {
         name: '临时路人', description: '雨伞',
       });
       const { variant: tempVar } = await json<{ variant: { id: string } }>('/characters/' + tempChar.id + '/variants', {
-        name: '默认', description: '雨衣', referenceArtifactIds: [],
+        name: '默认', description: '雨衣', referenceArtifactIds: [uploaded.artifactId],
       });
       const secondShot = shots.find((s) => s.id !== targetShot.id)!;
-      await json('/shots/' + secondShot.id + '/cast', { variantIds: [tempVar.id] });
+      const tempBound = await json<{ nodes: CanvasNode[] }>('/shots/' + secondShot.id + '/cast', { variantIds: [tempVar.id] });
+      const secondKeyframeBefore = tempBound.nodes.find((n) => n.slotRole === 'keyframe')!;
+      const secondMotionBefore = tempBound.nodes.find((n) => n.slotRole === 'motion')!;
+      assert.deepEqual(secondKeyframeBefore.params.referenceArtifactIds, [uploaded.artifactId]);
+      assert.match(secondKeyframeBefore.params.prompt ?? '', /临时路人/);
+      assert.match(secondMotionBefore.params.prompt ?? '', /临时路人/);
+      // 将 motion 节点锁定，验证强删时仅置脏不改参、不增 rev，同时未锁定的 keyframe 同步清理参考图与提示词。
+      const secondMotionUrl = '/nodes/' + encodeURIComponent(secondMotionBefore.id) + '/params';
+      await json(secondMotionUrl, { canvasId: canvas.id, params: secondMotionBefore.params, pinned: true }, { method: 'PATCH' });
       assert.equal((await call('/characters/' + tempChar.id, undefined, { method: 'DELETE' })).status, 409);
       const forced = await json<{ deleted: boolean; detachedShotIds: string[] }>(
         '/characters/' + tempChar.id + '?force=true', undefined, { method: 'DELETE' },
       );
       assert.equal(forced.deleted, true);
       assert.deepEqual(forced.detachedShotIds, [secondShot.id]);
+      const afterForce = await json<{ nodes: CanvasNode[] }>(path);
+      const secondKeyframeAfter = afterForce.nodes.find((n) => n.id === secondKeyframeBefore.id)!;
+      const secondMotionAfter = afterForce.nodes.find((n) => n.id === secondMotionBefore.id)!;
+      assert.equal(secondKeyframeAfter.state.dirty, true);
+      assert.equal(secondKeyframeAfter.params.referenceArtifactIds, undefined);
+      assert.doesNotMatch(secondKeyframeAfter.params.prompt ?? '', /临时路人/);
+      assert.equal(secondMotionAfter.state.pinned, true);
+      assert.equal(secondMotionAfter.state.dirty, true);
+      assert.equal(secondMotionAfter.state.rev, secondMotionBefore.state.rev);
+      assert.equal(secondMotionAfter.params.prompt, secondMotionBefore.params.prompt);
+      await json(secondMotionUrl, { canvasId: canvas.id, params: secondMotionBefore.params, pinned: false }, { method: 'PATCH' });
     });
 
     const selection = { canvasId: canvas.id, scopeNodeIds: [node.id] };
     type Receipt = { run: { id: string }; tasks: { id: string; nodeId: string }[] };
     const otherNode = split.nodes.find((item) => item.slotRole === 'motion' && item.sourceShotId === targetShot.id)!;
     const batch = { canvasId: canvas.id, scopeNodeIds: [otherNode.id, node.id] };
-    const quote = async (scope: typeof selection) => runEstimateSchema.parse(await json('/runs/estimate', scope));
+    const quote = async (scope: typeof selection) => {
+      const raw = await json<unknown>('/runs/estimate', scope);
+      assert.doesNotMatch(JSON.stringify(raw), /costMicros|cost_micros|totalCostMicros/);
+      return runEstimateSchema.parse(raw);
+    };
     const balance = () => json<{ balance: number; frozen: number }>('/billing/balance');
     async function assertFullyRefunded(taskId: string) {
       const entries = await db.select().from(ledger).where(eq(ledger.taskId, taskId));
@@ -348,6 +402,26 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       assert.deepEqual(await balance(), before);
     });
 
+    await t.test('孤儿队列运行经 reconcileOrphanRuns 安全取消并全额退款', async () => {
+      const before = await balance();
+      const { quoteDigest } = await quote(selection);
+      const work = await json<Receipt>('/runs', { ...selection, quoteDigest, clientToken: randomUUID() });
+      const redis = new Redis(redisUrl, { maxRetriesPerRequest: null });
+      const generationQueue = new Queue(GENERATION_QUEUE, { connection: redis, prefix: name });
+      try {
+        const queuedJob = await generationQueue.getJob(work.run.id);
+        if (queuedJob) await queuedJob.remove();
+        await db.update(run).set({ updatedAt: new Date(Date.now() - 20 * 60_000) }).where(eq(run.id, work.run.id));
+        const report = await reconcileOrphanRuns({ db, redis, generationQueue, staleAfterMs: 60_000 });
+        assert.ok(report.reconciled.includes(work.run.id));
+      } finally {
+        await generationQueue.close();
+        redis.disconnect();
+      }
+      await assertFullyRefunded(work.tasks[0]!.id);
+      assert.deepEqual(await balance(), before);
+    });
+
     const previousRuns = await db.select().from(run);
     const estimate = await quote(selection);
     assert.equal(estimate.totalPoints, 20);
@@ -390,21 +464,47 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     assert.equal(replay[0]?.artifactId, completed.artifactId);
     assert.equal(replay.at(-1)?.eventType, 'run.completed');
     assert.equal((await createRun()).run.id, runId);
-    assert.deepEqual((await db.select().from(ledger).where(eq(ledger.taskId, taskId))).map(({ kind }) => kind).sort(), ['reserve', 'settle']);
+    const taskLedgerRows = await db.select().from(ledger).where(eq(ledger.taskId, taskId));
+    assert.deepEqual(taskLedgerRows.map(({ kind }) => kind).sort(), ['reserve', 'settle']);
+    assert.equal(taskLedgerRows.find(({ kind }) => kind === 'reserve')?.costMicros, 200_000n);
+    assert.equal(taskLedgerRows.find(({ kind }) => kind === 'settle')?.costMicros, 200_000n);
     assert.equal((await db.select().from(artifact).where(eq(artifact.taskId, taskId))).length, 1);
     const [state] = await db.select().from(nodeState).where(eq(nodeState.nodeId, node.id));
     assert.equal(state?.primaryArtifactId, completed.artifactId);
     assert.equal(state?.status, 'ready');
     assert.ok(state?.consumed);
 
-    await t.test('版本历史按画布与租户隔离，公开流水展示已结算点数并隐藏内部成本', async () => {
+    await t.test('多版本历史按画布与租户隔离，支持回切旧版与恢复跟随最新，公开流水隐藏内部成本', async () => {
       const route = '/nodes/' + node.id + '/artifacts';
       assert.equal((await call(route)).status, 400);
       const history = route + '?canvasId=' + canvas.id;
-      const { artifacts } = await json<{ artifacts: { id: string; rev: number }[] }>(history);
-      assert.equal(artifacts[0]?.id, completed.artifactId);
-      assert.equal(artifacts[0]?.rev, state.rev);
+      const firstHistory = await json<{ artifacts: { id: string; rev: number }[] }>(history);
+      assert.equal(firstHistory.artifacts[0]?.id, completed.artifactId);
+      assert.equal(firstHistory.artifacts[0]?.rev, state.rev);
       assert.equal((await call(history, undefined, { headers: otherHeaders })).status, 404);
+      // 修订参数触发第二版产物，验证多版本列表与主产物回切/传 null 恢复跟随最新。
+      await json(nodeUrl, {
+        canvasId: canvas.id,
+        params: { ...keyframeAfterDialogue.params, prompt: (keyframeAfterDialogue.params.prompt ?? '') + '，细雨反光增强' },
+      }, { method: 'PATCH' });
+      const secondQuote = await quote(selection);
+      const secondRun = await json<Receipt>('/runs', { ...selection, quoteDigest: secondQuote.quoteDigest, clientToken: randomUUID() });
+      const secondEvents = await readEvents(await call('/runs/' + secondRun.run.id + '/events'));
+      const secondCompleted = secondEvents.find((event) => event.taskId === secondRun.tasks[0]!.id && event.status === 'succeeded')!;
+      assert.ok(secondCompleted.artifactId && secondCompleted.artifactId !== completed.artifactId);
+      const multi = await json<{ artifacts: { id: string; rev: number }[] }>(history);
+      assert.equal(multi.artifacts.length, 2);
+      assert.equal(multi.artifacts[0]?.id, secondCompleted.artifactId);
+      assert.equal(multi.artifacts[1]?.id, completed.artifactId);
+      assert.ok(multi.artifacts[0]!.rev > multi.artifacts[1]!.rev);
+      const switchedOld = await json<{ shot: unknown }>('/shots/' + finalTargetShot.id + '/primary', {
+        nodeId: node.id, artifactId: completed.artifactId,
+      });
+      assert.equal(shotSchema.parse(switchedOld.shot).primaryArtifactId, completed.artifactId);
+      const resetFollowLatest = await json<{ shot: unknown }>('/shots/' + finalTargetShot.id + '/primary', {
+        nodeId: node.id, artifactId: null,
+      });
+      assert.equal(shotSchema.parse(resetFollowLatest.shot).primaryArtifactId, null);
       const statement = await json<{ entries: { taskId: string; kind: string; settledPoints: number }[] }>('/billing/ledger');
       assert.doesNotMatch(JSON.stringify(statement), /costMicros|cost_micros|idemKey/);
       assert.equal(statement.entries.find((row) => row.taskId === taskId && row.kind === 'settle')?.settledPoints, 20);
@@ -441,7 +541,9 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     }));
     assert.match(files[1]!.toString(), /<fcpxml version="1.10">/);
     assert.match(files[1]!.toString(), /src="\.\/output\.mp4"/);
-    assert.match(files[2]!.toString(), /00:00:00,000 --> /);
+    const srtText = files[2]!.toString('utf8');
+    assert.match(srtText, /^1\r\n\d{2}:\d{2}:\d{2},\d{3} --> \d{2}:\d{2}:\d{2},\d{3}\r\n阿明：这封信是谁寄来的？\r\n$/);
+    assert.doesNotMatch(srtText, /镜头 \d/);
     const mp4 = join(storage, 'verify.mp4');
     await writeFile(mp4, files[0]!);
     const probe = await runFile('ffprobe', ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', mp4]);
@@ -453,6 +555,36 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     const partial = await call(current.mp4Url!.slice(4), undefined, { headers: { Range: 'bytes=0-15' } });
     assert.equal(partial.status, 206);
     assert.equal((await partial.arrayBuffer()).byteLength, 16);
+
+    await t.test('9:16 竖屏剧集端到端 API→Queue→Worker 导出经 ffprobe 验证 720x1280', async () => {
+      const portrait = await json<{ production: { id: string }; episode: { id: string; aspectRatio?: string } }>(
+        '/productions', { title: '竖屏短剧端到端', targetDurationSeconds: 8, aspectRatio: '9:16' },
+      );
+      assert.equal(portrait.episode.aspectRatio, '9:16');
+      await json('/productions/' + portrait.production.id + '/split', {
+        storyText: '霓虹雨夜里主角转身看见旧车站的钟表停在十二点。', targetDurationSeconds: 8,
+      });
+      const req = await json<{ exportJob: unknown }>('/productions/' + portrait.production.id + '/export', {
+        episodeId: portrait.episode.id, mode: 'animatic', format: 'mp4_bundle',
+      });
+      let job = exportJobSchema.parse(req.exportJob);
+      for (let attempt = 0; attempt < 120 && ['queued', 'running'].includes(job.status); attempt += 1) {
+        await wait(250);
+        job = exportJobSchema.parse(await json('/exports/' + job.exportId));
+      }
+      assert.equal(job.status, 'succeeded', job.errorMessage);
+      const mp4Res = await call(job.mp4Url!.slice(4));
+      assert.equal(mp4Res.status, 200);
+      const portraitMp4 = join(storage, 'verify-9x16.mp4');
+      await writeFile(portraitMp4, Buffer.from(await mp4Res.arrayBuffer()));
+      const portraitProbe = await runFile('ffprobe', [
+        '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', portraitMp4,
+      ]);
+      const vStream = JSON.parse(portraitProbe.stdout).streams[0];
+      assert.deepEqual([vStream.width, vStream.height], [720, 1280]);
+      const fcpxmlRes = await call(job.fcpxmlUrl!.slice(4));
+      assert.match(await fcpxmlRes.text(), /width="720" height="1280"/);
+    });
 
     await json(nodeUrl, { ...nodeInput, params: { prompt: '出售身份证号码' } }, { method: 'PATCH' });
     const beforeFailure = await balance();
