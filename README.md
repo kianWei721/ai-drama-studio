@@ -58,11 +58,11 @@ S3 协议 BlobStore：CN 用 OSS/TOS，Global 用 Cloudflare R2     packages/ada
 
 ## 本地开发与验证
 
-依赖：Node.js 22+、Docker（PostgreSQL 16 + Redis 7）、FFmpeg。
+依赖：Node.js >= 24.12.0, npm 11.x、Docker（PostgreSQL 16 + Redis 7）、FFmpeg。
 
 ```powershell
 # 启动本地数据库与 Redis
-docker compose up -d
+docker compose -f deploy/docker-compose.yml up -d
 
 # 安装依赖并运行全仓门禁
 npm.cmd install
