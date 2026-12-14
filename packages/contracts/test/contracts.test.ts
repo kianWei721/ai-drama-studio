@@ -4,8 +4,10 @@ import {
   ALLOWED_KIND_INTENT, MEDIA_KINDS, NODE_INTENTS, NODE_KINDS, RUN_STATUSES, SHOT_ANGLES,
   SHOT_SIZES, TASK_STATUSES, bindingSchema, canonicalParamsSchema, engineCapabilitySchema,
   ledgerEntrySchema, nodeKindSchema, nodeStateSchema, productionRunsResponseSchema,
-  publicEngineCapabilitySchema, readRuntimeProfile, regionCodeSchema, runDiagnosticsSchema,
-  runEstimateSchema, sanitizeDiagnosticText, TASK_RETRY_MODES, toPublicEngineCapability,
+  publicEngineCapabilitySchema, publicScriptAnalysisRecordSchema, rawAnalysisOutputSchema,
+  readRuntimeProfile, regionCodeSchema, REVIEW_DECISION_KINDS, REVIEW_TARGET_KINDS,
+  RUBRIC_DIMENSIONS, RUBRIC_RATINGS, runDiagnosticsSchema, runEstimateSchema,
+  sanitizeDiagnosticText, STRUCTURE_ITEM_KEYS, TASK_RETRY_MODES, toPublicEngineCapability,
 } from '../src/index.ts';
 
 test('固定区域、节点种类和意图的契约', () => {
@@ -241,4 +243,67 @@ test('F05/F06 脱敏摘要与运行诊断契约禁止凭证、costMicros 及原�
       ledger: [{ ...diagPayload.tasks[0]!.ledger[0]!, idemKey: 'secret-idem' }],
     }],
   }).success, false);
+});
+
+test('阶段二选题分析契约：固定量表枚举、拒绝爆款概率字段并严格裁剪 costMicros', () => {
+  assert.deepEqual(STRUCTURE_ITEM_KEYS, ['opening', 'goal', 'conflict', 'turning_point', 'production_challenges']);
+  assert.deepEqual(RUBRIC_DIMENSIONS, ['opening_conflict', 'character_goal', 'complex_shots', 'budget_risk']);
+  assert.deepEqual(RUBRIC_RATINGS, ['clear', 'uncertain', 'missing_evidence']);
+  assert.deepEqual(REVIEW_TARGET_KINDS, ['structure_item', 'character', 'place', 'rubric_dimension']);
+  assert.deepEqual(REVIEW_DECISION_KINDS, ['accept', 'edit', 'reject']);
+
+  const rawOutput = {
+    structure: [{
+      key: 'opening',
+      summary: '雨夜站台拾信开场',
+      evidenceStatus: 'supported',
+      citations: [{ quote: '暴雨夜里邮差在站台灯下拆开信封' }],
+    }],
+    characters: [{ name: '邮差', aliases: ['阿信'], description: '夜班邮差', citations: [] }],
+    places: [{ name: '旧站台', description: '雨夜车站', citations: [] }],
+    rubric: [{
+      dimension: 'opening_conflict',
+      rating: 'clear',
+      rationale: '开篇即建立悬念事件',
+      constraints: ['雨夜反光控制'],
+      uncertainties: [],
+      citations: [{ quote: '暴雨夜里邮差在站台灯下拆开信封' }],
+    }],
+  };
+  assert.equal(rawAnalysisOutputSchema.safeParse(rawOutput).success, true);
+  // 禁止爆款概率/玄学打分字段
+  assert.equal(rawAnalysisOutputSchema.safeParse({
+    ...rawOutput,
+    rubric: [{ ...rawOutput.rubric[0]!, viralProbability: 0.92 }],
+  }).success, false);
+
+  const now = '2026-12-14T10:00:00.000Z';
+  const publicAnalysis = {
+    id: '01ARZ3NDEKTSV4RRFFQ69G5FA1',
+    candidateId: '01ARZ3NDEKTSV4RRFFQ69G5FA2',
+    sourceRev: 1,
+    dirty: false,
+    status: 'succeeded',
+    engineId: 'cn.zhipu.glm-5-3-flash',
+    templateVersion: 'intake_analysis.v1',
+    latencyMs: 320,
+    promptTokens: null,
+    completionTokens: null,
+    totalTokens: null,
+    currency: 'CNY',
+    points: 0,
+    validationSummary: {
+      schemaValid: true,
+      totalCitations: 1,
+      validCitations: 1,
+      rejectedCitations: 0,
+      downgradedClaims: 0,
+      rejectedDetails: [],
+    },
+    result: null,
+    errorSummary: null,
+    createdAt: now,
+  };
+  assert.equal(publicScriptAnalysisRecordSchema.safeParse(publicAnalysis).success, true);
+  assert.equal(publicScriptAnalysisRecordSchema.safeParse({ ...publicAnalysis, costMicros: 1000 }).success, false);
 });

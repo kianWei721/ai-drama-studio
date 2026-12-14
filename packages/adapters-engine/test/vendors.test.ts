@@ -163,3 +163,36 @@ test('MockVendorAdapter 直接使用本地夹具和存储端口', async () => {
   assert.equal((await local.generate(request(capability.engineId))).storageKey, 'saved');
   assert.deepEqual(data.saved, [png]);
 });
+
+test('智谱文本分析 analyzeText 透传 JSON、提取 usage、重试 429 并受区域门禁约束', async () => {
+  const calls = recordedFetch([
+    new Response('rate limited', { status: 429 }),
+    Response.json({
+      choices: [{ message: { content: '{"structure":[],"characters":[],"places":[],"rubric":[]}' } }],
+      usage: { prompt_tokens: 128, completion_tokens: 64, total_tokens: 192 },
+    }),
+  ]);
+  const { text } = createZhipuAdapters({ apiKey: 'mock', ...calls, ...store('text/plain') });
+  const registry = scopedRegistry('cn', CN_LAUNCH_CAPABILITIES, [text]);
+  const resolved = registry.resolve({ engineId: 'cn.zhipu.glm-5-3-flash' }, 'text')!;
+  assert.ok(resolved.analyzeText);
+  const res = await resolved.analyzeText({
+    scope: { tenantId: scope.tenantId, region: 'cn' },
+    engineRef: { engineId: 'cn.zhipu.glm-5-3-flash' },
+    templateVersion: 'intake_analysis.v1',
+    systemPrompt: 'sys',
+    userPrompt: 'usr',
+  });
+  assert.equal(calls.calls.length, 2);
+  assert.equal(res.engineId, 'cn.zhipu.glm-5-3-flash');
+  assert.deepEqual(res.usage, { promptTokens: 128, completionTokens: 64, totalTokens: 192 });
+  assert.match(res.rawText, /"structure"/);
+
+  await assert.rejects(resolved.analyzeText({
+    scope: { tenantId: scope.tenantId, region: 'global' },
+    engineRef: { engineId: 'cn.zhipu.glm-5-3-flash' },
+    templateVersion: 'intake_analysis.v1',
+    systemPrompt: 'sys',
+    userPrompt: 'usr',
+  }), /区域路由不匹配/);
+});
