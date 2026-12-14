@@ -6,8 +6,8 @@ const env = { POSTGRES_PORT: '15432', REDIS_PORT: '16379', ...process.env };
 const children = new Set();
 let stopping = false;
 
-function launch(command, args, cwd = root) {
-  const child = spawn(command, args, { cwd, env, stdio: 'inherit', windowsHide: true });
+function launch(command, args, cwd = root, options = {}) {
+  const child = spawn(command, args, { cwd, env, stdio: 'inherit', windowsHide: true, ...options });
   children.add(child);
   return new Promise((resolve, reject) => {
     child.once('error', (error) => {
@@ -27,11 +27,19 @@ function stop() {
   for (const child of children) child.kill();
 }
 
+function launchBuild() {
+  if (process.env.npm_execpath) {
+    return launch(process.execPath, [process.env.npm_execpath, 'run', 'build']);
+  }
+  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  return launch(npmCmd, ['run', 'build'], root, { shell: process.platform === 'win32' });
+}
+
 process.once('SIGINT', stop);
 process.once('SIGTERM', stop);
 try {
   await launch('docker', ['compose', '-f', 'deploy/docker-compose.yml', 'up', '-d', '--wait']);
-  if (!stopping) await launch(process.execPath, [process.env.npm_execpath, 'run', 'build']);
+  if (!stopping) await launchBuild();
   if (!stopping) {
     await Promise.race([
       launch(process.execPath, ['--use-env-proxy', 'apps/api/dist/main.js']),
