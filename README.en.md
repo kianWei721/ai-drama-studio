@@ -60,11 +60,11 @@ S3-compatible BlobStore (OSS/TOS in CN, Cloudflare R2 Global) packages/adapters-
 
 ## Local Development & Verification
 
-Prerequisites: Node.js 22+, Docker (PostgreSQL 16 + Redis 7), and FFmpeg.
+Prerequisites: Node.js >= 24.12.0, npm 11.x, Docker (PostgreSQL 16 + Redis 7), and FFmpeg.
 
 ```powershell
 # Start local PostgreSQL 16 & Redis 7
-docker compose up -d
+docker compose -f deploy/docker-compose.yml up -d
 
 # Install dependencies and run workspace verification gates
 npm.cmd install
