@@ -68,15 +68,22 @@ export async function appendLedgerEntry(tx: DbTransaction, scope: RepositoryScop
     const frozen = -reserve.computePoints;
     if (input.kind === 'settle') {
       if (status !== 'succeeded') throw new Error('任务成功后才能结算');
-      if (entries.some((entry) => entry.kind === 'refund') || input.settledPoints > frozen) {
-        throw new Error('冻结金额不足或任务已退款');
+      if (entries.some((entry) => entry.kind === 'settle' || entry.kind === 'refund') || input.settledPoints > frozen) {
+        throw new Error('冻结金额不足、任务已结算或已退款');
       }
     } else {
+      if (entries.some((entry) => entry.kind === 'refund')) {
+        throw new Error('任务已完成退款，禁止重复退款');
+      }
       const settled = entries.find((entry) => entry.kind === 'settle');
       if (!['failed', 'canceled', 'skipped'].includes(status) && !(status === 'succeeded' && settled)) {
         throw new Error('退款要求任务已结算或已终止');
       }
-      if (input.computePoints !== frozen - (settled?.settledPoints ?? 0)) throw new Error('退款必须等于冻结金额的未使用部分');
+      const refundable = frozen - (settled?.settledPoints ?? 0);
+      if (settled && refundable <= 0) {
+        throw new Error('任务已全额结算，无需退款');
+      }
+      if (input.computePoints !== refundable) throw new Error('退款必须等于冻结金额的未使用部分');
     }
   }
 

@@ -2,9 +2,10 @@ import { publicEngineCapabilitySchema, runEstimateSchema, runProgressEventSchema
 import type {
   AspectRatio, Binding, CanonicalParams, CreateRunRequest, DirectorPresetId, EngineRef,
   ExportJob, ExportRequest, MediaKind, PublicEngineCapability, RegionCode, RunEstimate,
-  RunProgressEvent, RunStatus, Shot, ShotAngle, ShotBudget, ShotSize, SplitStoryRequest,
+  RunProgressEvent, RunStatus, Shot, ShotAngle, ShotBudget, ShotSize, SplitStoryRequest, TaskStatus,
 } from '@ai-drama-studio/contracts';
 import type { CanvasNode } from '@ai-drama-studio/domain';
+import { reconnectDelayMs } from './run-progress.ts';
 
 
 
@@ -188,7 +189,8 @@ export async function estimateRun(body: EstimateRunInput): Promise<RunEstimate> 
   return result.data;
 }
 
-export type CreateRunResponse = { run: { id: string; status: RunStatus }; tasks: readonly unknown[] };
+export type CreateRunTaskSummary = { id: string; nodeId: string; status: TaskStatus; progress: number };
+export type CreateRunResponse = { run: { id: string; status: RunStatus }; tasks: readonly CreateRunTaskSummary[] };
 
 export async function createRun(body: CreateRunRequest): Promise<CreateRunResponse> {
   const normalized = { canvasId: body.canvasId, clientToken: body.clientToken, scopeNodeIds: [...body.scopeNodeIds].sort() };
@@ -201,79 +203,128 @@ export async function createRun(body: CreateRunRequest): Promise<CreateRunRespon
   });
 }
 
+const SSE_CONNECT_TIMEOUT_MS = 10_000;
+const SSE_HEARTBEAT_TIMEOUT_MS = 35_000;
+const MAX_SEEN_EVENT_IDS = 512;
+
 export function subscribeRunEvents(
   runId: string,
   onEvent: (event: RunProgressEvent) => void,
   onDisconnect: (error: unknown) => void,
 ): () => void {
-  const controller = new AbortController();
+  const outer = new AbortController();
+  let attemptController: AbortController | null = null;
   let lastEventId = '';
+  const seenEventIds = new Set<string>();
   let retries = 0;
   let retryTimer: number | undefined;
 
-  async function connect() {
-    const headers = new Headers({ accept: 'text/event-stream', 'x-studio-client': 'web' });
-    if (lastEventId) headers.set('Last-Event-ID', lastEventId);
-    const response = await fetch(`${apiBaseUrl}/runs/${encodeURIComponent(runId)}/events`, {
-      credentials: 'include', headers, signal: controller.signal,
-    });
-    if (!response.ok) throw toApiError(safeJson(await response.text()), response.status);
-    if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
-      throw new ApiError('后端未返回生成进度事件流', 'invalid_event_stream');
+  function rememberEventId(id: string) {
+    if (seenEventIds.size >= MAX_SEEN_EVENT_IDS) {
+      const oldest = seenEventIds.values().next().value;
+      if (oldest !== undefined) seenEventIds.delete(oldest);
     }
+    seenEventIds.add(id);
+  }
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let data: string[] = [];
-    let eventId: string | undefined;
+  async function connect() {
+    const local = new AbortController();
+    attemptController = local;
+    const abortLocal = () => local.abort();
+    outer.signal.addEventListener('abort', abortLocal, { once: true });
+    let idleTimer: number | undefined;
+    let timedOut = false;
+    const armTimeout = (ms: number) => {
+      window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(() => {
+        timedOut = true;
+        local.abort();
+      }, ms);
+    };
     try {
-      while (!controller.signal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        // 事件与 UTF-8 字符均可能跨网络分块，收到空行后才分发事件。
-        let end: number;
-        while (!controller.signal.aborted && (end = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, end).replace(/\r$/, '');
-          buffer = buffer.slice(end + 1);
-          if (line.startsWith('id:') && !line.includes('\0')) eventId = line.slice(3).replace(/^ /, '');
-          if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
-          if (line !== '') continue;
-          const duplicate = !!eventId && eventId === lastEventId;
-          lastEventId = eventId ?? lastEventId;
-          eventId = undefined;
-          const message = data.join('\n');
-          data = [];
-          if (!message || duplicate) continue;
-          const parsed = runProgressEventSchema.safeParse(safeJson(message));
-          if (!parsed.success || parsed.data.runId !== runId) continue;
-          retries = 0;
-          onEvent(parsed.data);
-        }
+      const headers = new Headers({ accept: 'text/event-stream', 'x-studio-client': 'web' });
+      if (lastEventId) headers.set('Last-Event-ID', lastEventId);
+      armTimeout(SSE_CONNECT_TIMEOUT_MS);
+      const response = await fetch(`${apiBaseUrl}/runs/${encodeURIComponent(runId)}/events`, {
+        credentials: 'include', headers, signal: local.signal,
+      });
+      if (!response.ok) throw toApiError(safeJson(await response.text()), response.status);
+      if (!response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
+        throw new ApiError('后端未返回生成进度事件流', 'invalid_event_stream');
       }
+      retries = 0;
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let data: string[] = [];
+      let eventId: string | undefined;
+      try {
+        while (!local.signal.aborted && !outer.signal.aborted) {
+          armTimeout(SSE_HEARTBEAT_TIMEOUT_MS);
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          // 事件与 UTF-8 字符均可能跨网络分块，收到空行后才分发事件。
+          let end: number;
+          while (!outer.signal.aborted && (end = buffer.indexOf('\n')) >= 0) {
+            const line = buffer.slice(0, end).replace(/\r$/, '');
+            buffer = buffer.slice(end + 1);
+            if (line.startsWith('id:') && !line.includes('\0')) eventId = line.slice(3).replace(/^ /, '');
+            if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+            if (line !== '') continue;
+            const duplicate = !!eventId && seenEventIds.has(eventId);
+            if (eventId) {
+              lastEventId = eventId;
+              rememberEventId(eventId);
+            }
+            eventId = undefined;
+            const message = data.join('\n');
+            data = [];
+            if (!message || duplicate) continue;
+            const parsed = runProgressEventSchema.safeParse(safeJson(message));
+            if (!parsed.success || parsed.data.runId !== runId) continue;
+            retries = 0;
+            onEvent(parsed.data);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if (timedOut && !outer.signal.aborted) {
+        throw new ApiError('生成进度连接心跳超时', 'event_stream_timeout', true);
+      }
+      if (!outer.signal.aborted) throw new ApiError('生成进度连接已断开', 'event_stream_closed', true);
+    } catch (error) {
+      if (timedOut && !outer.signal.aborted) {
+        throw new ApiError('生成进度连接超时', 'event_stream_timeout', true);
+      }
+      throw error;
     } finally {
-      reader.releaseLock();
+      window.clearTimeout(idleTimer);
+      outer.signal.removeEventListener('abort', abortLocal);
+      if (attemptController === local) attemptController = null;
     }
-    if (!controller.signal.aborted) throw new ApiError('生成进度连接已断开', 'event_stream_closed', true);
   }
 
   function start() {
     void connect().catch((error: unknown) => {
-      if (controller.signal.aborted) return;
+      if (outer.signal.aborted) return;
       if ((error instanceof ApiError && !error.retryable) || retries >= 3) {
         onDisconnect(error);
         return;
       }
+      const delay = reconnectDelayMs(retries);
       retries += 1;
-      retryTimer = window.setTimeout(start, 1_500);
+      retryTimer = window.setTimeout(start, delay);
     });
   }
 
   start();
   return () => {
     window.clearTimeout(retryTimer);
-    controller.abort();
+    attemptController?.abort();
+    outer.abort();
   };
 }
 

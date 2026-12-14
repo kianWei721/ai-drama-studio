@@ -17,7 +17,7 @@ import {
   composeShotPrompt, computeShotBudget, normalizeShotDurations, projectShotToNodes,
 } from '@ai-drama-studio/domain';
 import type { CastSubject } from '@ai-drama-studio/domain';
-import { KEYFRAME_ENGINE, MOTION_ENGINE, SPLIT_ENGINE, hashKey, liveScope, mockShots } from '@ai-drama-studio/worker';
+import { KEYFRAME_ENGINE, MOTION_ENGINE, SPLIT_ENGINE, hashKey, liveScope, mockShots, repositoryConnection } from '@ai-drama-studio/worker';
 import { wireEpisode, wireGraph, wireNode, wireShot } from '../../serializers.ts';
 import { apiError, found, parse, Studio } from '../../studio.module.ts';
 
@@ -74,26 +74,33 @@ class ProductionController {
   @Get(':id')
   async detail(@Req() request: FastifyRequest, @Param('id') id: string) {
     const scope = await this.studio.scope(request);
-    const result = await loadProduction(this.studio.db, scope, id);
-    const graph = found(await new StageRepository(this.studio.db, scope).getCanvas(result.canvas.id), '画布');
-    const shots = (await result.plan.listShots(result.episode.id)).map(wireShot);
-    const casts = await new AssetRepository(this.studio.db, scope).listShotCasts(shots.map(s => s.id));
-    const fixedIds = shots.flatMap(s => s.primaryArtifactId ? [s.primaryArtifactId] : []);
-    const outputs = await this.studio.db.select({ mediaKind: artifact.mediaKind, nodeId: artifact.nodeId, artifactId: artifact.id, blobDigest: artifact.blobDigest })
-      .from(artifact).where(and(liveScope(artifact, scope), eq(artifact.canvasId, result.canvas.id),
-        inArray(artifact.id, fixedIds.concat(graph.nodes.flatMap(n => n.state.primaryArtifactId ? [n.state.primaryArtifactId] : [])))));
-    const [active] = await this.studio.db.select().from(run).where(and(liveScope(run, scope),
-      eq(run.canvasId, result.canvas.id), notInArray(run.status, [...TERMINAL_RUN_STATUSES]))).limit(1);
-    return {
-      casts, artifacts: Object.fromEntries(outputs.flatMap(o => {
-        const current = graph.nodes.find(n => n.id === o.nodeId)?.state.primaryArtifactId === o.artifactId;
-        return [[o.artifactId, o], ...(current ? [[o.nodeId, o]] : [])];
-      })),
-      activeRun: active ? { runId: active.id, scopeNodeIds: active.scopeJson, status: active.status, demo: false } : null,
-      production: { id, title: result.production.title }, episode: wireEpisode(result.episode),
-      canvas: { id: result.canvas.id, productionId: id, episodeId: result.episode.id },
-      shots, ...wireGraph(graph),
-    };
+    return this.studio.db.transaction(async (tx) => {
+      const db = repositoryConnection(tx);
+      const result = await loadProduction(db, scope, id);
+      const graph = found(await new StageRepository(db, scope).getCanvas(result.canvas.id), '画布');
+      const shots = (await result.plan.listShots(result.episode.id)).map(wireShot);
+      const casts = await new AssetRepository(db, scope).listShotCasts(shots.map(s => s.id));
+      const artifactIds = [
+        ...shots.flatMap(s => s.primaryArtifactId ? [s.primaryArtifactId] : []),
+        ...graph.nodes.flatMap(n => n.state.primaryArtifactId ? [n.state.primaryArtifactId] : []),
+      ];
+      const outputs = artifactIds.length
+        ? await db.select({ mediaKind: artifact.mediaKind, nodeId: artifact.nodeId, artifactId: artifact.id, blobDigest: artifact.blobDigest })
+          .from(artifact).where(and(liveScope(artifact, scope), eq(artifact.canvasId, result.canvas.id), inArray(artifact.id, artifactIds)))
+        : [];
+      const [active] = await db.select().from(run).where(and(liveScope(run, scope),
+        eq(run.canvasId, result.canvas.id), notInArray(run.status, [...TERMINAL_RUN_STATUSES]))).limit(1);
+      return {
+        casts, artifacts: Object.fromEntries(outputs.flatMap(o => {
+          const current = graph.nodes.find(n => n.id === o.nodeId)?.state.primaryArtifactId === o.artifactId;
+          return [[o.artifactId, o], ...(current ? [[o.nodeId, o]] : [])];
+        })),
+        activeRun: active ? { runId: active.id, scopeNodeIds: active.scopeJson, status: active.status, demo: false } : null,
+        production: { id, title: result.production.title }, episode: wireEpisode(result.episode),
+        canvas: { id: result.canvas.id, productionId: id, episodeId: result.episode.id },
+        shots, ...wireGraph(graph),
+      };
+    }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
   }
 
   @Post(':id/split')

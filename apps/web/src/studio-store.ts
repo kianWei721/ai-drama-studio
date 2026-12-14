@@ -8,6 +8,11 @@ import type {
 import {
   composeShotPrompt, computeDirty, DIRECTOR_PRESETS, projectShotToNodes,
 } from '@ai-drama-studio/domain';
+import {
+  aggregateShotStatuses, mapTaskStatusToShotStatus, reconnectDelayMs,
+  shouldAcceptClientTaskEvent, shouldApplyProductionRefresh,
+} from './run-progress.ts';
+import type { TaskProgressMark } from './run-progress.ts';
 import type { BindShotCastInput } from './api-client.ts';
 import type { CanvasNode, CastSubject } from '@ai-drama-studio/domain';
 import {
@@ -47,16 +52,6 @@ export type ExportMode = ExportRequest['mode'];
 export const SHOT_STATUS_LABELS: Record<ShotStatus, string> = {
   draft: '待生成', queued: '排队中', rendering: '生成中', ready: '已就绪', failed: '失败',
 };
-
-const PROGRESS_TO_SHOT_STATUS: Record<string, ShotStatus> = {
-  pending: 'queued', planning: 'rendering', queued: 'queued', submitted: 'rendering',
-  running: 'rendering', retrying: 'rendering', paused: 'queued', succeeded: 'ready',
-  failed: 'failed', canceled: 'draft', cancelled: 'draft', skipped: 'failed',
-};
-
-function progressToShotStatus(status: TaskStatus | RunStatus): ShotStatus {
-  return PROGRESS_TO_SHOT_STATUS[status] ?? 'rendering';
-}
 
 export function isRunInFlight(run: ActiveRun | null): boolean {
   return run !== null && (run.status === 'pending' || run.status === 'planning' || run.status === 'running' || run.status === 'paused');
@@ -168,15 +163,11 @@ function projectWorkspace(shots: readonly Shot[], engines: readonly PublicEngine
 
 // 服务端镜头只保存主产物选择，刷新时从可视节点恢复工作台状态。
 function restoreShots(detail: { shots: Shot[]; nodes: CanvasNode[] }) {
-  return detail.shots.map(shot => {
-    const statuses = detail.nodes.filter(n => n.sourceShotId === shot.id && n.kind === 'visual').map(n => n.state.status);
-    const status = (['rendering', 'queued', 'failed', 'ready'] as const).find(s => statuses.includes(s));
-    return status ? { ...shot, status } : shot;
-  });
+  return aggregateShotStatuses(detail.shots, detail.nodes);
 }
 
-function updateShotStatus(shots: Shot[], node: CanvasNode | undefined, status: ShotStatus): Shot[] {
-  return shots.map((shot) => shot.id === node?.sourceShotId ? { ...shot, status } : shot);
+function updateShotStatus(shots: Shot[], nodes: readonly CanvasNode[]): Shot[] {
+  return aggregateShotStatuses(shots, nodes);
 }
 
 function upstreamRevs(nodeId: string, nodes: readonly CanvasNode[], bindings: readonly Binding[]) {
@@ -290,7 +281,8 @@ type StudioState = {
   confirmEstimate(): Promise<void>;
   promoteNodeToShotPrimary(shotId: string, nodeId: string): Promise<void>;
   triggerExport(mode: ExportMode): Promise<void>;
-  refreshProduction(): Promise<void>;
+  refreshProduction(options?: { force?: boolean }): Promise<void>;
+  applyCancelResult(runId: string, status: RunStatus): void;
   setAssetDrawerOpen(open: boolean): void;
   loadProductionAssets(productionId?: string): Promise<void>;
   uploadReferenceFile(file: File): Promise<{ artifactId: string; url: string } | null>;
@@ -317,7 +309,12 @@ let bootStarted = false;
 let demoRunTimers: number[] = [];
 let demoExportTimers: number[] = [];
 let exportPollTimer: number | null = null;
+let refreshRetryTimer: number | null = null;
+let refreshSeq = 0;
 let sseClose: (() => void) | null = null;
+let sseTaskMarks = new Map<string, TaskProgressMark>();
+let sseWatchedRunId: string | null = null;
+let sseOuterRetries = 0;
 let toastSeed = 0;
 let estimateClientToken: string | null = null;
 let reconnectWorkspace: Pick<StudioState, 'productionId' | 'artifacts' | 'exportJob'> | null = null;
@@ -406,6 +403,14 @@ export const useStudioStore = create<StudioState>()((set, get) => {
     demoExportTimers = [];
     sseClose?.();
     sseClose = null;
+    sseWatchedRunId = null;
+    sseTaskMarks = new Map();
+    sseOuterRetries = 0;
+    refreshSeq += 1;
+    if (refreshRetryTimer !== null) {
+      window.clearTimeout(refreshRetryTimer);
+      refreshRetryTimer = null;
+    }
     if (exportPollTimer !== null) {
       window.clearTimeout(exportPollTimer);
       exportPollTimer = null;
@@ -437,13 +442,16 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           : { ...node.state, rev: node.state.rev + 1, dirty: true, status: 'draft' as const };
         updated = { ...node, params, ...(engineRef && { engineRef }), state };
       }
-      set((state) => ({
-        nodes: mergeNode(state.nodes, updated),
-        shots: updated.state.status === node.state.status
-          ? state.shots
-          : updateShotStatus(state.shots, updated, updated.state.status),
-        ...clearedEstimate, busy: false, busyLabel: '',
-      }));
+      set((state) => {
+        const nextNodes = mergeNode(state.nodes, updated);
+        return {
+          nodes: nextNodes,
+          shots: updated.state.status === node.state.status
+            ? state.shots
+            : updateShotStatus(state.shots, nextNodes),
+          ...clearedEstimate, busy: false, busyLabel: '',
+        };
+      });
       showToast(message, 'success');
       return true;
     } catch (error) {
@@ -456,7 +464,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
     set((state) => {
       const nodes = state.nodes.map((node) =>
         node.id === nodeId ? { ...node, state: { ...node.state, status } } : node);
-      return { nodes, shots: updateShotStatus(state.shots, nodes.find((node) => node.id === nodeId), status) };
+      return { nodes, shots: updateShotStatus(state.shots, nodes) };
     });
   }
 
@@ -481,7 +489,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         : node);
       return {
         nodes,
-        shots: updateShotStatus(state.shots, nodes.find((node) => node.id === nodeId), 'ready'),
+        shots: updateShotStatus(state.shots, nodes),
         artifacts: { ...state.artifacts, [nodeId]: { artifactId, blobDigest: null } },
       };
     });
@@ -558,22 +566,42 @@ export const useStudioStore = create<StudioState>()((set, get) => {
   }
 
   function watchRun(runId: string) {
+    if (sseWatchedRunId !== runId) {
+      sseWatchedRunId = runId;
+      sseTaskMarks = new Map();
+      sseOuterRetries = 0;
+    }
     sseClose?.();
     sseClose = subscribeRunEvents(runId, handleProgressEvent, error => {
       if (error instanceof ApiError && !error.retryable) {
+        sseClose = null;
         set({ activeRun: null, errorBanner: '无法继续读取进度，请重新登录后打开该作品。' });
+        if (error.status !== 401 && error.status !== 403) {
+          void get().refreshProduction({ force: true });
+        }
         return;
       }
       if (get().activeRun?.runId !== runId || !isRunInFlight(get().activeRun)) return;
+      if (sseOuterRetries >= 8) {
+        sseClose = null;
+        set({ errorBanner: '生成进度重连多次失败，请检查网络或刷新页面核对服务端状态。' });
+        void get().refreshProduction({ force: true });
+        return;
+      }
+      const delay = reconnectDelayMs(sseOuterRetries);
+      sseOuterRetries += 1;
       set({ errorBanner: '生成进度连接中断，正在重连，仍可取消排队任务。' });
-      const timer = window.setTimeout(() => watchRun(runId), 3000);
+      const timer = window.setTimeout(() => {
+        if (get().activeRun?.runId === runId && isRunInFlight(get().activeRun)) watchRun(runId);
+      }, delay);
       sseClose = () => window.clearTimeout(timer);
     });
   }
 
   function handleProgressEvent(event: RunProgressEvent) {
     const activeRun = get().activeRun;
-    if (!activeRun || activeRun.runId !== event.runId) return;
+    if (!activeRun || activeRun.runId !== event.runId || !isRunInFlight(activeRun)) return;
+    sseOuterRetries = 0;
     if (event.eventType === 'run.completed') {
       const status = runStatusSchema.safeParse(event.status);
       if (!status.success || isRunInFlight({ ...activeRun, status: status.data })) return;
@@ -584,28 +612,40 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         activeRun: state.activeRun?.runId === event.runId
           ? { ...state.activeRun, status: runStatus }
           : state.activeRun,
+        ...(state.errorBanner?.includes('生成进度') ? { errorBanner: null } : {}),
       }));
       showToast(
         runStatus === 'succeeded' ? '本轮生成完成' : runStatus === 'cancelled' ? '已取消排队任务并退还冻结点数' : event.errorMessage ?? `本轮生成结束：${runStatus}`,
         runStatus === 'succeeded' ? 'success' : 'info',
       );
-      void get().refreshProduction();
+      void get().refreshProduction({ force: true });
       return;
     }
     if (!event.nodeId) return;
+    if (get().errorBanner?.includes('生成进度')) {
+      set({ errorBanner: null });
+    }
+    const taskKey = event.taskId ?? event.nodeId;
+    const nextStatus = event.status as TaskStatus;
+    const mark: TaskProgressMark = { status: nextStatus, timestamp: event.timestamp };
+    if (!shouldAcceptClientTaskEvent(sseTaskMarks.get(taskKey), mark)) return;
+    sseTaskMarks.set(taskKey, mark);
+
     const nodeId = event.nodeId;
-    const shotStatus = progressToShotStatus(event.status);
     set((state) => {
       const node = state.nodes.find((entry) => entry.id === nodeId);
       if (!node) return state;
       const previous = state.artifacts[nodeId];
       const artifactId = event.artifactId ?? previous?.artifactId ?? node.state.primaryArtifactId;
       const blobDigest = event.blobDigest ?? (artifactId === previous?.artifactId ? previous.blobDigest : null);
+      const shotStatus = mapTaskStatusToShotStatus(nextStatus, Boolean(artifactId));
       const updated = { ...node, state: { ...node.state, status: shotStatus, primaryArtifactId: artifactId } };
+      const nextNodes = mergeNode(state.nodes, updated);
       return {
-        nodes: mergeNode(state.nodes, updated),
-        shots: updateShotStatus(state.shots, updated, shotStatus),
+        nodes: nextNodes,
+        shots: updateShotStatus(state.shots, nextNodes),
         artifacts: artifactId || blobDigest ? { ...state.artifacts, [nodeId]: { artifactId, blobDigest } } : state.artifacts,
+        ...(state.errorBanner?.includes('生成进度') ? { errorBanner: null } : {}),
         ...(event.errorMessage && shotStatus === 'failed' ? { errorBanner: event.errorMessage } : {}),
       };
     });
@@ -656,7 +696,10 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         ]);
         const lastWorkspace = reconnectWorkspace ?? { productionId: sessionStorage.getItem('studio-production'), exportJob: null };
         const detail = lastWorkspace?.productionId ? await getProduction(lastWorkspace.productionId).catch((error: unknown) => {
-          if (error instanceof ApiError && [401, 404].includes(error.status)) return null;
+          if (error instanceof ApiError && [401, 404].includes(error.status)) {
+            sessionStorage.removeItem('studio-production');
+            return null;
+          }
           throw error;
         }) : null;
         const exportJob = detail ? lastWorkspace?.exportJob ?? null : null;
@@ -873,25 +916,43 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       set({ busy: true, busyLabel: '提交生成', errorBanner: null });
       if (connection === 'online' && canvasId) {
         try {
-          const { run } = await createRun({
+          const { run, tasks } = await createRun({
             canvasId,
             scopeNodeIds,
             clientToken: estimateClientToken, quoteDigest: estimate.quoteDigest,
           });
           sseClose?.();
+          sseWatchedRunId = run.id;
+          sseTaskMarks = new Map();
+          sseOuterRetries = 0;
           const nextRun = { runId: run.id, status: run.status, scopeNodeIds, demo: false };
           set({
             activeRun: nextRun, ...clearedEstimate, busy: false, busyLabel: '',
           });
           if (isRunInFlight(nextRun)) {
-            scopeNodeIds.forEach((id) => markNodeStatus(id, 'queued'));
+            const byNode = new Map(tasks.map((task) => [task.nodeId, task]));
+            // 仅按服务端返回状态做乐观展示，不预填 sseTaskMarks，避免阻断 SSE 首帧快照中的产物与错误信息。
+            for (const id of scopeNodeIds) {
+              const task = byNode.get(id);
+              const status: TaskStatus = task?.status ?? 'queued';
+              const node = get().nodes.find((entry) => entry.id === id);
+              markNodeStatus(id, mapTaskStatusToShotStatus(status, Boolean(node?.state.primaryArtifactId)));
+            }
             watchRun(run.id);
             showToast('生成已提交', 'success');
           } else {
-            void get().refreshProduction();
+            void get().refreshProduction({ force: true });
           }
         } catch (error) {
-          fail(error);
+          if (isBackendUnavailable(error) || (error instanceof ApiError && error.code === 'timeout')) {
+            set({
+              busy: false,
+              busyLabel: '',
+              errorBanner: '提交生成未确认结果，请重新点击「确认生成」安全重试（沿用同一防重令牌，不会重复扣费）。',
+            });
+          } else {
+            fail(error);
+          }
         }
         return;
       }
@@ -961,30 +1022,77 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       startDemoExport(job);
     },
 
-    refreshProduction: async () => {
+    refreshProduction: async (options) => {
       const { productionId, connection, shots, nodes, activeRun } = get();
       if (!productionId || connection !== 'online') return;
-      try {
-        const detail = await getProduction(productionId);
-        set((state) => {
-          if (state.productionId !== productionId || state.shots !== shots || state.nodes !== nodes || state.activeRun !== activeRun) return state;
-          return {
-            productionTitle: detail.production.title || state.productionTitle,
-            episodeAspectRatio: detail.episode.aspectRatio ?? state.episodeAspectRatio,
-            artifacts: detail.artifacts,
-            casts: Object.fromEntries(detail.casts.map(c => [c.shotId, c])),
-            shots: restoreShots(detail),
-            nodes: detail.nodes,
-            bindings: detail.bindings,
-            selectedShotId: state.selectedShotId && detail.shots.some((shot) => shot.id === state.selectedShotId)
-              ? state.selectedShotId
-              : detail.shots[0]?.id ?? null,
-            selectedNodeId: detail.nodes.some((node) => node.id === state.selectedNodeId) ? state.selectedNodeId : null,
-          };
-        });
-      } catch {
-        // 刷新失败不覆盖当前工作区，下一次 SSE 或手动操作会再次同步。
+      const force = options?.force ?? false;
+      refreshSeq += 1;
+      const seq = refreshSeq;
+      if (refreshRetryTimer !== null) {
+        window.clearTimeout(refreshRetryTimer);
+        refreshRetryTimer = null;
       }
+      const attemptSync = async (attempt: number): Promise<void> => {
+        try {
+          const detail = await getProduction(productionId);
+          set((state) => {
+            const allowed = shouldApplyProductionRefresh({
+              requestSeq: seq,
+              latestSeq: refreshSeq,
+              isOnline: state.connection === 'online',
+              sameProduction: state.productionId === productionId,
+              force,
+              snapshotUnchanged: state.shots === shots && state.nodes === nodes && state.activeRun === activeRun,
+              capturedRun: activeRun,
+              currentRun: state.activeRun,
+              incomingRun: detail.activeRun,
+            });
+            if (!allowed) return state;
+            return {
+              productionTitle: detail.production.title || state.productionTitle,
+              episodeAspectRatio: detail.episode.aspectRatio ?? state.episodeAspectRatio,
+              artifacts: detail.artifacts,
+              casts: Object.fromEntries(detail.casts.map(c => [c.shotId, c])),
+              shots: restoreShots(detail),
+              nodes: detail.nodes,
+              bindings: detail.bindings,
+              activeRun: detail.activeRun ?? (state.activeRun && !isRunInFlight(state.activeRun) ? state.activeRun : null),
+              selectedShotId: state.selectedShotId && detail.shots.some((shot) => shot.id === state.selectedShotId)
+                ? state.selectedShotId
+                : detail.shots[0]?.id ?? null,
+              selectedNodeId: detail.nodes.some((node) => node.id === state.selectedNodeId) ? state.selectedNodeId : null,
+            };
+          });
+        } catch {
+          if (seq !== refreshSeq || get().connection !== 'online' || get().productionId !== productionId) return;
+          if (force && attempt < 1) {
+            refreshRetryTimer = window.setTimeout(() => {
+              refreshRetryTimer = null;
+              if (seq === refreshSeq && get().connection === 'online' && get().productionId === productionId) {
+                void attemptSync(attempt + 1);
+              }
+            }, 1_500);
+          } else if (force) {
+            set({ errorBanner: '已收到任务结束通知，但同步最新产物失败，请刷新页面核对服务端状态。' });
+          }
+        }
+      };
+      await attemptSync(0);
+    },
+
+    applyCancelResult: (runId, status) => {
+      const current = get().activeRun;
+      if (current?.runId !== runId) return;
+      const next = { ...current, status };
+      if (!isRunInFlight(next)) {
+        sseClose?.();
+        sseClose = null;
+      }
+      set((state) => ({
+        activeRun: state.activeRun?.runId === runId ? next : state.activeRun,
+        ...(!isRunInFlight(next) && state.errorBanner?.includes('生成进度') ? { errorBanner: null } : {}),
+      }));
+      void get().refreshProduction({ force: true });
     },
 
     setAssetDrawerOpen: (open) => {

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
+import type { RunStatus } from '@ai-drama-studio/contracts';
 import { ApiError, blobUrl, request, setShotPrimary } from './api-client.ts';
 import type { ProductionSummary } from './api-client.ts';
 import { isRunInFlight, isWorkspaceReadOnly, useStudioStore } from './studio-store.ts';
@@ -25,6 +26,7 @@ export function WorkspaceControls() {
   const nodes = useStudioStore(s => s.nodes);
   const switchProduction = useStudioStore(s => s.switchProduction);
   const setRole = useStudioStore(s => s.setRole);
+  const applyCancelResult = useStudioStore(s => s.applyCancelResult);
   const toast = useStudioStore(s => s.showToast);
   const [session, setSession] = useState<Session>();
   const [ledger, setLedger] = useState<Ledger>();
@@ -80,13 +82,16 @@ export function WorkspaceControls() {
   async function perform(path: string, body: unknown, reload = false) {
     setPending(true);
     try {
-      await request(path, { method: 'POST', body });
+      const response = await request<{ run?: { id: string; status: RunStatus } }>(path, { method: 'POST', body });
       if (reload) {
         sessionStorage.removeItem('studio-production');
         location.reload();
       } else {
         setRefresh(value => value + 1);
-        if (path.endsWith('/cancel')) toast('已处理排队任务，运行中的任务会继续结算', 'info');
+        if (path.endsWith('/cancel')) {
+          if (response.run) applyCancelResult(response.run.id, response.run.status);
+          toast('已处理排队任务，运行中的任务会继续结算', 'info');
+        }
       }
     } catch (error) { report(error); }
     finally { setPending(false); }

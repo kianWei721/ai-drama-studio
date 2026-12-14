@@ -10,6 +10,7 @@ import { completedEvent, hashKey, isRunComplete, isTaskComplete, liveScope, runC
 import type { ExportWork } from '@ai-drama-studio/worker';
 import { apiError, found, parse, ReviewerAllowed, Studio } from '../../studio.module.ts';
 import { BillingModule, Estimates } from '../billing/billing.module.ts';
+import { shouldAcceptSseTaskEvent } from './sse-ordering.ts';
 
 const estimateSchema = createRunRequestSchema.pick({ canvasId: true, scopeNodeIds: true });
 const receiptSchema = z.strictObject({ digest: z.string(), runId: z.string() });
@@ -93,12 +94,16 @@ class RunController {
         throw error;
       }
     });
-    // 必须先提交数据库，再保存回执和投队列。相同请求可补投相同作业。
-    await this.studio.redis.set(receiptKey, JSON.stringify({ digest, runId: saved.id }), 'EX', 600);
+    // 必须先提交数据库，再投队列并尽力缓存回执。队列投递按 jobId 幂等，回执缓存失败不影响已提交任务。
     if (!isRunComplete(saved.status)) {
       await this.studio.generation.add('generation', {
         scope: { ...scope, productionId, canvasId }, runId: saved.id,
       }, { jobId: saved.id, attempts: 3, backoff: { type: 'exponential', delay: 1000 } });
+    }
+    try {
+      await this.studio.redis.set(receiptKey, JSON.stringify({ digest, runId: saved.id }), 'EX', 600);
+    } catch {
+      // Redis 回执写入失败由 DB L2 幂等键与活动批次复用兜底。
     }
     return { run: { id: saved.id, status: saved.status }, tasks: tasks.map(({ id, nodeId, status, progress }) =>
       ({ id, nodeId, status, progress })) };
@@ -109,9 +114,19 @@ class RunController {
     const scope = await this.studio.scope(request);
     const repo = new ExecutionRepository(this.studio.db, scope, createRedisRunTokenStore(this.studio.redis));
     const result = found(await repo.cancelQueuedTasks(runId, taskId => hashKey({ taskId, kind: 'refund' })), '执行');
-    const events = result.canceledTasks.map(task => taskEvent(task));
-    if (isRunComplete(result.run.status)) events.push(completedEvent(result.run));
-    await Promise.allSettled(events.map(event => this.studio.redis.publish(runChannel(runId), JSON.stringify(event))));
+    if (result.changed) {
+      if (isRunComplete(result.run.status)) {
+        try {
+          const job = await this.studio.generation.getJob(runId);
+          if (job && ['waiting', 'delayed'].includes(await job.getState())) await job.remove();
+        } catch {
+          // 清理排队作业失败不影响数据库终态与退款。
+        }
+      }
+      const events = result.canceledTasks.map(task => taskEvent(task));
+      if (isRunComplete(result.run.status)) events.push(completedEvent(result.run));
+      await Promise.allSettled(events.map(event => this.studio.redis.publish(runChannel(runId), JSON.stringify(event))));
+    }
     return { run: { id: runId, status: result.run.status }, canceledCount: result.canceledTasks.length };
   }
 
@@ -126,35 +141,53 @@ class RunController {
     const stream = new PassThrough();
     const channel = runChannel(runId);
     let buffering = true;
+    let subscriberClosed = false;
     const buffer: RunProgressEvent[] = [];
     const lastByTask = new Map<string, RunProgressEvent>();
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let completed = false;
 
+    const clearHeartbeat = () => {
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = undefined;
+      }
+    };
+    const finishStream = () => {
+      clearHeartbeat();
+      subscriber.disconnect();
+      if (!stream.writableEnded && !stream.destroyed) stream.end();
+    };
     const dispose = () => {
-      if (heartbeat) clearInterval(heartbeat);
+      clearHeartbeat();
       subscriber.disconnect();
       if (!stream.destroyed) stream.destroy();
     };
     reply.raw.once('close', dispose);
     stream.once('close', () => {
-      if (heartbeat) clearInterval(heartbeat);
+      clearHeartbeat();
       subscriber.disconnect();
     });
-    subscriber.on('error', () => { if (!buffering) stream.end(); });
-    subscriber.on('end', () => { if (!buffering) stream.end(); });
+    stream.on('error', dispose);
+    const onSubscriberLost = () => {
+      subscriberClosed = true;
+      if (!buffering) finishStream();
+    };
+    subscriber.on('error', onSubscriberLost);
+    subscriber.on('end', onSubscriberLost);
 
     function send(event: RunProgressEvent) {
-      if (completed || stream.destroyed) return;
-      const previous = event.taskId && lastByTask.get(event.taskId);
-      if (previous && (previous.timestamp > event.timestamp || isTaskComplete(previous.status)
-        || (previous.status === event.status && previous.timestamp === event.timestamp))) return;
-      if (event.taskId) lastByTask.set(event.taskId, event);
+      if (completed || stream.writableEnded || stream.destroyed) return;
+      if (event.taskId) {
+        const previous = lastByTask.get(event.taskId);
+        if (!shouldAcceptSseTaskEvent(previous, event)) return;
+        lastByTask.set(event.taskId, event);
+      }
       const eventId = hashKey([event.eventType, event.taskId, event.status, event.timestamp]);
       stream.write('id: ' + eventId + '\nevent: ' + event.eventType + '\ndata: ' + JSON.stringify(event) + '\n\n');
       if (event.eventType === 'run.completed') {
         completed = true;
-        stream.end();
+        finishStream();
       }
     }
     subscriber.on('message', (received, value) => {
@@ -182,8 +215,16 @@ class RunController {
       if (isRunComplete(current.status)) send(completedEvent(current));
       buffering = false;
       for (const event of buffer) send(event);
-      if (!completed && !stream.destroyed) {
-        heartbeat = setInterval(() => { stream.write(': keep-alive\n\n'); }, 15_000);
+      if (subscriberClosed && !completed) {
+        finishStream();
+      } else if (!completed && !stream.writableEnded && !stream.destroyed) {
+        heartbeat = setInterval(() => {
+          if (completed || stream.writableEnded || stream.destroyed) {
+            clearHeartbeat();
+            return;
+          }
+          stream.write(': keep-alive\n\n');
+        }, 15_000);
       }
       reply.header('Cache-Control', 'no-cache, no-transform');
       reply.header('X-Accel-Buffering', 'no');
