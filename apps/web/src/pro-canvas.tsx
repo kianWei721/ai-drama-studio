@@ -16,6 +16,7 @@ import {
   NODE_CARD_WIDTH, resolveCompatibleInputSlot, zoomToLodTier,
 } from './canvas-editor-logic.ts';
 import { EstimateBar } from './estimate-bar.tsx';
+import { AgentPanel } from './agent-panel.tsx';
 import {
   canRunNode, isRunInFlight, isWorkspaceReadOnly, mediaKindForNode, SHOT_STATUS_LABELS, useStudioStore,
 } from './studio-store.ts';
@@ -600,6 +601,7 @@ export function ProCanvas() {
   const [newNodeScope, setNewNodeScope] = useState<'shot' | 'canvas'>('shot');
   const [groupTitle, setGroupTitle] = useState('视觉分组');
   const [groupColor, setGroupColor] = useState<CanvasGroupColor>('sage');
+  const [sideTab, setSideTab] = useState<'inspector' | 'agent'>('inspector');
 
   const readOnly = isWorkspaceReadOnly(connection, role);
   const runActive = isRunInFlight(activeRun);
@@ -770,6 +772,13 @@ export function ProCanvas() {
           >
             {layoutDirty ? `保存布局 (${pendingMoveCount})*` : '布局已保存'}
           </button>
+          <button
+            type="button"
+            className={sideTab === 'agent' ? 'primary' : 'ghost'}
+            onClick={() => setSideTab((cur) => (cur === 'agent' ? 'inspector' : 'agent'))}
+          >
+            {sideTab === 'agent' ? '返回节点属性' : '受控助手'}
+          </button>
         </div>
       </div>
 
@@ -852,15 +861,41 @@ export function ProCanvas() {
           </ReactFlowProvider>
         </div>
         <aside className="canvas-panel">
-          {selectedNode
-            ? <NodeInspector key={selectedNode.id} node={selectedNode} shot={shot} />
+          <div className="canvas-side-tabs" role="tablist" aria-label="右侧面板切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sideTab === 'inspector'}
+              className={sideTab === 'inspector' ? 'primary' : 'ghost'}
+              onClick={() => setSideTab('inspector')}
+            >
+              节点属性
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sideTab === 'agent'}
+              className={sideTab === 'agent' ? 'primary' : 'ghost'}
+              onClick={() => setSideTab('agent')}
+            >
+              受控助手
+            </button>
+          </div>
+          {sideTab === 'agent'
+            ? <AgentPanel shot={shot} selectedNodeIds={effectiveSelection} />
             : (
-              <div className="inspector-empty">
-                <p>选中画布节点后可查看状态、编辑自主节点、选择引擎、锁定版本并单独运行。</p>
-                <p className="form-status">提示：拖拽节点右/左侧锚点可建立兼容端口连线；按住 Shift 拖拽可框选多节点成组、复制或批量移动后点击「保存布局」。</p>
-              </div>
+              <>
+                {selectedNode
+                  ? <NodeInspector key={selectedNode.id} node={selectedNode} shot={shot} />
+                  : (
+                    <div className="inspector-empty">
+                      <p>选中画布节点后可查看状态、编辑自主节点、选择引擎、锁定版本并单独运行。</p>
+                      <p className="form-status">提示：拖拽节点右/左侧锚点可建立兼容端口连线；按住 Shift 拖拽可框选多节点成组、复制或批量移动后点击「保存布局」。</p>
+                    </div>
+                  )}
+                <EstimateBar />
+              </>
             )}
-          <EstimateBar />
         </aside>
       </div>
     </section>

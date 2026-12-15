@@ -3,8 +3,10 @@ import { and, eq, inArray, isNull, or } from 'drizzle-orm';
 import type { FastifyRequest } from "fastify";
 import { LedgerRepository, StageRepository, artifact } from '@ai-drama-studio/db';
 import type { Db, RepositoryScope } from '@ai-drama-studio/db';
-import { devTopupRequestSchema, runEstimateSchema } from '@ai-drama-studio/contracts';
+import { agentEstimatedNodeCostSchema, devTopupRequestSchema, runEstimateSchema } from '@ai-drama-studio/contracts';
+import type { AgentEstimatedNodeCost, Binding, Currency } from '@ai-drama-studio/contracts';
 import { estimateShotCost } from '@ai-drama-studio/domain';
+import type { CanvasNode } from '@ai-drama-studio/domain';
 import { MOTION_ENGINE, hashKey, liveScope } from '@ai-drama-studio/worker';
 import { apiError, parse, found, OwnerOnly, Studio } from '../../studio.module.ts';
 
@@ -51,6 +53,46 @@ export class Estimates {
       totalPoints: items.reduce((total, row) => total + row.computePoints, 0),
     });
     return { estimate, costByNodeId, graph, selected };
+  }
+
+  /**
+   * 纯内存预估（供受控 Agent dryRun 预览阶段在模拟终态上计算预计点数，绝不写库且严禁暴露 costMicros）。
+   */
+  estimateSimulatedNodes(
+    nodesById: ReadonlyMap<string, CanvasNode>,
+    bindings: readonly Binding[],
+    scopeNodeIds: readonly string[],
+  ): { currency: Currency; totalPoints: number; items: AgentEstimatedNodeCost[] } {
+    const capabilities = new Map(this.studio.config.ports.vendorAdapterRegistry.list().map((entry) => [entry.engineId, entry]));
+    const defaultCurrency: Currency = this.studio.config.ports.vendorAdapterRegistry.list()[0]?.pricing.currency ?? 'CNY';
+    const selection = new Set(scopeNodeIds);
+    const items: AgentEstimatedNodeCost[] = [];
+    for (const nodeId of [...selection].sort()) {
+      const target = nodesById.get(nodeId);
+      if (!target || target.intent !== 'produce' || target.state.pinned || !target.engineRef) continue;
+      const capability = capabilities.get(target.engineRef.engineId);
+      if (!capability) continue;
+      const explicit = target.params.referenceArtifactIds ?? [];
+      const image = bindings.find(({ targetNodeId, inputSlot }) => targetNodeId === target.id && inputSlot === 'image');
+      const source = image && nodesById.get(image.sourceNodeId);
+      const implicit = target.engineRef.engineId === MOTION_ENGINE && source
+        && (source.state.primaryArtifactId || selection.has(source.id));
+      const referenceCount = Math.min(capability.maxReferenceCount, explicit.length || (implicit ? 1 : 0));
+      const price = estimateShotCost(capability, referenceCount);
+      items.push(agentEstimatedNodeCostSchema.parse({
+        nodeId: target.id,
+        nodeTitle: target.title,
+        engineId: capability.engineId,
+        referenceCount,
+        computePoints: price.computePoints,
+        currency: price.currency,
+      }));
+    }
+    return {
+      currency: items[0]?.currency ?? defaultCurrency,
+      totalPoints: items.reduce((sum, item) => sum + item.computePoints, 0),
+      items,
+    };
   }
 }
 

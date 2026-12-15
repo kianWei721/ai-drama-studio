@@ -36,6 +36,13 @@
       "when": 1797306983155,
       "tag": "0004_stage3_canvas_editor",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797315468183,
+      "tag": "0005_stage4_canvas_agent",
+      "breakpoints": true
     }
   ]
 }

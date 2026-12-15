@@ -315,3 +315,37 @@ button:disabled { opacity: .55; }
 .autonomous-meta-box input, .autonomous-meta-box textarea { width: 100%; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-family: inherit; }
 .binding-list-box ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; font-size: 0.83rem; }
 .binding-list-box li { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+
+
+/* 阶段 ④ · 受控画布助手面板 */
+.canvas-side-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 12px; }
+.canvas-side-tabs button { padding: 6px 10px; font-size: .84rem; }
+.agent-panel { display: grid; gap: 10px; font-size: .84rem; }
+.agent-header { display: flex; justify-content: space-between; align-items: start; gap: 8px; }
+.agent-header h2 { margin: 0; font-size: 1rem; }
+.agent-mini-btn { padding: 4px 8px; font-size: .76rem; }
+.agent-mode-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+.agent-mode-tabs button { padding: 5px 6px; font-size: .78rem; }
+.agent-form { display: grid; gap: 8px; }
+.agent-checkbox { display: flex; align-items: center; gap: 6px; font-size: .78rem; color: var(--muted); }
+.agent-checkbox input { width: auto; }
+.agent-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.agent-actions button { flex: 1 1 auto; padding: 7px 10px; font-size: .8rem; }
+.agent-alert { border-radius: 8px; padding: 8px 10px; font-size: .78rem; display: grid; gap: 4px; }
+.agent-alert p { margin: 0; }
+.agent-alert-warn { background: #fdf3dc; border: 1px solid #d9b468; color: #614412; }
+.agent-alert-conflict { background: #fceae7; border: 1px solid #d68b80; color: #7a2c22; }
+.agent-card { border: 1px solid var(--border); background: #f8f7f0; border-radius: 10px; padding: 10px; display: grid; gap: 8px; }
+.agent-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.agent-summary { margin: 0; font-weight: 600; color: var(--ink); }
+.agent-diff-list { margin: 0; padding-left: 16px; display: grid; gap: 3px; font-size: .76rem; color: var(--muted); }
+.agent-skipped-box { background: #eef3ea; border: 1px solid #c5d4be; border-radius: 7px; padding: 7px 9px; font-size: .76rem; }
+.agent-skipped-box ul { margin: 4px 0 0; padding-left: 16px; }
+.agent-confirm-box { border-top: 1px solid var(--border); padding-top: 8px; display: grid; gap: 6px; }
+.agent-confirm-paid { background: #eff5e8; border: 1px solid #c4d5b7; border-radius: 8px; padding: 8px; }
+.agent-replay-row { display: flex; justify-content: flex-end; }
+.agent-recovery-box { border-top: 1px dashed var(--border); padding-top: 8px; display: grid; gap: 6px; font-size: .76rem; }
+.agent-details { border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; background: var(--paper); font-size: .76rem; }
+.agent-details summary { cursor: pointer; font-weight: 600; color: var(--ink); }
+.agent-history-list { margin: 6px 0 0; padding-left: 16px; display: grid; gap: 4px; color: var(--muted); }
+.agent-history-btn { text-align: left; border: 0; background: none; color: #25483d; padding: 0; text-decoration: underline; font-size: .76rem; }

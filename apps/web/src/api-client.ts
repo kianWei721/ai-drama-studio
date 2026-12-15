@@ -1,10 +1,14 @@
 import {
+  agentAuditHealthSchema, agentAuditRecordViewSchema, agentCanvasContextSchema,
+  agentPreviewResponseSchema, agentProposalViewSchema, agentToolMetadataSchema,
   candidateListItemSchema, canvasCommandsPreviewSchema, canvasGroupSchema,
   compareCandidatesResponseSchema, productionRunsResponseSchema,
   publicEngineCapabilitySchema, publicScriptAnalysisRecordSchema, reviewDecisionViewSchema,
-  runDiagnosticsSchema, runEstimateSchema, runProgressEventSchema, scriptRevisionViewSchema,
+  runDiagnosticsSchema, runEstimateSchema, runProgressEventSchema, runStatusSchema, scriptRevisionViewSchema,
 } from '@ai-drama-studio/contracts';
 import type {
+  AgentAuditHealth, AgentAuditRecordView, AgentCanvasContext, AgentPlanRequest,
+  AgentPreviewResponse, AgentProposalView, AgentToolMetadata,
   AspectRatio, Binding, CandidateListItem, CandidateStatus, CanonicalParams,
   CanvasCommandsPreview, CanvasCommandsRequest, CanvasGroup,
   CompareCandidatesResponse, CreateRunRequest, DirectorPresetId, EngineRef, ExportJob, ExportRequest,
@@ -740,4 +744,177 @@ export function promoteCandidate(
     `/candidates/${encodeURIComponent(candidateId)}/promote`,
     { method: 'POST', body, timeoutMs: 60_000 },
   );
+}
+
+// 阶段 ④ · 受控画布 Agent 与业务工具（F29–F36）
+export async function listAgentTools(): Promise<{ tools: AgentToolMetadata[] }> {
+  const res = await request<{ tools: unknown[] }>('/agent/tools');
+  return { tools: agentToolMetadataSchema.array().parse(res.tools) };
+}
+
+export async function getAgentAuditHealth(): Promise<AgentAuditHealth> {
+  const res = await request<unknown>('/agent/audit/health');
+  return agentAuditHealthSchema.parse(res);
+}
+
+export async function setAgentAuditFault(unavailable: boolean, reason?: string): Promise<AgentAuditHealth> {
+  const res = await request<unknown>('/agent/audit/fault', {
+    method: 'POST',
+    body: { unavailable, ...(reason ? { reason } : {}) },
+  });
+  return agentAuditHealthSchema.parse(res);
+}
+
+export async function listAgentAuditLogs(params: {
+  canvasId?: string;
+  proposalId?: string;
+  limit?: number;
+} = {}): Promise<{ logs: AgentAuditRecordView[] }> {
+  const qs = new URLSearchParams();
+  if (params.canvasId) qs.set('canvasId', params.canvasId);
+  if (params.proposalId) qs.set('proposalId', params.proposalId);
+  if (params.limit !== undefined) qs.set('limit', String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await request<{ logs: unknown[] }>(`/agent/audit${suffix}`);
+  return { logs: agentAuditRecordViewSchema.array().parse(res.logs) };
+}
+
+export async function getAgentCanvasContext(canvasId: string): Promise<AgentCanvasContext> {
+  const res = await request<unknown>(`/agent/canvases/${encodeURIComponent(canvasId)}/context`);
+  return agentCanvasContextSchema.parse(res);
+}
+
+export async function previewAgentPlan(
+  canvasId: string,
+  body: AgentPlanRequest,
+): Promise<AgentPreviewResponse> {
+  const res = await request<unknown>(`/agent/canvases/${encodeURIComponent(canvasId)}/preview`, {
+    method: 'POST',
+    body,
+    timeoutMs: 30_000,
+  });
+  return agentPreviewResponseSchema.parse(res);
+}
+
+export async function createAgentProposal(
+  canvasId: string,
+  body: AgentPlanRequest,
+): Promise<{ proposal: AgentProposalView }> {
+  const res = await request<{ proposal: unknown }>('/agent/proposals', {
+    method: 'POST',
+    body: { canvasId, ...body },
+    timeoutMs: 30_000,
+  });
+  return { proposal: agentProposalViewSchema.parse(res.proposal) };
+}
+
+export async function listAgentProposals(canvasId: string): Promise<{ proposals: AgentProposalView[] }> {
+  const res = await request<{ proposals: unknown[] }>(`/agent/proposals?canvasId=${encodeURIComponent(canvasId)}`);
+  return { proposals: agentProposalViewSchema.array().parse(res.proposals) };
+}
+
+export async function rejectAgentProposal(
+  proposalId: string,
+  reason?: string,
+): Promise<{ proposal: AgentProposalView }> {
+  const res = await request<{ proposal: unknown }>(`/agent/proposals/${encodeURIComponent(proposalId)}/reject`, {
+    method: 'POST',
+    body: reason ? { reason } : {},
+  });
+  return { proposal: agentProposalViewSchema.parse(res.proposal) };
+}
+
+export async function confirmAgentStructure(
+  proposalId: string,
+  confirmToken: string,
+): Promise<{
+  replayed: boolean;
+  proposal: AgentProposalView;
+  canvasRev: number;
+  nodes: CanvasNode[];
+  bindings: Binding[];
+  groups: CanvasGroup[];
+}> {
+  const res = await request<{
+    replayed: boolean;
+    proposal: unknown;
+    canvasRev: number;
+    nodes: CanvasNode[];
+    bindings: Binding[];
+    groups: unknown[];
+  }>(`/agent/proposals/${encodeURIComponent(proposalId)}/confirm-structure`, {
+    method: 'POST',
+    body: { confirmToken },
+    timeoutMs: 20_000,
+  });
+  return {
+    replayed: res.replayed,
+    proposal: agentProposalViewSchema.parse(res.proposal),
+    canvasRev: res.canvasRev,
+    nodes: res.nodes,
+    bindings: res.bindings,
+    groups: canvasGroupSchema.array().parse(res.groups),
+  };
+}
+
+export async function confirmAgentExecution(
+  proposalId: string,
+  body: { confirmToken: string; expectedQuoteDigest: string; maxAcceptedPoints: number },
+): Promise<{
+  replayed: boolean;
+  proposal: AgentProposalView;
+  run: { id: string; status: RunStatus };
+}> {
+  const res = await request<{
+    replayed: boolean;
+    proposal: unknown;
+    run: { id: string; status: RunStatus };
+  }>(`/agent/proposals/${encodeURIComponent(proposalId)}/confirm-execution`, {
+    method: 'POST',
+    body,
+    timeoutMs: 20_000,
+  });
+  return {
+    replayed: res.replayed,
+    proposal: agentProposalViewSchema.parse(res.proposal),
+    run: { id: res.run.id, status: runStatusSchema.parse(res.run.status) },
+  };
+}
+
+export async function recoverAgentBatch(
+  proposalId: string,
+  body: {
+    mode: 'reconcile' | 'retry_failed';
+    confirmToken?: string;
+    expectedQuoteDigest?: string;
+    maxAcceptedPoints?: number;
+  },
+): Promise<{
+  mode: 'reconcile' | 'retry_failed';
+  proposal: AgentProposalView;
+  requeuedRunId?: string | null;
+  retryQuote?: RunEstimate | null;
+  run?: { id: string; status: RunStatus };
+  retriedNodeIds?: string[];
+}> {
+  const res = await request<{
+    mode: 'reconcile' | 'retry_failed';
+    proposal: unknown;
+    requeuedRunId?: string | null;
+    retryQuote?: unknown;
+    run?: { id: string; status: RunStatus };
+    retriedNodeIds?: string[];
+  }>(`/agent/proposals/${encodeURIComponent(proposalId)}/recover`, {
+    method: 'POST',
+    body,
+    timeoutMs: 25_000,
+  });
+  return {
+    mode: res.mode,
+    proposal: agentProposalViewSchema.parse(res.proposal),
+    ...(res.requeuedRunId !== undefined ? { requeuedRunId: res.requeuedRunId } : {}),
+    ...(res.retryQuote !== undefined ? { retryQuote: res.retryQuote ? runEstimateSchema.parse(res.retryQuote) : null } : {}),
+    ...(res.run ? { run: res.run } : {}),
+    ...(res.retriedNodeIds ? { retriedNodeIds: res.retriedNodeIds } : {}),
+  };
 }

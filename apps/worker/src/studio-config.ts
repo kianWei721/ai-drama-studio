@@ -68,6 +68,84 @@ export async function mockMedia(mediaKind: 'image' | 'video', aspectRatio?: stri
 
 export function mockAnalyzeScript(request: TextAnalysisRequest): TextAnalysisResult {
   const started = Date.now();
+  // 支持阶段 ④ 受控画布 Agent 的离线确定性规划（零外网依赖、可复现验收）
+  const agentStartTag = '<AGENT_PLAN_CONTEXT>';
+  const agentEndTag = '</AGENT_PLAN_CONTEXT>';
+  const agentStartIdx = request.userPrompt.indexOf(agentStartTag);
+  const agentEndIdx = request.userPrompt.lastIndexOf(agentEndTag);
+  if (agentStartIdx !== -1 && agentEndIdx > agentStartIdx) {
+    const rawJson = request.userPrompt.slice(agentStartIdx + agentStartTag.length, agentEndIdx).trim();
+    const ctx = JSON.parse(rawJson) as {
+      instruction?: string;
+      selectedNodeIds?: string[];
+      includeExecution?: boolean;
+      nodes?: { id: string; kind: string; intent: string; slotRole?: string | null; title: string; pinned: boolean }[];
+      availableReferenceAssets?: { artifactId: string; label: string }[];
+    };
+    const instruction = ctx.instruction ?? '';
+    const nodes = ctx.nodes ?? [];
+    const visualNodes = nodes.filter((n) => n.kind === 'visual' && n.intent === 'produce');
+    const selected = (ctx.selectedNodeIds ?? []).filter((id) => nodes.some((n) => n.id === id));
+    const targetNodeIds = selected.length
+      ? selected
+      : (visualNodes.length ? visualNodes.map((n) => n.id) : nodes.map((n) => n.id)).slice(0, 20);
+    const includeExecution = Boolean(ctx.includeExecution) || /并生成|同时生成|重新生成|执行生成|精渲/u.test(instruction);
+
+    if (/参考|换图|替换图|参考输入|引用/u.test(instruction)) {
+      const assets = ctx.availableReferenceAssets ?? [];
+      const firstAsset = assets[0];
+      const visualSource = nodes.find((n) => n.kind === 'visual' && n.slotRole !== 'motion' && !targetNodeIds.includes(n.id));
+      const toolInput = firstAsset
+        ? {
+          targetNodeIds,
+          referenceArtifactIds: [firstAsset.artifactId],
+          includeExecution,
+          reason: `根据指令「${instruction.slice(0, 80)}」批量替换参考图`,
+        }
+        : visualSource
+          ? {
+            targetNodeIds,
+            replaceBindingSourceNodeId: visualSource.id,
+            includeExecution,
+            reason: `根据指令「${instruction.slice(0, 80)}」批量替换参考连线`,
+          }
+          : {
+            targetNodeIds,
+            referenceArtifactIds: [],
+            includeExecution,
+            reason: `根据指令「${instruction.slice(0, 80)}」清理参考输入`,
+          };
+      return {
+        rawText: JSON.stringify({
+          toolId: 'canvas.plan_replace_references',
+          toolInput,
+          rationale: '已识别批量替换参考输入意图，将自动跳过已锁定节点并生成变更预览。',
+        }),
+        engineId: request.engineRef.engineId,
+        latencyMs: Math.max(1, Date.now() - started),
+        usage: { promptTokens: null, completionTokens: null, totalTokens: null },
+      };
+    }
+
+    const promptAppend = instruction.replace(/^(请|帮我|批量)?(更新|修改|补充|追加)?(提示词|prompt)[：:，,\s]*/iu, '').trim()
+      || '电影级光影与细节增强';
+    return {
+      rawText: JSON.stringify({
+        toolId: 'canvas.plan_update_prompts',
+        toolInput: {
+          targetNodeIds,
+          promptAppend: promptAppend.slice(0, 300),
+          includeExecution,
+          reason: `根据指令「${instruction.slice(0, 80)}」批量补充提示词`,
+        },
+        rationale: '已识别批量调整提示词意图，将自动跳过已锁定节点并生成变更预览。',
+      }),
+      engineId: request.engineRef.engineId,
+      latencyMs: Math.max(1, Date.now() - started),
+      usage: { promptTokens: null, completionTokens: null, totalTokens: null },
+    };
+  }
+
   const startTag = '<SCRIPT_SOURCE>';
   const endTag = '</SCRIPT_SOURCE>';
   const startIdx = request.userPrompt.indexOf(startTag);

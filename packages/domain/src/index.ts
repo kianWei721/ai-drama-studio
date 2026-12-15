@@ -4,6 +4,7 @@ export { composeShotPrompt, DIRECTOR_PRESETS } from './prompt-engine.ts';
 export type { CastSubject, DirectorPresetSpec, PromptComposeInput } from './prompt-engine.ts';
 export * from './intake-analysis.ts';
 export * from './canvas-commands.ts';
+export * from './agent.ts';
 export type { ShotBudget } from '@ai-drama-studio/contracts';
 import type {
   Binding, CanonicalParams, Currency, EngineCapability, EngineRef,

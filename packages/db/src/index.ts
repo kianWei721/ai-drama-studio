@@ -17,4 +17,9 @@ export { IntakeRepository, hashScriptContent, normalizeScriptContent } from './i
 export type {
   AddRevisionInput, CreateCandidateInput, RecordAnalysisInput, SubmitDecisionInput,
 } from './intake-repository.ts';
+export { AgentRepository } from './agent-repository.ts';
+export type {
+  AgentAuditLogRow, AgentBatchItemRow, AgentProposalRow,
+  AppendAgentAuditInput, CreateAgentProposalInput, CreateBatchItemInput,
+} from './agent-repository.ts';
 export type { RepositoryScope } from './repository-scope.ts';

@@ -6,13 +6,17 @@ import {
 } from 'drizzle-orm/pg-core';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
+  AGENT_AUDIT_EVENT_KINDS, AGENT_AUDIT_OUTCOMES, AGENT_BATCH_ITEM_KINDS, AGENT_BATCH_ITEM_STATUSES,
+  AGENT_BATCH_PHASES, AGENT_PLANNER_MODES, AGENT_PROPOSAL_STATUSES, AGENT_PROPOSAL_TOOL_IDS,
   ALLOWED_KIND_INTENT, ANALYSIS_STATUSES, CANDIDATE_STATUSES, CANVAS_GROUP_COLORS, CURRENCIES, MEDIA_KINDS, MEMBERSHIP_ROLES,
   NODE_INTENTS, NODE_KINDS, REGION_CODES, REVIEW_DECISION_KINDS, REVIEW_TARGET_KINDS, RUN_STATUSES,
   SHOT_ANGLES, SHOT_SIZES, SHOT_SLOT_ROLES, SHOT_STATUSES, TASK_STATUSES,
 } from '@ai-drama-studio/contracts';
 import type {
+  AgentAuditEventKind, AgentAuditOutcome, AgentBatchItemKind, AgentBatchItemStatus, AgentBatchPhase,
+  AgentPlannerMode, AgentProposalPreview, AgentProposalStatus, AgentProposalToolId,
   AnalysisStatus, AnalysisValidationSummary, CandidateStatus, CanonicalParams, CanvasGroupColor, ConsumedRevision, Currency,
-  DirectorPresetId, EngineRef, PromotionMeta, ReviewDecisionKind, ReviewDecisionOverride, ReviewTargetKind,
+  DirectorPresetId, EngineRef, GraphCommand, PromotionMeta, ReviewDecisionKind, ReviewDecisionOverride, ReviewTargetKind,
   VerifiedAnalysisResult,
 } from '@ai-drama-studio/contracts';
 
@@ -607,4 +611,141 @@ export const scriptReviewDecision = pgTable('script_review_decision', {
     REVIEW_DECISION_KINDS.map((d) => sql.raw(`'${d}'`)), sql`, `,
   )})`),
   check('script_review_decision_rev_check', sql`${t.sourceRev} between 1 and 9007199254740991`),
+]);
+
+export const agentProposal = pgTable('agent_proposal', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  productionId: text('production_id').notNull(),
+  canvasId: text('canvas_id').notNull(),
+  createdBy: text('created_by'),
+  createdRole: membershipRole('created_role').notNull(),
+  toolId: varchar('tool_id', { length: 100 }).$type<AgentProposalToolId>().notNull(),
+  toolVersion: varchar('tool_version', { length: 32 }).notNull(),
+  plannerMode: varchar('planner_mode', { length: 32 }).$type<AgentPlannerMode>().notNull(),
+  userInstruction: text('user_instruction').notNull().default(''),
+  summary: text('summary').notNull().default(''),
+  baseCanvasRev: bigint('base_canvas_rev', { mode: 'number' }).notNull(),
+  baseStateDigest: varchar('base_state_digest', { length: 64 }).notNull(),
+  appliedCanvasRev: bigint('applied_canvas_rev', { mode: 'number' }),
+  commandsJson: jsonb('commands_json').$type<GraphCommand[]>().notNull().default(sql`'[]'::jsonb`),
+  previewJson: jsonb('preview_json').$type<AgentProposalPreview>().notNull(),
+  executionScopeNodeIds: jsonb('execution_scope_node_ids').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+  estimatedPoints: bigint('estimated_points', { mode: 'number' }).notNull().default(0),
+  estimateCurrency: varchar('estimate_currency', { length: 3 }).$type<Currency>().notNull().default('CNY'),
+  previewQuoteDigest: varchar('preview_quote_digest', { length: 64 }),
+  executionQuoteDigest: varchar('execution_quote_digest', { length: 64 }),
+  executionPoints: bigint('execution_points', { mode: 'number' }),
+  status: varchar('status', { length: 32 }).$type<AgentProposalStatus>().notNull().default('pending_structure'),
+  structureConfirmToken: varchar('structure_confirm_token', { length: 128 }),
+  executionConfirmToken: varchar('execution_confirm_token', { length: 128 }),
+  linkedRunId: text('linked_run_id'),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  rejectedAt: timestamp('rejected_at', { withTimezone: true }),
+  rejectedBy: text('rejected_by'),
+  rejectionReason: varchar('rejection_reason', { length: 300 }),
+}, (t) => [
+  scopedUnique('agent_proposal_scope_key', t, t.id),
+  scopedForeignKey('agent_proposal_production_fk', t, production, t.productionId, production.id),
+  scopedForeignKey('agent_proposal_canvas_fk', t, canvas, t.canvasId, canvas.id),
+  foreignKey({
+    name: 'agent_proposal_run_fk',
+    columns: [t.tenantId, t.region, t.canvasId, t.linkedRunId],
+    foreignColumns: [run.tenantId, run.region, run.canvasId, run.id],
+  }),
+  index('agent_proposal_canvas_idx').on(t.tenantId, t.region, t.canvasId, t.createdAt),
+  check('agent_proposal_rev_check', sql`
+    ${t.baseCanvasRev} between 1 and 9007199254740991
+    and (${t.appliedCanvasRev} is null or ${t.appliedCanvasRev} between 1 and 9007199254740991)
+  `),
+  check('agent_proposal_digest_check', sql`
+    ${t.baseStateDigest} ~ '^[0-9a-f]{64}$'
+    and (${t.previewQuoteDigest} is null or ${t.previewQuoteDigest} ~ '^[0-9a-f]{64}$')
+    and (${t.executionQuoteDigest} is null or ${t.executionQuoteDigest} ~ '^[0-9a-f]{64}$')
+  `),
+  check('agent_proposal_points_check', sql`
+    ${t.estimateCurrency} in (${sql.join(CURRENCIES.map((c) => sql.raw(`'${c}'`)), sql`, `)})
+    and ${t.estimatedPoints} between 0 and 9007199254740991
+    and (${t.executionPoints} is null or ${t.executionPoints} between 0 and 9007199254740991)
+  `),
+  check('agent_proposal_status_check', sql`${t.status} in (${sql.join(
+    AGENT_PROPOSAL_STATUSES.map((s) => sql.raw(`'${s}'`)), sql`, `,
+  )})`),
+  check('agent_proposal_planner_mode_check', sql`${t.plannerMode} in (${sql.join(
+    AGENT_PLANNER_MODES.map((m) => sql.raw(`'${m}'`)), sql`, `,
+  )})`),
+  check('agent_proposal_tool_id_check', sql`${t.toolId} in (${sql.join(
+    AGENT_PROPOSAL_TOOL_IDS.map((id) => sql.raw(`'${id}'`)), sql`, `,
+  )})`),
+]);
+
+export const agentBatchItem = pgTable('agent_batch_item', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  proposalId: text('proposal_id').notNull(),
+  canvasId: text('canvas_id').notNull(),
+  seq: integer('seq').notNull(),
+  phase: varchar('phase', { length: 24 }).$type<AgentBatchPhase>().notNull(),
+  itemKind: varchar('item_kind', { length: 40 }).$type<AgentBatchItemKind>().notNull(),
+  targetNodeId: text('target_node_id'),
+  idemKey: varchar('idem_key', { length: 64 }).notNull(),
+  status: varchar('status', { length: 24 }).$type<AgentBatchItemStatus>().notNull().default('pending'),
+  attemptCount: integer('attempt_count').notNull().default(0),
+  linkedRunId: text('linked_run_id'),
+  linkedTaskId: text('linked_task_id'),
+  lastErrorCode: varchar('last_error_code', { length: 64 }),
+  lastErrorSummary: varchar('last_error_summary', { length: 500 }),
+  reconciledAt: timestamp('reconciled_at', { withTimezone: true }),
+}, (t) => [
+  unique('agent_batch_item_proposal_seq_key').on(t.tenantId, t.region, t.proposalId, t.seq),
+  scopedUnique('agent_batch_item_idem_key', t, t.idemKey),
+  scopedForeignKey('agent_batch_item_proposal_fk', t, agentProposal, t.proposalId, agentProposal.id),
+  scopedForeignKey('agent_batch_item_canvas_fk', t, canvas, t.canvasId, canvas.id),
+  scopedForeignKey('agent_batch_item_task_fk', t, nodeTask, t.linkedTaskId, nodeTask.id),
+  foreignKey({
+    name: 'agent_batch_item_run_fk',
+    columns: [t.tenantId, t.region, t.canvasId, t.linkedRunId],
+    foreignColumns: [run.tenantId, run.region, run.canvasId, run.id],
+  }),
+  check('agent_batch_item_seq_check', sql`${t.seq} >= 0 and ${t.attemptCount} >= 0`),
+  check('agent_batch_item_idem_check', sql`${t.idemKey} ~ '^[0-9a-f]{64}$'`),
+  check('agent_batch_item_phase_check', sql`${t.phase} in (${sql.join(
+    AGENT_BATCH_PHASES.map((p) => sql.raw(`'${p}'`)), sql`, `,
+  )})`),
+  check('agent_batch_item_kind_check', sql`${t.itemKind} in (${sql.join(
+    AGENT_BATCH_ITEM_KINDS.map((k) => sql.raw(`'${k}'`)), sql`, `,
+  )})`),
+  check('agent_batch_item_status_check', sql`${t.status} in (${sql.join(
+    AGENT_BATCH_ITEM_STATUSES.map((s) => sql.raw(`'${s}'`)), sql`, `,
+  )})`),
+]);
+
+// 受控 Agent 调用只追加审计表：仅绑 tenant 外键以确保越权/跨项目拒绝亦可落库；由 apply-invariants.sql 施加只追加触发器。
+export const agentAuditLog = pgTable('agent_audit_log', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  proposalId: text('proposal_id'),
+  canvasId: text('canvas_id'),
+  actorUserId: text('actor_user_id'),
+  actorRole: membershipRole('actor_role').notNull(),
+  eventKind: varchar('event_kind', { length: 48 }).$type<AgentAuditEventKind>().notNull(),
+  toolId: varchar('tool_id', { length: 100 }),
+  toolVersion: varchar('tool_version', { length: 32 }),
+  outcome: varchar('outcome', { length: 24 }).$type<AgentAuditOutcome>().notNull(),
+  clientTokenHash: varchar('client_token_hash', { length: 64 }),
+  errorCode: varchar('error_code', { length: 64 }),
+  errorSummary: varchar('error_summary', { length: 500 }),
+  payloadSummaryJson: jsonb('payload_summary_json').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
+}, (t) => [
+  tenantForeignKey('agent_audit_log_tenant_fk', t),
+  index('agent_audit_log_scope_idx').on(t.tenantId, t.region, t.createdAt),
+  index('agent_audit_log_canvas_idx').on(t.tenantId, t.region, t.canvasId, t.createdAt),
+  check('agent_audit_log_event_kind_check', sql`${t.eventKind} in (${sql.join(
+    AGENT_AUDIT_EVENT_KINDS.map((e) => sql.raw(`'${e}'`)), sql`, `,
+  )})`),
+  check('agent_audit_log_outcome_check', sql`${t.outcome} in (${sql.join(
+    AGENT_AUDIT_OUTCOMES.map((o) => sql.raw(`'${o}'`)), sql`, `,
+  )})`),
+  check('agent_audit_log_token_hash_check', sql`${t.clientTokenHash} is null or ${t.clientTokenHash} ~ '^[0-9a-f]{64}$'`),
+  check('agent_audit_log_append_only_check', sql`${t.deletedAt} is null and ${t.updatedAt} = ${t.createdAt}`),
 ]);

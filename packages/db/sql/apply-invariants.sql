@@ -34,4 +34,16 @@ CREATE OR REPLACE TRIGGER ledger_append_only
   BEFORE UPDATE OR DELETE OR TRUNCATE ON ledger
   FOR EACH STATEMENT EXECUTE FUNCTION reject_ledger_mutation();
 
+CREATE OR REPLACE FUNCTION reject_agent_audit_mutation() RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RAISE EXCEPTION '受控助手审计日志只允许追加' USING ERRCODE = '55000';
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER agent_audit_log_append_only
+  BEFORE UPDATE OR DELETE OR TRUNCATE ON agent_audit_log
+  FOR EACH STATEMENT EXECUTE FUNCTION reject_agent_audit_mutation();
+
 COMMIT;

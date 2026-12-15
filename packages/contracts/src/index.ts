@@ -437,29 +437,7 @@ export const TASK_RETRY_MODES = ['resume_existing', 'new_generation', 'none'] as
 export const taskRetryModeSchema = z.enum(TASK_RETRY_MODES);
 export type TaskRetryMode = z.infer<typeof taskRetryModeSchema>;
 
-const REDACT_RULES: readonly [RegExp, string][] = [
-  [/([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/giu, '$1[REDACTED]@'],
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, '$1 [REDACTED]'],
-  [/\b(?:sk|ark|ak|pk|ghp|gho|glpat)-[A-Za-z0-9._-]{6,}\b/giu, '[REDACTED_KEY]'],
-  [/([?&](?:token|access_?token|refresh_?token|key|api_?key|secret|signature|sig|auth|password|passwd|session_?id)=)[^&\s]+/giu, '$1[REDACTED]'],
-  [/(["']?cookie["']?\s*[:=]\s*["'])[^"'\r\n]+(["'])/giu, '$1[REDACTED]$2'],
-  [/\b(cookie\s*[:=]\s*)(?:[^\s;,=]+=[^\s;,]+(?:\s*;\s*[^\s;,=]+=[^\s;,]+)*|[^\s,;]+)/giu, '$1[REDACTED]'],
-  [/((?:["'])(?:api_?key|x-api-key|secret|password|passwd|authorization|token|access_?token|refresh_?token|session_?id)(?:["'])\s*[:=]\s*(?:["']))(?!(?:Bearer|Basic)\s+\[REDACTED\])[^"'\r\n]+(["'])/giu, '$1[REDACTED]$2'],
-  [/\b((?:api_?key|x-api-key|secret|password|passwd|authorization|token|access_?token|refresh_?token|session_?id)\s*[:=]\s*)(?!(?:Bearer|Basic)\s+\[REDACTED\])[^\s,;}'"`]+/giu, '$1[REDACTED]'],
-  [/\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|localhost|[a-z0-9-]+\.internal)(?::\d{1,5})?\b/giu, '[REDACTED_HOST]'],
-  [/[A-Za-z]:\\[^\s'"`,;)]+/gu, '[REDACTED_PATH]'],
-  [/(^|[\s'"`(])\/(?:var|etc|home|Users|tmp|opt|srv|root|app|mnt|data|proc|sys|usr|Library|Volumes)\/[^\s'"`,;)]+/gu, '$1[REDACTED_PATH]'],
-];
-
-export function sanitizeDiagnosticText(raw: string | null | undefined, maxLength = 200): string | null {
-  if (!raw) return null;
-  let cleaned = raw.replace(/\r?\n/gu, ' ').replace(/\s+/gu, ' ').trim();
-  if (!cleaned) return null;
-  for (const [pattern, replacement] of REDACT_RULES) {
-    cleaned = cleaned.replace(pattern, replacement);
-  }
-  return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength - 1)}…` : cleaned;
-}
+export { redactAgentPayload, sanitizeDiagnosticText } from './redaction.ts';
 
 export const runAffectedShotSchema = z.strictObject({
   shotId: idSchema,
@@ -580,3 +558,4 @@ export type RunDiagnostics = z.infer<typeof runDiagnosticsSchema>;
 
 export * from './intake.ts';
 export * from './canvas-commands.ts';
+export * from './agent.ts';
