@@ -1,15 +1,46 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { create } from 'zustand';
 import {
-  Background, Controls, Handle, Position, ReactFlow, ReactFlowProvider, useNodesState, useReactFlow,
+  Background, Controls, Handle, Position, ReactFlow, ReactFlowProvider,
+  useNodesState, useReactFlow, useStore,
 } from '@xyflow/react';
 import type { Edge, Node, NodeProps } from '@xyflow/react';
+import type { CanvasGroup } from '@ai-drama-studio/contracts';
 import {
   clampBenchNodeCount, generateCanvasBenchFixture,
   type BenchFlowNodeData, type BenchNodeStatus, type BenchRendererKind,
 } from './canvas-bench-fixture.ts';
+import { zoomToLodTier } from './canvas-editor-logic.ts';
 import { SHOT_STATUS_LABELS } from './studio-store.ts';
 
-type BenchFlowNode = Node<BenchFlowNodeData, BenchRendererKind>;
+export type BenchMode = 'unoptimized_baseline' | 'optimized';
+
+type BenchNodeType = BenchRendererKind | 'groupFrame';
+type BenchFlowNode = Node<BenchFlowNodeData | { group: CanvasGroup }, BenchNodeType>;
+
+interface BenchDynamicState {
+  byId: Record<string, BenchFlowNodeData>;
+  seedAll: (items: readonly BenchFlowNodeData[]) => void;
+  patchBatch: (ids: ReadonlySet<string>, status: BenchNodeStatus) => void;
+}
+
+const useBenchNodeStore = create<BenchDynamicState>()((set) => ({
+  byId: {},
+  seedAll: (items) => {
+    const byId: Record<string, BenchFlowNodeData> = {};
+    for (const item of items) byId[item.nodeId] = item;
+    set({ byId });
+  },
+  patchBatch: (ids, status) => set((state) => {
+    const next = { ...state.byId };
+    for (const id of ids) {
+      const cur = next[id];
+      if (!cur) continue;
+      next[id] = { ...cur, status, rev: cur.rev + (status === 'ready' ? 1 : 0) };
+    }
+    return { byId: next };
+  }),
+}));
 
 interface MemoryWithHeap extends Performance {
   memory?: {
@@ -21,13 +52,14 @@ interface MemoryWithHeap extends Performance {
 
 export interface CanvasBenchmarkReport {
   schemaVersion: 'f07-canvas-bench/v1';
-  mode: 'unoptimized_baseline';
+  mode: BenchMode;
   seed: string;
   requestedNodeCount: number;
   nodeCount: number;
   shotCount: number;
   edgeCount: number;
   mediaNodeCount: number;
+  groupCount: number;
   viewport: { width: number; height: number };
   devicePixelRatio: number;
   userAgent: string;
@@ -145,60 +177,160 @@ async function waitDoubleFrame(): Promise<void> {
   await nextFrame();
 }
 
-function BenchNodeCard({ data, selected }: NodeProps<BenchFlowNode>) {
+function BaselineBenchNodeCard({ data, selected }: NodeProps<BenchFlowNode>) {
   benchCounters.renders += 1;
   useEffect(() => {
     benchCounters.mounts += 1;
   }, []);
+  const item = data as BenchFlowNodeData;
 
   return (
-    <article className={`flow-card flow-${data.kind} bench-flow-card${selected ? ' flow-selected' : ''}`}>
+    <article className={`flow-card flow-${item.kind} bench-flow-card${selected ? ' flow-selected' : ''}`}>
       <Handle type="target" position={Position.Left} />
       <div className="node-topline">
-        <span className="node-kind">{data.kind}</span>
-        <span className={`node-run node-run-${data.status}`}>{SHOT_STATUS_LABELS[data.status]}</span>
+        <span className="node-kind">{item.kind}</span>
+        <span className={`node-run node-run-${item.status}`}>{SHOT_STATUS_LABELS[item.status]}</span>
       </div>
-      <strong>{data.title}</strong>
-      {data.thumbnailUrl && (
-        <img className="bench-thumb" src={data.thumbnailUrl} alt={data.title} width={160} height={90} decoding="async" />
+      <strong>{item.title}</strong>
+      {item.thumbnailUrl && (
+        <img className="bench-thumb" src={item.thumbnailUrl} alt={item.title} width={160} height={90} decoding="async" />
       )}
-      <p>{data.excerpt}</p>
+      <p>{item.excerpt}</p>
       <div className="node-badges">
-        <span className="badge">v{data.rev}</span>
-        {data.dirty && <span className="badge badge-dirty">过期</span>}
-        {data.pinned && <span className="badge badge-pinned">已锁定</span>}
+        <span className="badge">v{item.rev}</span>
+        {item.dirty && <span className="badge badge-dirty">过期</span>}
+        {item.pinned && <span className="badge badge-pinned">已锁定</span>}
       </div>
       <Handle type="source" position={Position.Right} />
     </article>
   );
 }
 
-function VisualBenchNode(props: NodeProps<BenchFlowNode>) { return <BenchNodeCard {...props} />; }
-function ProseBenchNode(props: NodeProps<BenchFlowNode>) { return <BenchNodeCard {...props} />; }
-function SoundBenchNode(props: NodeProps<BenchFlowNode>) { return <BenchNodeCard {...props} />; }
-function FrameBenchNode(props: NodeProps<BenchFlowNode>) { return <BenchNodeCard {...props} />; }
+const benchLodSelector = (state: { transform: [number, number, number] }) => zoomToLodTier(state.transform[2]);
 
-const benchNodeTypes = {
-  visual: VisualBenchNode,
-  prose: ProseBenchNode,
-  sound: SoundBenchNode,
-  frame: FrameBenchNode,
+const OptimizedBenchNodeCard = memo(function OptimizedBenchNodeCard({ id, selected }: NodeProps<BenchFlowNode>) {
+  const item = useBenchNodeStore((state) => state.byId[id]);
+  const lod = useStore(benchLodSelector);
+  benchCounters.renders += 1;
+  useEffect(() => {
+    benchCounters.mounts += 1;
+  }, []);
+
+  if (!item) return null;
+  if (lod === 'micro') {
+    return (
+      <div className={`flow-micro flow-${item.kind}${selected ? ' flow-selected' : ''}`}>
+        <Handle type="target" position={Position.Left} className="flow-handle-micro" />
+        <i className={`micro-dot node-run-${item.status}`} aria-hidden="true" />
+        <span className="micro-title">{item.title}</span>
+        <Handle type="source" position={Position.Right} className="flow-handle-micro" />
+      </div>
+    );
+  }
+  return (
+    <article className={`flow-card flow-${item.kind} bench-flow-card${selected ? ' flow-selected' : ''}`}>
+      <Handle type="target" position={Position.Left} />
+      <div className="node-topline">
+        <span className="node-kind">{item.kind}</span>
+        <span className={`node-run node-run-${item.status}`}>{SHOT_STATUS_LABELS[item.status]}</span>
+      </div>
+      <strong>{item.title}</strong>
+      {lod === 'detail' && item.thumbnailUrl && (
+        <img className="bench-thumb" src={item.thumbnailUrl} alt={item.title} width={160} height={90} loading="lazy" decoding="async" />
+      )}
+      {lod === 'detail' && <p>{item.excerpt}</p>}
+      <div className="node-badges">
+        <span className="badge">v{item.rev}</span>
+        {item.dirty && <span className="badge badge-dirty">过期</span>}
+        {item.pinned && <span className="badge badge-pinned">已锁定</span>}
+      </div>
+      <Handle type="source" position={Position.Right} />
+    </article>
+  );
+});
+
+const BenchGroupFrame = memo(function BenchGroupFrame({ data }: NodeProps<BenchFlowNode>) {
+  const { group } = data as { group: CanvasGroup };
+  return (
+    <div
+      className={`canvas-group-frame canvas-group-${group.color}`}
+      style={{ width: group.width, height: group.height }}
+    >
+      <div className="canvas-group-header">
+        <strong>{group.title}</strong>
+      </div>
+    </div>
+  );
+});
+
+function VisualBaselineNode(props: NodeProps<BenchFlowNode>) { return <BaselineBenchNodeCard {...props} />; }
+function ProseBaselineNode(props: NodeProps<BenchFlowNode>) { return <BaselineBenchNodeCard {...props} />; }
+function SoundBaselineNode(props: NodeProps<BenchFlowNode>) { return <BaselineBenchNodeCard {...props} />; }
+function FrameBaselineNode(props: NodeProps<BenchFlowNode>) { return <BaselineBenchNodeCard {...props} />; }
+
+const baselineNodeTypes = {
+  visual: VisualBaselineNode,
+  prose: ProseBaselineNode,
+  sound: SoundBaselineNode,
+  frame: FrameBaselineNode,
+  groupFrame: BenchGroupFrame,
 };
 
-function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
+const VisualOptNode = memo((props: NodeProps<BenchFlowNode>) => <OptimizedBenchNodeCard {...props} />);
+const ProseOptNode = memo((props: NodeProps<BenchFlowNode>) => <OptimizedBenchNodeCard {...props} />);
+const SoundOptNode = memo((props: NodeProps<BenchFlowNode>) => <OptimizedBenchNodeCard {...props} />);
+const FrameOptNode = memo((props: NodeProps<BenchFlowNode>) => <OptimizedBenchNodeCard {...props} />);
+
+const optimizedNodeTypes = {
+  visual: VisualOptNode,
+  prose: ProseOptNode,
+  sound: SoundOptNode,
+  frame: FrameOptNode,
+  groupFrame: BenchGroupFrame,
+};
+
+function BenchInner({ initialNodeCount, initialMode }: { initialNodeCount: number; initialMode: BenchMode }) {
   const [nodeCount, setNodeCount] = useState(initialNodeCount);
+  const [mode, setMode] = useState<BenchMode>(initialMode);
   const fixture = useMemo(() => {
     benchCounters.mounts = 0;
     benchCounters.renders = 0;
     return generateCanvasBenchFixture(nodeCount);
-  }, [nodeCount]);
+  }, [nodeCount, mode]);
 
-  const initialNodes = useMemo<BenchFlowNode[]>(
-    () => fixture.nodes.map((item) => ({ ...item, data: { ...item.data } })),
-    [fixture],
-  );
+  useEffect(() => {
+    if (mode === 'optimized') {
+      useBenchNodeStore.getState().seedAll(fixture.nodes.map((n) => n.data));
+    }
+  }, [fixture, mode]);
+
+  const initialNodes = useMemo<BenchFlowNode[]>(() => {
+    if (mode === 'optimized') {
+      const groupNodes: BenchFlowNode[] = fixture.groups.map((group) => ({
+        id: `group:${group.id}`,
+        type: 'groupFrame',
+        position: { x: group.posX, y: group.posY },
+        width: group.width,
+        height: group.height,
+        zIndex: -1,
+        selectable: false,
+        draggable: false,
+        data: { group },
+      }));
+      const cardNodes: BenchFlowNode[] = fixture.nodes.map((item) => ({
+        id: item.id,
+        type: item.type,
+        position: item.position,
+        width: 210,
+        height: 186,
+        data: item.data,
+      }));
+      return [...groupNodes, ...cardNodes];
+    }
+    return fixture.nodes.map((item) => ({ ...item, data: { ...item.data } }));
+  }, [fixture, mode]);
+
   const edges = useMemo<Edge[]>(() => fixture.edges.map((edge) => ({ ...edge })), [fixture]);
-
   const [nodes, setNodes, onNodesChange] = useNodesState<BenchFlowNode>(initialNodes);
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<CanvasBenchmarkReport | null>(null);
@@ -212,13 +344,16 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
 
   useEffect(() => {
     mountStartRef.current = performance.now();
+    if (mode === 'optimized') {
+      useBenchNodeStore.getState().seedAll(fixture.nodes.map((n) => n.data));
+    }
     setNodes(initialNodes);
     let live = true;
     void waitDoubleFrame().then(() => {
       if (live) mountDurationRef.current = Number((performance.now() - mountStartRef.current).toFixed(2));
     });
     return () => { live = false; };
-  }, [initialNodes, setNodes]);
+  }, [initialNodes, fixture, mode, setNodes]);
 
   const runBenchmark = useCallback(async (): Promise<CanvasBenchmarkReport> => {
     if (runningRef.current) {
@@ -241,7 +376,6 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
       };
 
       const rootEl = containerRef.current;
-      const cardMountCountBeforeUpdates = benchCounters.mounts;
 
       // 1) 固定轨迹平移（36 帧）
       setStatusText('1/4 平移采样中（36 帧）…');
@@ -260,7 +394,7 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
         if (step % 6 === 0) samplePeak();
       }
 
-      // 2) 固定轨迹缩放（30 帧）
+      // 2) 固定轨迹缩放（30 帧，跨 0.25 ~ 1.40 触发全部 3 档 LOD）
       setStatusText('2/4 缩放采样中（30 帧）…');
       const zoomDeltas: number[] = [];
       prevTs = await nextFrame();
@@ -300,6 +434,7 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
 
       // 4) 固定轨迹批量状态更新（6 轮 × 30 节点）
       setStatusText('4/4 批量状态更新采样中（6 轮 × 30 节点）…');
+      const cardMountCountBeforeUpdates = benchCounters.mounts;
       const cycleStatuses: readonly BenchNodeStatus[] = ['queued', 'rendering', 'ready'];
       const batchSize = Math.min(30, fixture.nodes.length);
       const batchCommits: number[] = [];
@@ -311,11 +446,15 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
           batchIds.add(fixture.nodes[(startIdx + i) % fixture.nodes.length]!.id);
         }
         const started = performance.now();
-        setNodes((prev) => prev.map((item) => (
-          batchIds.has(item.id)
-            ? { ...item, data: { ...item.data, status: nextStatus, rev: item.data.rev + (nextStatus === 'ready' ? 1 : 0) } }
-            : item
-        )));
+        if (mode === 'optimized') {
+          useBenchNodeStore.getState().patchBatch(batchIds, nextStatus);
+        } else {
+          setNodes((prev) => prev.map((item) => {
+            if (!batchIds.has(item.id)) return item;
+            const d = item.data as BenchFlowNodeData;
+            return { ...item, data: { ...d, status: nextStatus, rev: d.rev + (nextStatus === 'ready' ? 1 : 0) } };
+          }));
+        }
         await waitDoubleFrame();
         batchCommits.push(performance.now() - started);
         samplePeak();
@@ -337,13 +476,14 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
 
       const nextReport: CanvasBenchmarkReport = {
         schemaVersion: 'f07-canvas-bench/v1',
-        mode: 'unoptimized_baseline',
+        mode,
         seed: fixture.seed,
         requestedNodeCount: fixture.requestedNodeCount,
         nodeCount: fixture.nodeCount,
         shotCount: fixture.shotCount,
         edgeCount: fixture.edgeCount,
         mediaNodeCount: fixture.mediaNodeCount,
+        groupCount: mode === 'optimized' ? fixture.groupCount : 0,
         viewport: { width: window.innerWidth, height: window.innerHeight },
         devicePixelRatio: window.devicePixelRatio || 1,
         userAgent: navigator.userAgent,
@@ -392,13 +532,13 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
 
       lastReportRef.current = nextReport;
       setReport(nextReport);
-      setStatusText(`完成：平移 ${panSummary.avgFps} FPS · 缩放 ${zoomSummary.avgFps} FPS · 交互 P95 ${p95Interaction} ms`);
+      setStatusText(`完成（${mode === 'optimized' ? '优化后' : '优化前'}）：DOM ${domStats.totalDomElements} · 交互 P95 ${p95Interaction} ms · 批更 P95 ${nextReport.batchStatusUpdate.p95CommitMs} ms`);
       return nextReport;
     } finally {
       runningRef.current = false;
       setRunning(false);
     }
-  }, [fixture, setNodes, setViewport]);
+  }, [fixture, mode, setNodes, setViewport]);
 
   useEffect(() => {
     window.__STUDIO_CANVAS_BENCH__ = {
@@ -414,23 +554,36 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
     if (!report) return;
     try {
       await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
-      setStatusText('已复制基线 JSON 报告');
+      setStatusText('已复制基准 JSON 报告');
     } catch {
       setStatusText('剪贴板复制失败，请从下方结果框手动复制');
     }
   }
 
   return (
-    <section className="bench-shell" aria-label="F07 画布性能基准">
+    <section className="bench-shell" aria-label="画布性能基准对比">
       <header className="bench-header">
         <div>
-          <p className="eyebrow">F07 · Canvas Baseline</p>
-          <h1>Pro Canvas 优化前性能基准</h1>
+          <p className="eyebrow">F07 / F27 / F28 · Canvas Benchmark</p>
+          <h1>Pro Canvas {mode === 'optimized' ? '优化后高性能压测（虚拟化 + LOD + 分组）' : '优化前基线'}</h1>
           <p className="form-status">
-            种子 `{fixture.seed}` · {fixture.nodeCount} 节点（{fixture.mediaNodeCount} 媒体缩略图节点）· {fixture.edgeCount} 派生边 · {statusText}
+            种子 `{fixture.seed}` · {fixture.nodeCount} 节点（{fixture.mediaNodeCount} 媒体节点{mode === 'optimized' ? ` · ${fixture.groupCount} 分组` : ''}）· {fixture.edgeCount} 派生边 · {statusText}
           </p>
         </div>
         <div className="bench-controls">
+          <label>模式
+            <select
+              value={mode}
+              disabled={running}
+              onChange={(event) => {
+                setReport(null);
+                setMode(event.target.value as BenchMode);
+              }}
+            >
+              <option value="optimized">优化后（视口虚拟化 + 3档LOD + O(1)状态）</option>
+              <option value="unoptimized_baseline">优化前基线（F07）</option>
+            </select>
+          </label>
           <label>规模
             <select
               value={nodeCount}
@@ -440,9 +593,9 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
                 setNodeCount(clampBenchNodeCount(Number(event.target.value)));
               }}
             >
-              <option value={300}>300 节点（75 镜 · 展示基线）</option>
+              <option value={300}>300 节点（75 镜 · F27 展示基线）</option>
               <option value={1000}>1,000 节点（250 镜 · 中规模）</option>
-              <option value={2500}>2,500 节点（625 镜 · POC-02 目标）</option>
+              <option value={2500}>2,500 节点（625 镜 · F28 POC-02 目标）</option>
             </select>
           </label>
           <button className="primary" type="button" disabled={running} onClick={() => void runBenchmark()}>
@@ -457,15 +610,17 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
 
       <div className="bench-stage" ref={containerRef}>
         <ReactFlow
+          key={`${mode}-${nodeCount}`}
           nodes={nodes}
           edges={edges}
-          nodeTypes={benchNodeTypes}
+          nodeTypes={mode === 'optimized' ? optimizedNodeTypes : baselineNodeTypes}
           onNodesChange={onNodesChange}
+          onlyRenderVisibleElements={mode === 'optimized'}
           nodesConnectable={false}
           deleteKeyCode={null}
           minZoom={0.1}
           maxZoom={2}
-          aria-label="F07 基准画布"
+          aria-label="画布性能压测画布"
         >
           <Controls showInteractive={false} />
           <Background gap={18} color="#cac5b9" />
@@ -474,7 +629,7 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
 
       {report && (
         <section className="bench-report" aria-label="基准采样结果">
-          <h2>优化前基线采样结果（{report.nodeCount} 节点 / {report.edgeCount} 边）</h2>
+          <h2>{report.mode === 'optimized' ? '优化后' : '优化前'}采样结果（{report.nodeCount} 节点 / {report.edgeCount} 边 / {report.groupCount} 分组）</h2>
           <div className="bench-metrics">
             <div><span>平移 FPS</span><strong>{report.pan.avgFps}</strong><small>P95 {report.pan.p95FrameMs} ms</small></div>
             <div><span>缩放 FPS</span><strong>{report.zoom.avgFps}</strong><small>P95 {report.zoom.p95FrameMs} ms</small></div>
@@ -490,10 +645,16 @@ function BenchInner({ initialNodeCount }: { initialNodeCount: number }) {
   );
 }
 
-export function CanvasBenchmark({ initialNodeCount }: { initialNodeCount: number }) {
+export function CanvasBenchmark({
+  initialNodeCount,
+  initialMode = 'optimized',
+}: {
+  initialNodeCount: number;
+  initialMode?: BenchMode;
+}) {
   return (
     <ReactFlowProvider>
-      <BenchInner initialNodeCount={clampBenchNodeCount(initialNodeCount)} />
+      <BenchInner initialNodeCount={clampBenchNodeCount(initialNodeCount)} initialMode={initialMode} />
     </ReactFlowProvider>
   );
 }

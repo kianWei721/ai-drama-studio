@@ -1,10 +1,12 @@
 import {
-  candidateListItemSchema, compareCandidatesResponseSchema, productionRunsResponseSchema,
+  candidateListItemSchema, canvasCommandsPreviewSchema, canvasGroupSchema,
+  compareCandidatesResponseSchema, productionRunsResponseSchema,
   publicEngineCapabilitySchema, publicScriptAnalysisRecordSchema, reviewDecisionViewSchema,
   runDiagnosticsSchema, runEstimateSchema, runProgressEventSchema, scriptRevisionViewSchema,
 } from '@ai-drama-studio/contracts';
 import type {
   AspectRatio, Binding, CandidateListItem, CandidateStatus, CanonicalParams,
+  CanvasCommandsPreview, CanvasCommandsRequest, CanvasGroup,
   CompareCandidatesResponse, CreateRunRequest, DirectorPresetId, EngineRef, ExportJob, ExportRequest,
   MediaKind, ProductionRunsResponse, PromotionMeta, PublicEngineCapability,
   PublicScriptAnalysisRecord, RegionCode, ReviewDecisionKind, ReviewDecisionOverride,
@@ -27,13 +29,21 @@ export class ApiError extends Error {
   readonly code: string;
   readonly retryable: boolean;
   readonly status: number;
+  readonly details: Record<string, unknown> | undefined;
 
-  constructor(message: string, code = 'http_error', retryable = false, status = 0) {
+  constructor(
+    message: string,
+    code = 'http_error',
+    retryable = false,
+    status = 0,
+    details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.code = code;
     this.retryable = retryable;
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -58,7 +68,10 @@ function toApiError(payload: unknown, status: number): ApiError {
     const message = typeof body.message === 'string' ? body.message : `请求失败（HTTP ${status}）`;
     const code = typeof body.code === 'string' ? body.code : `http_${status}`;
     const retryable = typeof body.retryable === 'boolean' ? body.retryable : status >= 500;
-    return new ApiError(message, code, retryable, status);
+    const details = body.details && typeof body.details === 'object' && !Array.isArray(body.details)
+      ? (body.details as Record<string, unknown>)
+      : undefined;
+    return new ApiError(message, code, retryable, status, details);
   }
   if (typeof payload === 'string' && payload.trim()) {
     return new ApiError(payload.trim().slice(0, 200), `http_${status}`, status >= 500, status);
@@ -136,7 +149,7 @@ export type EpisodeSummary = {
   targetDurationSeconds?: number;
   aspectRatio?: AspectRatio;
 };
-export type CanvasSummary = { id: string; productionId?: string; episodeId?: string };
+export type CanvasSummary = { id: string; productionId?: string; episodeId?: string; rev?: number };
 export type ProductionBundle = { production: ProductionSummary; episode: EpisodeSummary; canvas: CanvasSummary };
 
 export type CreateProductionInput = {
@@ -157,15 +170,48 @@ export type ProductionDetail = {
   episode: EpisodeSummary;
   shots: Shot[];
   canvas: CanvasSummary;
+  canvasRev?: number;
   nodes: CanvasNode[];
   bindings: Binding[];
+  groups?: CanvasGroup[];
 };
 
 export function getProduction(id: string): Promise<ProductionDetail> {
   return request<ProductionDetail>(`/productions/${encodeURIComponent(id)}`);
 }
 
-export type SplitStoryResponse = { budget: ShotBudget; shots: Shot[]; nodes: CanvasNode[]; bindings: Binding[] };
+export type SplitStoryResponse = {
+  budget: ShotBudget;
+  shots: Shot[];
+  canvasRev?: number;
+  nodes: CanvasNode[];
+  bindings: Binding[];
+  groups?: CanvasGroup[];
+};
+
+export type CanvasCommandsResponse = {
+  dryRun: boolean;
+  canvasRev: number;
+  preview: CanvasCommandsPreview;
+  nodes?: CanvasNode[];
+  bindings?: Binding[];
+  groups?: CanvasGroup[];
+};
+
+export async function applyCanvasCommands(
+  canvasId: string,
+  body: CanvasCommandsRequest,
+): Promise<CanvasCommandsResponse> {
+  const res = await request<CanvasCommandsResponse>(
+    `/canvases/${encodeURIComponent(canvasId)}/commands`,
+    { method: 'POST', body },
+  );
+  return {
+    ...res,
+    preview: canvasCommandsPreviewSchema.parse(res.preview),
+    ...(res.groups ? { groups: canvasGroupSchema.array().parse(res.groups) } : {}),
+  };
+}
 
 export function splitStory(productionId: string, body: SplitStoryRequest): Promise<SplitStoryResponse> {
   return request<SplitStoryResponse>(`/productions/${encodeURIComponent(productionId)}/split`, {

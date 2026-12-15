@@ -1,13 +1,20 @@
 import { create } from 'zustand';
 import { runStatusSchema, splitStoryRequestSchema } from '@ai-drama-studio/contracts';
 import type {
-  AspectRatio, Binding, CanonicalParams, DirectorPresetId, EngineRef, ExportJob, ExportRequest,
+  AspectRatio, AutonomousNodeKind, Binding, CanonicalParams, CanvasCommandsPreview, CanvasGroup,
+  CanvasGroupColor, DirectorPresetId, EngineRef, ExportJob, ExportRequest, GraphCommand,
   MediaKind, MembershipRole, PublicEngineCapability, RegionCode, RunEstimate, RunProgressEvent, RunStatus,
-  Shot, ShotSize, ShotSlotRole, ShotStatus, TaskStatus,
+  Shot, ShotSize, ShotSlotRole, ShotStatus, TaskStatus, WritableInputSlot,
 } from '@ai-drama-studio/contracts';
 import {
-  composeShotPrompt, computeDirty, DIRECTOR_PRESETS, projectShotToNodes,
+  composeShotPrompt, computeDirty, DIRECTOR_PRESETS, hasTopologyOrContentMutation,
+  projectShotToNodes, simulateCanvasCommands,
 } from '@ai-drama-studio/domain';
+import {
+  adaptHistoryEntryForDirection, buildAutonomousIndexMap, buildPasteCommands, buildShotIndexMap,
+  computeGroupBounds, defaultNodePosition, popCanvasRedo, popCanvasUndo, pushCanvasHistory,
+} from './canvas-editor-logic.ts';
+import type { CanvasConflictState, CanvasHistoryEntry } from './canvas-editor-logic.ts';
 import {
   aggregateShotStatuses, mapTaskStatusToShotStatus, reconnectDelayMs,
   shouldAcceptClientTaskEvent, shouldApplyProductionRefresh,
@@ -16,7 +23,7 @@ import type { TaskProgressMark } from './run-progress.ts';
 import type { BindShotCastInput } from './api-client.ts';
 import type { CanvasNode, CastSubject } from '@ai-drama-studio/domain';
 import {
-  ApiError, bindShotCast, checkHealth, createCharacter, createCharacterVariant, createExport,
+  ApiError, applyCanvasCommands, bindShotCast, checkHealth, createCharacter, createCharacterVariant, createExport,
   createLook, createProduction, createRun, deleteCharacter, estimateRun,
   getExport, getProduction, listDirectorPresets, listEngines, listProductionAssets,
   patchNodeParams, request, setShotPrimary, splitStory, subscribeRunEvents, updateShot, uploadReferenceImage,
@@ -182,6 +189,22 @@ function mergeNode(nodes: CanvasNode[], updated: CanvasNode): CanvasNode[] {
   return nodes.map((node) => (node.id === updated.id ? updated : node));
 }
 
+function indexNodes(nodes: readonly CanvasNode[]): Record<string, CanvasNode> {
+  const map: Record<string, CanvasNode> = {};
+  for (const n of nodes) map[n.id] = n;
+  return map;
+}
+
+function indexGroups(groups: readonly CanvasGroup[]): Record<string, CanvasGroup> {
+  const map: Record<string, CanvasGroup> = {};
+  for (const g of groups) map[g.id] = g;
+  return map;
+}
+
+function engineMediaMap(engines: readonly PublicEngineCapability[]): Map<string, MediaKind> {
+  return new Map(engines.map((e) => [e.engineId, e.mediaKind]));
+}
+
 function errorText(error: unknown): string {
   if (error instanceof ApiError) return error.message;
   if (error instanceof Error && error.message) return error.message;
@@ -241,10 +264,21 @@ type StudioState = {
   productionId: string | null;
   episodeId: string | null;
   canvasId: string | null;
+  canvasRev: number;
   productionTitle: string;
   shots: Shot[];
   nodes: CanvasNode[];
+  nodesById: Record<string, CanvasNode>;
   bindings: Binding[];
+  groups: CanvasGroup[];
+  groupsById: Record<string, CanvasGroup>;
+  pendingMoves: Record<string, { posX: number; posY: number }>;
+  layoutDirty: boolean;
+  undoStack: CanvasHistoryEntry[];
+  redoStack: CanvasHistoryEntry[];
+  canvasConflict: CanvasConflictState | null;
+  deletePreview: { nodeIds: string[]; preview: CanvasCommandsPreview } | null;
+  clipboardNodeIds: string[];
   engines: PublicEngineCapability[];
   selectedShotId: string | null;
   selectedNodeId: string | null;
@@ -302,6 +336,39 @@ type StudioState = {
     shotId: string,
     input: BindShotCastInput,
   ): Promise<boolean>;
+  createAutonomousNode(input: {
+    kind: AutonomousNodeKind;
+    title: string;
+    text?: string;
+    sourceShotId?: string | null;
+    posX: number;
+    posY: number;
+  }): Promise<string | null>;
+  updateAutonomousNodeMeta(nodeId: string, patch: { title?: string; text?: string }): Promise<boolean>;
+  connectCanvasNodes(input: {
+    sourceNodeId: string;
+    targetNodeId: string;
+    inputSlot: WritableInputSlot;
+  }): Promise<boolean>;
+  disconnectCanvasBinding(binding: Binding): Promise<boolean>;
+  previewDeleteNodes(nodeIds: string[]): Promise<boolean>;
+  confirmDeleteNodes(): Promise<boolean>;
+  cancelDeletePreview(): void;
+  stageNodeMoves(moves: readonly { nodeId: string; posX: number; posY: number }[]): void;
+  saveCanvasLayout(): Promise<boolean>;
+  createCanvasGroup(input: {
+    nodeIds: string[];
+    title: string;
+    color?: CanvasGroupColor;
+    mode: 'shot' | 'episode';
+  }): Promise<boolean>;
+  moveCanvasGroup(groupId: string, dx: number, dy: number): Promise<boolean>;
+  ungroupCanvasGroup(groupId: string): Promise<boolean>;
+  copySelectedNodes(nodeIds: string[]): void;
+  pasteClipboardNodes(mode: 'shot' | 'episode'): Promise<boolean>;
+  undoCanvas(): Promise<boolean>;
+  redoCanvas(): Promise<boolean>;
+  resolveCanvasConflict(strategy: 'reload' | 'retry'): Promise<void>;
   clearError(): void;
   showToast(message: string, tone?: ToastTone): void;
 };
@@ -319,8 +386,18 @@ let sseOuterRetries = 0;
 let toastSeed = 0;
 let estimateClientToken: string | null = null;
 let reconnectWorkspace: Pick<StudioState, 'productionId' | 'artifacts' | 'exportJob'> | null = null;
+let demoDeletedNodes = new Map<string, CanvasNode>();
 
 const clearedEstimate = { estimate: null, estimateScope: [], estimateLabel: '' };
+const clearedCanvasEditor = {
+  pendingMoves: {} as Record<string, { posX: number; posY: number }>,
+  layoutDirty: false,
+  undoStack: [] as CanvasHistoryEntry[],
+  redoStack: [] as CanvasHistoryEntry[],
+  canvasConflict: null as CanvasConflictState | null,
+  deletePreview: null as { nodeIds: string[]; preview: CanvasCommandsPreview } | null,
+  clipboardNodeIds: [] as string[],
+};
 
 function isBackendUnavailable(error: unknown): boolean {
   return error instanceof ApiError
@@ -374,8 +451,10 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       clearTransient();
       set({
         connection: 'demo', region: 'cn', runtimeMode: 'local', role: null, episodeAspectRatio: '16:9', engines: DEMO_ENGINES,
-        productionId: demoProductionId, episodeId: demoEpisodeId, canvasId: demoCanvasId,
+        productionId: demoProductionId, episodeId: demoEpisodeId, canvasId: demoCanvasId, canvasRev: 1,
         productionTitle: '末班车', shots: initialDemoShots, ...initialDemoWorkspace,
+        nodesById: indexNodes(initialDemoWorkspace.nodes), groups: [], groupsById: {},
+        ...clearedCanvasEditor,
         selectedShotId: initialDemoShots[0]?.id ?? null, selectedNodeId: null,
         artifacts: {}, characters: [], looks: [], artifactUrls: {}, assetDrawerOpen: false,
         ...clearedEstimate, activeRun: null, exportJob: null, view: 'story',
@@ -416,6 +495,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       window.clearTimeout(exportPollTimer);
       exportPollTimer = null;
     }
+    demoDeletedNodes = new Map();
   }
 
   async function updateNode(
@@ -447,6 +527,8 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         const nextNodes = mergeNode(state.nodes, updated);
         return {
           nodes: nextNodes,
+          nodesById: { ...state.nodesById, [updated.id]: updated },
+          canvasRev: state.canvasRev + 1,
           shots: updated.state.status === node.state.status
             ? state.shots
             : updateShotStatus(state.shots, nextNodes),
@@ -463,9 +545,11 @@ export const useStudioStore = create<StudioState>()((set, get) => {
 
   function markNodeStatus(nodeId: string, status: ShotStatus) {
     set((state) => {
-      const nodes = state.nodes.map((node) =>
-        node.id === nodeId ? { ...node, state: { ...node.state, status } } : node);
-      return { nodes, shots: updateShotStatus(state.shots, nodes) };
+      const existing = state.nodesById[nodeId];
+      if (!existing) return state;
+      const updated = { ...existing, state: { ...existing.state, status } };
+      const nodes = mergeNode(state.nodes, updated);
+      return { nodes, nodesById: { ...state.nodesById, [nodeId]: updated }, shots: updateShotStatus(state.shots, nodes) };
     });
   }
 
@@ -490,6 +574,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         : node);
       return {
         nodes,
+        nodesById: indexNodes(nodes),
         shots: updateShotStatus(state.shots, nodes),
         artifacts: { ...state.artifacts, [nodeId]: { artifactId, blobDigest: null } },
       };
@@ -634,7 +719,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
 
     const nodeId = event.nodeId;
     set((state) => {
-      const node = state.nodes.find((entry) => entry.id === nodeId);
+      const node = state.nodesById[nodeId] ?? state.nodes.find((entry) => entry.id === nodeId);
       if (!node) return state;
       const previous = state.artifacts[nodeId];
       const artifactId = event.artifactId ?? previous?.artifactId ?? node.state.primaryArtifactId;
@@ -644,6 +729,7 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       const nextNodes = mergeNode(state.nodes, updated);
       return {
         nodes: nextNodes,
+        nodesById: { ...state.nodesById, [nodeId]: updated },
         shots: updateShotStatus(state.shots, nextNodes),
         artifacts: artifactId || blobDigest ? { ...state.artifacts, [nodeId]: { artifactId, blobDigest } } : state.artifacts,
         ...(state.errorBanner?.includes('生成进度') ? { errorBanner: null } : {}),
@@ -664,10 +750,15 @@ export const useStudioStore = create<StudioState>()((set, get) => {
     productionId: demoProductionId,
     episodeId: demoEpisodeId,
     canvasId: demoCanvasId,
+    canvasRev: 1,
     productionTitle: '末班车',
     shots: initialDemoShots,
     nodes: initialDemoWorkspace.nodes,
+    nodesById: indexNodes(initialDemoWorkspace.nodes),
     bindings: initialDemoWorkspace.bindings,
+    groups: [],
+    groupsById: {},
+    ...clearedCanvasEditor,
     engines: DEMO_ENGINES,
     selectedShotId: initialDemoShots[0]?.id ?? null,
     selectedNodeId: null,
@@ -718,10 +809,15 @@ export const useStudioStore = create<StudioState>()((set, get) => {
           episodeId: detail?.episode.id ?? null,
           episodeAspectRatio: detail?.episode.aspectRatio ?? null,
           canvasId: detail?.canvas.id ?? null,
+          canvasRev: detail?.canvasRev ?? detail?.canvas.rev ?? 1,
           productionTitle: detail?.production.title ?? '未命名作品',
           shots: detail ? restoreShots(detail) : [],
           nodes: detail?.nodes ?? [],
+          nodesById: indexNodes(detail?.nodes ?? []),
           bindings: detail?.bindings ?? [],
+          groups: detail?.groups ?? [],
+          groupsById: indexGroups(detail?.groups ?? []),
+          ...clearedCanvasEditor,
           selectedShotId: detail?.shots[0]?.id ?? null,
           selectedNodeId: null,
           artifacts,
@@ -795,10 +891,15 @@ export const useStudioStore = create<StudioState>()((set, get) => {
             episodeId: created.episode.id,
             episodeAspectRatio: created.episode.aspectRatio ?? aspectRatio,
             canvasId: created.canvas.id,
+            canvasRev: split.canvasRev ?? created.canvas.rev ?? 1,
             productionTitle: created.production.title || trimmedTitle,
             shots: split.shots,
             nodes: split.nodes,
+            nodesById: indexNodes(split.nodes),
             bindings: split.bindings,
+            groups: split.groups ?? [],
+            groupsById: indexGroups(split.groups ?? []),
+            ...clearedCanvasEditor,
             selectedShotId: split.shots[0]?.id ?? null,
             selectedNodeId: null,
             artifacts: {},
@@ -846,10 +947,15 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         episodeId,
         episodeAspectRatio: aspectRatio,
         canvasId: ulid(),
+        canvasRev: 1,
         productionTitle: trimmedTitle,
         shots: nextShots,
         nodes: workspace.nodes,
+        nodesById: indexNodes(workspace.nodes),
         bindings: workspace.bindings,
+        groups: [],
+        groupsById: {},
+        ...clearedCanvasEditor,
         selectedShotId: nextShots[0]?.id ?? null,
         selectedNodeId: null,
         artifacts: {},
@@ -1052,11 +1158,15 @@ export const useStudioStore = create<StudioState>()((set, get) => {
             return {
               productionTitle: detail.production.title || state.productionTitle,
               episodeAspectRatio: detail.episode.aspectRatio ?? state.episodeAspectRatio,
+              canvasRev: detail.canvasRev ?? detail.canvas.rev ?? state.canvasRev,
               artifacts: detail.artifacts,
               casts: Object.fromEntries(detail.casts.map(c => [c.shotId, c])),
               shots: restoreShots(detail),
               nodes: detail.nodes,
+              nodesById: indexNodes(detail.nodes),
               bindings: detail.bindings,
+              groups: detail.groups ?? [],
+              groupsById: indexGroups(detail.groups ?? []),
               activeRun: detail.activeRun ?? (state.activeRun && !isRunInFlight(state.activeRun) ? state.activeRun : null),
               selectedShotId: state.selectedShotId && detail.shots.some((shot) => shot.id === state.selectedShotId)
                 ? state.selectedShotId
@@ -1347,13 +1457,18 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         try {
           const res = await updateShot(shotId, patch);
           const updatedById = new Map(res.nodes.map((n) => [n.id, n]));
-          set((state) => ({
-            shots: state.shots.map((s) => (s.id === res.shot.id ? res.shot : s)),
-            nodes: state.nodes.map((n) => updatedById.get(n.id) ?? n),
-            ...clearedEstimate,
-            busy: false,
-            busyLabel: '',
-          }));
+          set((state) => {
+            const nextNodes = state.nodes.map((n) => updatedById.get(n.id) ?? n);
+            return {
+              shots: state.shots.map((s) => (s.id === res.shot.id ? res.shot : s)),
+              nodes: nextNodes,
+              nodesById: indexNodes(nextNodes),
+              canvasRev: state.canvasRev + 1,
+              ...clearedEstimate,
+              busy: false,
+              busyLabel: '',
+            };
+          });
           showToast('镜头已保存，受影响画布节点已标记过期', 'success');
           return true;
         } catch (error) {
@@ -1376,6 +1491,8 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       set((state) => ({
         shots: state.shots.map((s) => (s.id === shotId ? nextShot : s)),
         nodes: nextNodes,
+        nodesById: indexNodes(nextNodes),
+        canvasRev: state.canvasRev + 1,
         ...clearedEstimate,
         busy: false,
         busyLabel: '',
@@ -1392,13 +1509,18 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         try {
           const res = await bindShotCast(shotId, input);
           const updatedById = new Map(res.nodes.map((n) => [n.id, n]));
-          set((state) => ({
-            casts: { ...state.casts, [shotId]: input },
-            nodes: state.nodes.map((n) => updatedById.get(n.id) ?? n),
-            ...clearedEstimate,
-            busy: false,
-            busyLabel: '',
-          }));
+          set((state) => {
+            const nextNodes = state.nodes.map((n) => updatedById.get(n.id) ?? n);
+            return {
+              casts: { ...state.casts, [shotId]: input },
+              nodes: nextNodes,
+              nodesById: indexNodes(nextNodes),
+              canvasRev: state.canvasRev + 1,
+              ...clearedEstimate,
+              busy: false,
+              busyLabel: '',
+            };
+          });
           if (res.warning) {
             showToast(res.warning, 'info');
           } else if (res.engineSwitchedTo) {
@@ -1440,8 +1562,8 @@ export const useStudioStore = create<StudioState>()((set, get) => {
         shot: targetShot, cast, look: selectedLook, presetId: input.presetId ?? null, mediaKind: 'video', isDraftVideo: true,
       });
       const uniqueRefs = [...new Set(refIds)].slice(0, 8);
-      set((state) => ({
-        nodes: state.nodes.map((n) => {
+      set((state) => {
+        const nextNodes = state.nodes.map((n) => {
           if (n.sourceShotId !== shotId || (n.slotRole !== 'keyframe' && n.slotRole !== 'motion')) return n;
           if (n.state.pinned) return { ...n, state: { ...n.state, dirty: true } };
           return {
@@ -1451,20 +1573,580 @@ export const useStudioStore = create<StudioState>()((set, get) => {
               prompt: n.slotRole === 'keyframe' ? imagePrompt : videoPrompt,
               ...(n.slotRole === 'keyframe' ? { referenceArtifactIds: uniqueRefs } : {}),
             },
-            state: { ...n.state, rev: n.state.rev + 1, dirty: true, status: 'draft' },
+            state: { ...n.state, rev: n.state.rev + 1, dirty: true, status: 'draft' as const },
           };
-        }),
-        ...clearedEstimate,
-        busy: false,
-        busyLabel: '',
-      }));
+        });
+        return {
+          nodes: nextNodes,
+          nodesById: indexNodes(nextNodes),
+          canvasRev: state.canvasRev + 1,
+          ...clearedEstimate,
+          busy: false,
+          busyLabel: '',
+        };
+      });
       showToast(`已应用角色与预设（参考图 ${uniqueRefs.length} 张）`, 'success');
       return true;
+    },
+
+    createAutonomousNode: async (input) => {
+      const { canvasId, connection, role, activeRun } = get();
+      if (!canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) return null;
+      if (isRunInFlight(activeRun)) {
+        showToast('存在运行中任务，请等待完成后再新建自主节点', 'error');
+        return null;
+      }
+      const nodeId = ulid();
+      const cmd: GraphCommand = {
+        type: 'create_node',
+        nodeId,
+        kind: input.kind,
+        intent: 'import',
+        title: input.title.trim() || '自主节点',
+        text: input.text ?? '',
+        ...(input.sourceShotId ? { sourceShotId: input.sourceShotId } : {}),
+        posX: Math.round(input.posX),
+        posY: Math.round(input.posY),
+        groupId: null,
+      };
+      const ok = await commitCanvasCommands([cmd], {
+        label: `新建节点「${cmd.title}」`,
+        inverseCommands: [{ type: 'delete_nodes', nodeIds: [nodeId] }],
+        recordHistory: true,
+      });
+      if (ok) set({ selectedNodeId: nodeId });
+      return ok ? nodeId : null;
+    },
+
+    updateAutonomousNodeMeta: async (nodeId, patch) => {
+      const { canvasId, connection, role, activeRun, nodesById } = get();
+      const existing = nodesById[nodeId];
+      if (!existing || !canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) return false;
+      if (isRunInFlight(activeRun)) {
+        showToast('存在运行中任务，请等待完成后再修改节点内容', 'error');
+        return false;
+      }
+      const cmd: GraphCommand = {
+        type: 'update_node',
+        nodeId,
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.text !== undefined ? { text: patch.text } : {}),
+      };
+      const inverse: GraphCommand = {
+        type: 'update_node',
+        nodeId,
+        ...(patch.title !== undefined ? { title: existing.title } : {}),
+        ...(patch.text !== undefined ? { text: existing.text } : {}),
+      };
+      return commitCanvasCommands([cmd], {
+        label: `编辑节点「${existing.title}」`,
+        inverseCommands: [inverse],
+        recordHistory: true,
+      });
+    },
+
+    connectCanvasNodes: async (input) => {
+      const { canvasId, connection, role, activeRun, bindings } = get();
+      if (!canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) return false;
+      if (isRunInFlight(activeRun)) {
+        showToast('存在运行中任务，请等待完成后再调整连线', 'error');
+        return false;
+      }
+      const existingOnSlot = bindings.filter(
+        (b) => b.targetNodeId === input.targetNodeId && b.inputSlot === input.inputSlot,
+      );
+      const nextPos = existingOnSlot.length
+        ? Math.max(...existingOnSlot.map((b) => b.position)) + 1
+        : 0;
+      const binding: Binding = {
+        sourceNodeId: input.sourceNodeId,
+        targetNodeId: input.targetNodeId,
+        inputSlot: input.inputSlot,
+        position: nextPos,
+      };
+      return commitCanvasCommands(
+        [{ type: 'create_binding', binding }],
+        {
+          label: `连接端口 ${input.inputSlot}`,
+          inverseCommands: [{
+            type: 'delete_binding',
+            sourceNodeId: binding.sourceNodeId,
+            targetNodeId: binding.targetNodeId,
+            inputSlot: binding.inputSlot,
+          }],
+          recordHistory: true,
+        },
+      );
+    },
+
+    disconnectCanvasBinding: async (binding) => {
+      const { canvasId, connection, role, activeRun } = get();
+      if (!canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) return false;
+      if (isRunInFlight(activeRun)) {
+        showToast('存在运行中任务，请等待完成后再断开连线', 'error');
+        return false;
+      }
+      return commitCanvasCommands(
+        [{
+          type: 'delete_binding',
+          sourceNodeId: binding.sourceNodeId,
+          targetNodeId: binding.targetNodeId,
+          inputSlot: binding.inputSlot,
+        }],
+        {
+          label: `断开端口 ${binding.inputSlot}`,
+          inverseCommands: [{ type: 'create_binding', binding }],
+          recordHistory: true,
+        },
+      );
+    },
+
+    previewDeleteNodes: async (nodeIds) => {
+      const { canvasId, canvasRev, connection, role, activeRun, nodes, bindings, groups, engines, shots } = get();
+      const uniqueIds = [...new Set(nodeIds)];
+      if (!uniqueIds.length || !canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) return false;
+      if (isRunInFlight(activeRun)) {
+        showToast('存在运行中任务，请等待完成后再删除节点', 'error');
+        return false;
+      }
+      set({ busy: true, busyLabel: '计算删除影响', errorBanner: null });
+      try {
+        let preview: CanvasCommandsPreview;
+        if (connection === 'online') {
+          const res = await applyCanvasCommands(canvasId, {
+            expectedCanvasRev: canvasRev,
+            dryRun: true,
+            commands: [{ type: 'delete_nodes', nodeIds: uniqueIds }],
+          });
+          preview = res.preview;
+        } else {
+          const sim = simulateCanvasCommands({
+            canvasId,
+            nodes,
+            deletedAutonomousNodes: [...demoDeletedNodes.values()],
+            bindings,
+            groups,
+            engineMediaKindById: engineMediaMap(engines),
+            validShotIds: new Set(shots.map((s) => s.id)),
+          }, [{ type: 'delete_nodes', nodeIds: uniqueIds }]);
+          preview = {
+            createdNodeIds: sim.createdNodeIds,
+            updatedNodeIds: sim.updatedNodeIds,
+            deletedNodeIds: sim.deletedNodeIds,
+            restoredNodeIds: sim.restoredNodeIds,
+            createdBindings: sim.createdBindings,
+            removedBindings: sim.removedBindings,
+            movedNodeIds: sim.movedNodeIds,
+            createdGroupIds: sim.createdGroupIds,
+            updatedGroupIds: sim.updatedGroupIds,
+            deletedGroupIds: sim.deletedGroupIds,
+            affectedDownstreamNodeIds: sim.affectedDownstreamNodeIds,
+            skippedPinnedNodeIds: sim.skippedPinnedNodeIds,
+          };
+        }
+        set({ deletePreview: { nodeIds: uniqueIds, preview }, busy: false, busyLabel: '' });
+        return true;
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 409 && error.code === 'canvas_rev_conflict') {
+          const serverRev = typeof error.details?.serverRev === 'number' ? error.details.serverRev : canvasRev + 1;
+          set({
+            busy: false,
+            busyLabel: '',
+            canvasConflict: {
+              serverRev,
+              pendingCommands: [{ type: 'delete_nodes', nodeIds: uniqueIds }],
+              label: '删除节点',
+              recordHistory: false,
+              isLayoutSave: false,
+            },
+          });
+          return false;
+        }
+        set({ busy: false, busyLabel: '' });
+        showToast(errorText(error), 'error');
+        return false;
+      }
+    },
+
+    confirmDeleteNodes: async () => {
+      const { deletePreview, nodesById, pendingMoves } = get();
+      if (!deletePreview) return false;
+      const restoreItems = deletePreview.nodeIds.map((nodeId) => {
+        const node = nodesById[nodeId];
+        const staged = pendingMoves[nodeId];
+        return {
+          nodeId,
+          ...(staged ? { posX: staged.posX, posY: staged.posY } : node?.posX != null && node.posY != null ? { posX: node.posX, posY: node.posY } : {}),
+          groupId: node?.groupId ?? null,
+        };
+      });
+      const inverseCmd: GraphCommand = {
+        type: 'restore_nodes',
+        nodes: restoreItems,
+        bindings: deletePreview.preview.removedBindings,
+      };
+      const ok = await commitCanvasCommands(
+        [{ type: 'delete_nodes', nodeIds: deletePreview.nodeIds }],
+        {
+          label: `删除 ${deletePreview.nodeIds.length} 个自主节点`,
+          inverseCommands: [inverseCmd],
+          recordHistory: true,
+        },
+      );
+      if (ok) {
+        set((state) => ({
+          deletePreview: null,
+          selectedNodeId: state.selectedNodeId && deletePreview.nodeIds.includes(state.selectedNodeId)
+            ? null
+            : state.selectedNodeId,
+        }));
+      }
+      return ok;
+    },
+
+    cancelDeletePreview: () => set({ deletePreview: null }),
+
+    stageNodeMoves: (moves) => {
+      if (!moves.length) return;
+      set((state) => {
+        const nextPending = { ...state.pendingMoves };
+        for (const mv of moves) {
+          nextPending[mv.nodeId] = { posX: Math.round(mv.posX), posY: Math.round(mv.posY) };
+        }
+        return { pendingMoves: nextPending, layoutDirty: true };
+      });
+    },
+
+    saveCanvasLayout: async () => {
+      const { canvasId, connection, role, pendingMoves, nodesById, shots, nodes } = get();
+      const entries = Object.entries(pendingMoves);
+      if (!entries.length || !canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) return false;
+      const shotIndexById = buildShotIndexMap(shots);
+      const autoIndexById = buildAutonomousIndexMap(nodes);
+      const moves = entries.map(([nodeId, pos]) => ({ nodeId, posX: pos.posX, posY: pos.posY }));
+      const inverseMoves = entries.map(([nodeId]) => {
+        const orig = nodesById[nodeId];
+        const fallback = orig
+          ? defaultNodePosition(orig, { mode: 'episode', shotIndexById, autonomousIndexById: autoIndexById, shotCount: shots.length })
+          : { x: 0, y: 0 };
+        return { nodeId, posX: orig?.posX ?? fallback.x, posY: orig?.posY ?? fallback.y };
+      });
+      return commitCanvasCommands(
+        [{ type: 'move_nodes', moves }],
+        {
+          label: `保存布局（${moves.length} 个节点）`,
+          inverseCommands: [{ type: 'move_nodes', moves: inverseMoves }],
+          recordHistory: true,
+          isLayoutSave: true,
+        },
+      );
+    },
+
+    createCanvasGroup: async ({ nodeIds, title, color = 'sage', mode }) => {
+      const { canvasId, connection, role, nodesById, pendingMoves, shots, nodes } = get();
+      const uniqueIds = [...new Set(nodeIds)].filter((id) => Boolean(nodesById[id]));
+      if (!uniqueIds.length || !canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) {
+        showToast('请先选中至少一个画布节点再成组', 'error');
+        return false;
+      }
+      const shotIndexById = buildShotIndexMap(shots);
+      const autoIndexById = buildAutonomousIndexMap(nodes);
+      const memberPositions = uniqueIds.map((id) => {
+        const staged = pendingMoves[id];
+        if (staged) return { x: staged.posX, y: staged.posY };
+        const n = nodesById[id]!;
+        return defaultNodePosition(n, { mode, shotIndexById, autonomousIndexById: autoIndexById, shotCount: shots.length });
+      });
+      const bounds = computeGroupBounds(memberPositions);
+      const groupId = ulid();
+      const cmd: GraphCommand = {
+        type: 'create_group',
+        groupId,
+        title: title.trim() || '新建分组',
+        color,
+        ...bounds,
+        nodeIds: uniqueIds,
+      };
+      return commitCanvasCommands([cmd], {
+        label: `创建分组「${cmd.title}」`,
+        inverseCommands: [{ type: 'delete_group', groupId }],
+        recordHistory: true,
+      });
+    },
+
+    moveCanvasGroup: async (groupId, dx, dy) => {
+      const { canvasId, connection, role, groupsById } = get();
+      const group = groupsById[groupId];
+      if (!group || (!dx && !dy) || !canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) return false;
+      const rdx = Math.round(dx);
+      const rdy = Math.round(dy);
+      return commitCanvasCommands(
+        [{ type: 'update_group', groupId, delta: { dx: rdx, dy: rdy } }],
+        {
+          label: `移动分组「${group.title}」`,
+          inverseCommands: [{ type: 'update_group', groupId, delta: { dx: -rdx, dy: -rdy } }],
+          recordHistory: true,
+        },
+      );
+    },
+
+    ungroupCanvasGroup: async (groupId) => {
+      const { canvasId, connection, role, groupsById, nodes } = get();
+      const group = groupsById[groupId];
+      if (!group || !canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) return false;
+      const memberIds = nodes.filter((n) => n.groupId === groupId).map((n) => n.id);
+      return commitCanvasCommands(
+        [{ type: 'delete_group', groupId }],
+        {
+          label: `解组「${group.title}」`,
+          inverseCommands: [{
+            type: 'create_group',
+            groupId: ulid(),
+            title: group.title,
+            color: group.color,
+            posX: group.posX,
+            posY: group.posY,
+            width: group.width,
+            height: group.height,
+            nodeIds: memberIds,
+          }],
+          recordHistory: true,
+        },
+      );
+    },
+
+    copySelectedNodes: (nodeIds) => {
+      const uniqueIds = [...new Set(nodeIds)];
+      if (!uniqueIds.length) {
+        showToast('请先选中需要复制的节点', 'info');
+        return;
+      }
+      set({ clipboardNodeIds: uniqueIds });
+      showToast(`已复制 ${uniqueIds.length} 个节点（粘贴将仅保留内部连线）`, 'info');
+    },
+
+    pasteClipboardNodes: async (mode) => {
+      const { canvasId, connection, role, activeRun, clipboardNodeIds, nodes, bindings, shots, pendingMoves, engines } = get();
+      if (!clipboardNodeIds.length) {
+        showToast('剪贴板为空，请先复制节点', 'info');
+        return false;
+      }
+      if (!canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) return false;
+      if (isRunInFlight(activeRun)) {
+        showToast('存在运行中任务，请等待完成后再粘贴节点', 'error');
+        return false;
+      }
+      const shotIndexById = buildShotIndexMap(shots);
+      const autoIndexById = buildAutonomousIndexMap(nodes);
+      const positionsById = new Map<string, { x: number; y: number }>();
+      for (const n of nodes) {
+        const staged = pendingMoves[n.id];
+        positionsById.set(
+          n.id,
+          staged
+            ? { x: staged.posX, y: staged.posY }
+            : defaultNodePosition(n, { mode, shotIndexById, autonomousIndexById: autoIndexById, shotCount: shots.length }),
+        );
+      }
+      const built = buildPasteCommands({
+        selectedIds: clipboardNodeIds,
+        nodes,
+        bindings,
+        positionsById,
+        nextId: ulid,
+        engineMediaKindById: engineMediaMap(engines),
+      });
+      if (!built.forward.length) {
+        showToast('所选节点暂不支持复制粘贴', 'error');
+        return false;
+      }
+      const ok = await commitCanvasCommands(built.forward, {
+        label: `粘贴 ${built.createdNodeIds.length} 个节点`,
+        inverseCommands: built.inverse,
+        recordHistory: true,
+      });
+      if (ok && built.createdNodeIds[0]) {
+        set({ selectedNodeId: built.createdNodeIds[0] });
+      }
+      return ok;
+    },
+
+    undoCanvas: async () => {
+      const { undoStack, redoStack, connection, role, canvasId, activeRun } = get();
+      if (!undoStack.length || !canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) return false;
+      const { entry, next } = popCanvasUndo({ undoStack, redoStack });
+      if (!entry) return false;
+      const adapted = adaptHistoryEntryForDirection(entry, 'undo', ulid);
+      if (isRunInFlight(activeRun) && hasTopologyOrContentMutation(adapted.commandsToRun)) {
+        showToast('存在运行中任务，暂不能撤销拓扑/内容变更', 'error');
+        return false;
+      }
+      const ok = await commitCanvasCommands(adapted.commandsToRun, {
+        label: `撤销：${entry.label}`,
+        recordHistory: false,
+      });
+      if (ok) {
+        const patchedRedo = [...next.redoStack.slice(0, -1), adapted.updatedEntry];
+        set({ undoStack: next.undoStack, redoStack: patchedRedo });
+      }
+      return ok;
+    },
+
+    redoCanvas: async () => {
+      const { undoStack, redoStack, connection, role, canvasId, activeRun } = get();
+      if (!redoStack.length || !canEditWorkspace() || !canvasId || isWorkspaceReadOnly(connection, role)) return false;
+      const { entry, next } = popCanvasRedo({ undoStack, redoStack });
+      if (!entry) return false;
+      const adapted = adaptHistoryEntryForDirection(entry, 'redo', ulid);
+      if (isRunInFlight(activeRun) && hasTopologyOrContentMutation(adapted.commandsToRun)) {
+        showToast('存在运行中任务，暂不能重做拓扑/内容变更', 'error');
+        return false;
+      }
+      const ok = await commitCanvasCommands(adapted.commandsToRun, {
+        label: `重做：${entry.label}`,
+        recordHistory: false,
+      });
+      if (ok) {
+        const patchedUndo = [...next.undoStack.slice(0, -1), adapted.updatedEntry];
+        set({ undoStack: patchedUndo, redoStack: next.redoStack });
+      }
+      return ok;
+    },
+
+    resolveCanvasConflict: async (strategy) => {
+      const conflict = get().canvasConflict;
+      if (!conflict) return;
+      if (strategy === 'reload') {
+        set({ canvasConflict: null, pendingMoves: {}, layoutDirty: false, deletePreview: null });
+        await get().refreshProduction({ force: true });
+        showToast('已加载服务端最新画布版本', 'info');
+        return;
+      }
+      // strategy === 'retry'：保留本地待提交命令，更新到最新 canvasRev 后重新提交
+      set({ canvasConflict: null, canvasRev: conflict.serverRev });
+      await commitCanvasCommands(conflict.pendingCommands, {
+        label: conflict.label,
+        ...(conflict.inverseCommands ? { inverseCommands: conflict.inverseCommands } : {}),
+        recordHistory: conflict.recordHistory,
+        isLayoutSave: conflict.isLayoutSave,
+      });
     },
 
     clearError: () => set({ errorBanner: null }),
     showToast,
   };
+
+  async function commitCanvasCommands(
+    commands: GraphCommand[],
+    options: {
+      label: string;
+      inverseCommands?: GraphCommand[];
+      recordHistory: boolean;
+      isLayoutSave?: boolean;
+    },
+  ): Promise<boolean> {
+    const { canvasId, canvasRev, connection, nodes, bindings, groups, engines, shots } = get();
+    if (!canvasId || !commands.length) return false;
+    set({ busy: true, busyLabel: options.label, errorBanner: null });
+    try {
+      let nextRev = canvasRev + 1;
+      let nextNodes: CanvasNode[];
+      let nextBindings: Binding[];
+      let nextGroups: CanvasGroup[];
+
+      if (connection === 'online') {
+        const res = await applyCanvasCommands(canvasId, {
+          expectedCanvasRev: canvasRev,
+          dryRun: false,
+          commands,
+        });
+        nextRev = res.canvasRev;
+        nextNodes = res.nodes ?? nodes;
+        nextBindings = res.bindings ?? bindings;
+        nextGroups = res.groups ?? groups;
+      } else {
+        const sim = simulateCanvasCommands({
+          canvasId,
+          nodes,
+          deletedAutonomousNodes: [...demoDeletedNodes.values()],
+          bindings,
+          groups,
+          engineMediaKindById: engineMediaMap(engines),
+          validShotIds: new Set(shots.map((s) => s.id)),
+        }, commands);
+        for (const delId of sim.deletedNodeIds) {
+          const orig = get().nodesById[delId];
+          if (orig) demoDeletedNodes.set(delId, orig);
+        }
+        for (const resId of sim.restoredNodeIds) {
+          demoDeletedNodes.delete(resId);
+        }
+        nextNodes = [...sim.nextNodes.values()].map((n) => {
+          const bump = sim.revBumpNodeIds.has(n.id) && !n.state.pinned;
+          const dirty = sim.contentDirtyNodeIds.has(n.id) || sim.affectedDownstreamNodeIds.includes(n.id);
+          if (!bump && !dirty) return n;
+          return {
+            ...n,
+            state: {
+              ...n.state,
+              ...(bump ? { rev: n.state.rev + 1 } : {}),
+              dirty: true,
+            },
+          };
+        });
+        nextBindings = sim.nextBindings;
+        nextGroups = [...sim.nextGroups.values()];
+      }
+
+      set((state) => {
+        const nextHistory = options.recordHistory && options.inverseCommands?.length
+          ? pushCanvasHistory(
+            { undoStack: state.undoStack, redoStack: state.redoStack },
+            { id: ulid(), label: options.label, forward: commands, inverse: options.inverseCommands },
+          )
+          : { undoStack: state.undoStack, redoStack: state.redoStack };
+        return {
+          canvasRev: nextRev,
+          nodes: nextNodes,
+          nodesById: indexNodes(nextNodes),
+          bindings: nextBindings,
+          groups: nextGroups,
+          groupsById: indexGroups(nextGroups),
+          shots: updateShotStatus(state.shots, nextNodes),
+          undoStack: nextHistory.undoStack,
+          redoStack: nextHistory.redoStack,
+          canvasConflict: null,
+          ...(options.isLayoutSave ? { pendingMoves: {}, layoutDirty: false } : {}),
+          ...clearedEstimate,
+          busy: false,
+          busyLabel: '',
+        };
+      });
+      showToast(options.label, 'success');
+      return true;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && error.code === 'canvas_rev_conflict') {
+        const serverRev = typeof error.details?.serverRev === 'number' ? error.details.serverRev : canvasRev + 1;
+        set({
+          busy: false,
+          busyLabel: '',
+          canvasConflict: {
+            serverRev,
+            pendingCommands: commands,
+            label: options.label,
+            ...(options.inverseCommands ? { inverseCommands: options.inverseCommands } : {}),
+            recordHistory: options.recordHistory,
+            isLayoutSave: Boolean(options.isLayoutSave),
+          },
+        });
+        showToast(`画布版本冲突（最新 v${serverRev}），已保留本地修改`, 'error');
+        return false;
+      }
+      set({ busy: false, busyLabel: '' });
+      showToast(errorText(error), 'error');
+      return false;
+    }
+  }
 });
 
 useStudioStore.subscribe(state => {

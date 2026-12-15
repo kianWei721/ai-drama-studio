@@ -1,4 +1,4 @@
-import type { Binding, NodeKind, NodeState, ShotSlotRole } from '@ai-drama-studio/contracts';
+import type { Binding, CanvasGroup, CanvasGroupColor, NodeKind, NodeState, ShotSlotRole } from '@ai-drama-studio/contracts';
 import type { CanvasNode } from '@ai-drama-studio/domain';
 
 export type BenchRendererKind = Extract<NodeKind, 'visual' | 'prose' | 'sound' | 'frame'>;
@@ -38,9 +38,11 @@ export interface CanvasBenchFixture {
   shotCount: number;
   edgeCount: number;
   mediaNodeCount: number;
+  groupCount: number;
   kindCounts: Record<BenchRendererKind, number>;
   nodes: BenchFlowItem[];
   edges: BenchEdgeItem[];
+  groups: CanvasGroup[];
   domainNodes: CanvasNode[];
   bindings: Binding[];
 }
@@ -98,9 +100,11 @@ export function generateCanvasBenchFixture(requestedCount = 300, seed = 'f07-bas
 
   const nodes: BenchFlowItem[] = [];
   const edges: BenchEdgeItem[] = [];
+  const groups: CanvasGroup[] = [];
   const domainNodes: CanvasNode[] = [];
   const bindings: Binding[] = [];
   const kindCounts: Record<BenchRendererKind, number> = { visual: 0, prose: 0, sound: 0, frame: 0 };
+  const groupColors: readonly CanvasGroupColor[] = ['slate', 'sage', 'amber', 'rose', 'indigo'];
   let mediaNodeCount = 0;
 
   for (let shotIndex = 0; shotIndex < shotCount && nodes.length < clamped; shotIndex += 1) {
@@ -199,6 +203,31 @@ export function generateCanvasBenchFixture(requestedCount = 300, seed = 'f07-bas
     });
   }
 
+  // 按每行（最多 columns 个镜头）切分确定性视觉分组，覆盖 F28 含分组 2,500 节点压测场景
+  const shotsPerGroup = 5;
+  const totalRows = Math.ceil(shotCount / columns);
+  let groupSeq = 0;
+  for (let r = 0; r < totalRows; r += 1) {
+    for (let startCol = 0; startCol < columns; startCol += shotsPerGroup) {
+      const firstShot = r * columns + startCol;
+      if (firstShot >= shotCount) break;
+      const endCol = Math.min(columns - 1, startCol + shotsPerGroup - 1);
+      const lastShot = Math.min(shotCount - 1, r * columns + endCol);
+      const spanCols = lastShot - firstShot + 1;
+      groups.push({
+        id: `bench-group-${String(groupSeq + 1).padStart(4, '0')}`,
+        canvasId: 'bench-canvas',
+        title: `场次组 #${groupSeq + 1}（镜 ${firstShot + 1}-${lastShot + 1}）`,
+        color: groupColors[groupSeq % groupColors.length]!,
+        posX: startCol * blockW - 24,
+        posY: r * blockH - 36,
+        width: spanCols * blockW - 32,
+        height: blockH - 16,
+      });
+      groupSeq += 1;
+    }
+  }
+
   return {
     seed,
     requestedNodeCount: clamped,
@@ -206,9 +235,11 @@ export function generateCanvasBenchFixture(requestedCount = 300, seed = 'f07-bas
     shotCount,
     edgeCount: edges.length,
     mediaNodeCount,
+    groupCount: groups.length,
     kindCounts,
     nodes,
     edges,
+    groups,
     domainNodes,
     bindings,
   };
