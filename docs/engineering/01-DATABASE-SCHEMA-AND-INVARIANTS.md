@@ -3,10 +3,10 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ENG-01` |
-| 文档版本 | v1.2 · 严格对齐 `packages/db`（M1+M2+M3 23 张表基线） |
-| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[0002_m3_auth_and_cast.sql](../../packages/db/migrations/0002_m3_auth_and_cast.sql)、[revert-m3-auth-and-cast.sql](../../packages/db/sql/revert-m3-auth-and-cast.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
+| 文档版本 | v1.3 · 严格对齐 `packages/db`（M1+M2+M3+阶段② 选题分析 27 张表基线） |
+| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[0002_m3_auth_and_cast.sql](../../packages/db/migrations/0002_m3_auth_and_cast.sql)、[0003_stage2_intake_analysis.sql](../../packages/db/migrations/0003_stage2_intake_analysis.sql)、[revert-m3-auth-and-cast.sql](../../packages/db/sql/revert-m3-auth-and-cast.sql)、[revert-stage2-intake-analysis.sql](../../packages/db/sql/revert-stage2-intake-analysis.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
 | 数据库版本 | PostgreSQL 16 / 17 + Drizzle ORM `0.45.x` + `drizzle-kit 0.31.x` |
-| 最后更新 | 2026-12-12 |
+| 最后更新 | 2026-12-14 |
 
 ---
 
@@ -132,7 +132,7 @@ erDiagram
 
 由于 `shot` ↔ `node` ↔ `artifact` 存在跨表引用闭环，初始迁移 `0000_m1_initial.sql` 建表后，必须立即执行 `packages/db/sql/apply-invariants.sql` 施加两项核心不变量：
 
-1. **延迟施加 `shot_primary_artifact_fk`**：幂等检查后为 `shot(tenant_id, region, primary_artifact_id)` 绑定指向 `artifact(tenant_id, region, id)` 的复合外键，保证镜头主产物指针绝不悬空或跨租户越权。
+1. **延迟施加 `shot_primary_artifact_fk` 与 `script_candidate_active_analysis_fk`**：幂等检查后分别为 `shot(tenant_id, region, primary_artifact_id)` → `artifact(tenant_id, region, id)` 及 `script_candidate(tenant_id, region, active_analysis_id)` → `script_analysis(tenant_id, region, id)` 绑定复合外键，保证指针绝不悬空或跨租户越权。
 2. **只追加账本触发器 `ledger_append_only`**：
    - 触发函数 `reject_ledger_mutation()` 抛出 PostgreSQL 异常 `ERRCODE = '55000'`（`流水只允许追加`）；
    - 挂载为 `BEFORE UPDATE OR DELETE OR TRUNCATE ON ledger FOR EACH STATEMENT`，哪怕应用层出现 Bug 也无法篡改或抹除任何财务流水。
@@ -152,9 +152,22 @@ erDiagram
 
 ---
 
-## 6. M2~M4 规划扩展表与保留策略
+## 6. 阶段 ② 选题分析表（4 表，已合入 27 表基线）与 M4 规划扩展表
 
-随 Phase 1 后续里程碑推进，在保持现有 23 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
+### 6.1 阶段 ② 选题分析与人工立项 4 表（`0003_stage2_intake_analysis.sql`）
+
+| 表名 | 核心主键与复合约束 | 核心不变量 |
+|---|---|---|
+| `script_candidate` | PK `id`；UQ `(tenant_id, region, id)`；FK `tenant`；延迟循环 FK `script_candidate_active_analysis_fk` → `script_analysis` | `rev BETWEEN 1 AND 9007199254740991`；`status ∈ draft\|analyzed\|promoted\|archived`；仅校验成功分析可推进 `active_analysis_id` |
+| `script_revision` | PK `id`；UQ `(tenant_id, region, candidate_id, rev)`；PARTIAL UQ `(tenant_id, region, promoted_production_id) WHERE promoted_production_id IS NOT NULL` | `content_digest` 64 位 SHA-256 hex；`target_duration_ms > 0`；同 `(candidate_id, rev)` 重复立项幂等防重 |
+| `script_analysis` | PK `id`；FK `(tenant_id, region, candidate_id, source_rev)` → `script_revision`；IDX `(tenant_id, region, candidate_id, source_rev, created_at)` | 不可变运行留痕；`cost_micros` BIGINT 禁止出公开 DTO（G10）；`latency_ms >= 0`；`dirty` 由 `source_rev !== candidate.rev` 实时推导 |
+| `script_review_decision` | PK `id`；FK `script_candidate` / `script_analysis`；PARTIAL UQ `(tenant_id, region, candidate_id, target_kind, target_key) WHERE deleted_at IS NULL` | 人工 `accept`/`edit`/`reject` 与实体修正叠加保存；重跑分析永不覆盖已有人工决策 |
+
+回滚脚本见 [revert-stage2-intake-analysis.sql](../../packages/db/sql/revert-stage2-intake-analysis.sql)。
+
+### 6.2 M4 规划扩展表与保留策略
+
+随 Phase 1 后续里程碑推进，在保持现有 27 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
 
 | 规划表 | 引入里程碑 | 核心职责 | 保留与分区策略 |
 |---|---|---|---|

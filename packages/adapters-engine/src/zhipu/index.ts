@@ -1,6 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import { shotBudgetSchema, shotSchema } from '@ai-drama-studio/contracts';
-import type { GenerationRequest, VendorAdapter } from '../index.ts';
+import type { GenerationRequest, TextAnalysisRequest, TextAnalysisResult, VendorAdapter } from '../index.ts';
 import {
   cnCapability, firstResult, getReferences, jsonRecord, storeOutput, validateRequest, vendorHttp, VendorHttpError,
 } from '../http.ts';
@@ -30,6 +30,48 @@ export function createZhipuAdapters(options: ZhipuOptions) {
   const imageCapability = cnCapability('cn.zhipu.cogview-3-flash');
   const videoCapability = cnCapability('cn.zhipu.cogvideox-flash');
 
+  function parseTokenCount(value: unknown): number | null {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+  }
+
+  async function chatJson(systemPrompt: string, userPrompt: string): Promise<TextAnalysisResult> {
+    const started = Date.now();
+    let response: unknown;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        response = await http.json('chat/completions', {
+          model: 'glm-5.3-flash',
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          response_format: { type: 'json_object' },
+          stream: false,
+        });
+        break;
+      } catch (error) {
+        if (attempt === 0 && error instanceof VendorHttpError && error.retryable) {
+          await wait(300);
+          continue;
+        }
+        throw error;
+      }
+    }
+    const content = jsonRecord(firstResult(response, 'choices')?.message)?.content;
+    if (typeof content !== 'string') throw new Error('智谱文本模型未返回 JSON 文本');
+    const usageRecord = jsonRecord(jsonRecord(response)?.usage);
+    return {
+      rawText: content,
+      engineId: textCapability.engineId,
+      latencyMs: Math.max(0, Date.now() - started),
+      usage: {
+        promptTokens: parseTokenCount(usageRecord?.prompt_tokens),
+        completionTokens: parseTokenCount(usageRecord?.completion_tokens),
+        totalTokens: parseTokenCount(usageRecord?.total_tokens),
+      },
+    };
+  }
+
   async function splitStory(request: GenerationRequest) {
     const { prompt } = validateRequest(request, textCapability);
     if (!prompt) throw new Error('拆镜需要故事文本');
@@ -37,29 +79,16 @@ export function createZhipuAdapters(options: ZhipuOptions) {
     const budgetPrompt = budget
       ? `镜数须在 ${budget.minShots} 至 ${budget.maxShots} 之间。总时长目标为 ${budget.targetDurationMs / 1000} 秒，单镜 ${budget.minShotDurationMs / 1000} 至 ${budget.maxShotDurationMs / 1000} 秒，建议 ${budget.recommendedShotDurationMs / 1000} 秒。`
       : '生成 1 至 12 个镜头。';
-    const response = await http.json('chat/completions', {
-      model: 'glm-5.3-flash',
-      messages: [
-        {
-          role: 'system',
-          content: [
-            '将用户故事拆分成适合拍摄的镜头，按叙事顺序返回仅含 shots 数组的 JSON 对象。',
-            '每个镜头包含 title（镜头标题）、script（动作与叙事）、storyboard（画面和镜头运动）、dialogue（对白，无对白填空串）。',
-            `shotSize 从 ${shotDraftSchema.shape.shotSize.options.join('、')} 中选择。`,
-            `shotAngle 从 ${shotDraftSchema.shape.shotAngle.options.join('、')} 中选择。`,
-            'durationSeconds 为正整数秒数。', budgetPrompt,
-          ].join('\n'),
-        },
-        { role: 'user', content: prompt },
-      ],
-      response_format: { type: 'json_object' },
-      stream: false,
-    });
-    const content = jsonRecord(firstResult(response, 'choices')?.message)?.content;
-    if (typeof content !== 'string') throw new Error('智谱拆镜未返回 JSON 文本');
+    const chat = await chatJson([
+      '将用户故事拆分成适合拍摄的镜头，按叙事顺序返回仅含 shots 数组的 JSON 对象。',
+      '每个镜头包含 title（镜头标题）、script（动作与叙事）、storyboard（画面和镜头运动）、dialogue（对白，无对白填空串）。',
+      `shotSize 从 ${shotDraftSchema.shape.shotSize.options.join('、')} 中选择。`,
+      `shotAngle 从 ${shotDraftSchema.shape.shotAngle.options.join('、')} 中选择。`,
+      'durationSeconds 为正整数秒数。', budgetPrompt,
+    ].join('\n'), prompt);
     let decoded: unknown;
     try {
-      decoded = JSON.parse(content);
+      decoded = JSON.parse(chat.rawText);
     } catch {
       throw new Error('智谱拆镜返回了无效 JSON');
     }
@@ -77,6 +106,12 @@ export function createZhipuAdapters(options: ZhipuOptions) {
     async generate(request) {
       const result = await splitStory(request);
       return storeOutput(options.outputStore, Buffer.from(JSON.stringify(result)), 'text');
+    },
+    async analyzeText(request: TextAnalysisRequest) {
+      if (!textCapability.regions.includes(request.scope.region) || request.engineRef.engineId !== textCapability.engineId) {
+        throw new Error('文本分析请求与引擎路由不匹配');
+      }
+      return chatJson(request.systemPrompt, request.userPrompt);
     },
   };
 

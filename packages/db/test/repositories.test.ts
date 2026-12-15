@@ -5,7 +5,7 @@ import { Redis } from 'ioredis';
 import { and, eq } from 'drizzle-orm';
 import {
   AssetRepository, AuthRepository, bootstrapSchema, createDb, createDbPool, createRedisRunTokenStore, ExecutionRepository,
-  LedgerRepository, LOCAL_TENANT_ID, PlanRepository, StageRepository, summarizeRunStatus,
+  IntakeRepository, LedgerRepository, LOCAL_TENANT_ID, PlanRepository, StageRepository, summarizeRunStatus,
   blob, ledger, nodeTask, run,
 } from '../src/index.ts';
 import type { Db, RepositoryScope, RunSubmission, RunTokenStore } from '../src/index.ts';
@@ -87,11 +87,12 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     return { plan, stage, execution, billing, production, episode, shot, canvas, request };
   }
 
-  test('并发引导得到二十三张业务表，并启用指针外键、追加流水触发器与 M2/M3 仓储', async () => {
+  test('并发引导得到二十七张业务表，并启用指针外键、追加流水触发器与 M2/M3/阶段二仓储', async () => {
     const result = await pool.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public' order by tablename");
     assert.deepEqual(result.rows.map(({ tablename }) => tablename), [
       'app_user', 'artifact', 'blob', 'canvas', 'character', 'character_variant', 'episode', 'ledger', 'look',
       'membership', 'node', 'node_binding', 'node_state', 'node_task', 'place', 'production', 'prop', 'run',
+      'script_analysis', 'script_candidate', 'script_review_decision', 'script_revision',
       'shot', 'shot_cast', 'shot_cast_item', 'tenant', 'user_session',
     ]);
     assert.equal(Math.floor(Number((await pool.query('show server_version_num')).rows[0].server_version_num) / 10_000), 16);
@@ -379,5 +380,196 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
       }],
     });
     assert.equal(recovered.tasks.length, 1);
+  });
+
+  test('阶段二 4 表仓储：跨租户隔离、循环外键、幂等升 rev、失败不覆盖与公开裁剪 costMicros', async () => {
+    const intake = new IntakeRepository(db, scope);
+    const otherIntake = new IntakeRepository(db, other);
+
+    const { candidate, revision: rev1 } = await intake.createCandidate({
+      title: '暴雨夜渡口急件',
+      content: '第一行内容\r\n第二行内容，供精确偏移验证。',
+      targetDurationMs: 60_000,
+      aspectRatio: '16:9',
+    });
+    assert.equal(candidate.rev, 1);
+    assert.equal(rev1.content, '第一行内容\n第二行内容，供精确偏移验证。');
+    assert.equal(await otherIntake.getCandidate(candidate.id), undefined);
+
+    // 相同内容与参数不升版（幂等）
+    const unchanged = await intake.addRevision(candidate.id, {
+      content: '第一行内容\n第二行内容，供精确偏移验证。',
+      targetDurationMs: 60_000,
+      aspectRatio: '16:9',
+    });
+    assert.equal(unchanged.created, false);
+    assert.equal(unchanged.candidate.rev, 1);
+
+    // 延迟循环外键 script_candidate_active_analysis_fk 拦截伪造分析 ID
+    await assert.rejects(
+      pool.query('update script_candidate set active_analysis_id = $1 where id = $2', ['nonexistent', candidate.id]),
+      { code: '23503', constraint: 'script_candidate_active_analysis_fk' },
+    );
+
+    const validResult = {
+      structure: [{
+        key: 'opening' as const,
+        summary: '测试开篇',
+        evidenceStatus: 'supported' as const,
+        missingReason: null,
+        citations: [{ sourceRev: 1, quote: '第一行内容', startOffset: 0, endOffset: 5, ambiguous: false }],
+        downgradedFrom: null,
+        invalidCitationDetected: false,
+      }],
+      characters: [],
+      places: [],
+      rubric: [{
+        dimension: 'opening_conflict' as const,
+        rating: 'clear' as const,
+        rationale: '明确',
+        constraints: [],
+        uncertainties: [],
+        citations: [{ sourceRev: 1, quote: '第二行内容', startOffset: 6, endOffset: 11, ambiguous: false }],
+        downgradedFrom: null,
+        invalidCitationDetected: false,
+      }],
+    };
+
+    const okRec = await intake.recordAnalysis({
+      candidateId: candidate.id,
+      sourceRev: 1,
+      status: 'succeeded',
+      engineId: 'cn.zhipu.glm-5-3-flash',
+      templateVersion: 'intake_analysis.v1',
+      latencyMs: 210,
+      promptTokens: 120,
+      completionTokens: 80,
+      totalTokens: 200,
+      currency: 'CNY',
+      points: 0,
+      costMicros: 50_000n,
+      validationSummary: {
+        schemaValid: true, totalCitations: 2, validCitations: 2, rejectedCitations: 0, downgradedClaims: 0, rejectedDetails: [],
+      },
+      result: validResult,
+      errorSummary: null,
+    });
+    assert.equal(okRec.candidate.activeAnalysisId, okRec.analysis.id);
+    assert.equal(okRec.candidate.status, 'analyzed');
+    assert.equal('costMicros' in okRec.analysis, false);
+
+    // 后续失败分析必须落盘留痕，且绝不覆盖 activeAnalysisId
+    const failedRec = await intake.recordAnalysis({
+      candidateId: candidate.id,
+      sourceRev: 1,
+      status: 'rejected_schema',
+      engineId: 'cn.zhipu.glm-5-3-flash',
+      templateVersion: 'intake_analysis.v1',
+      latencyMs: 90,
+      promptTokens: null,
+      completionTokens: null,
+      totalTokens: null,
+      currency: 'CNY',
+      points: 0,
+      costMicros: 10_000n,
+      validationSummary: {
+        schemaValid: false, totalCitations: 0, validCitations: 0, rejectedCitations: 0, downgradedClaims: 0, rejectedDetails: [],
+      },
+      result: null,
+      errorSummary: '结构校验失败',
+    });
+    assert.equal(failedRec.candidate.activeAnalysisId, okRec.analysis.id);
+    const analyses = await intake.listPublicAnalyses(candidate.id);
+    assert.equal(analyses.length, 2);
+    assert.doesNotMatch(JSON.stringify(analyses), /costMicros|cost_micros/);
+    assert.equal((await otherIntake.listPublicAnalyses(candidate.id)).length, 0);
+
+    // 人工复核提交与更新同一目标项（软删旧决策、活跃表保持唯一）
+    await intake.submitDecision({
+      candidateId: candidate.id,
+      targetKind: 'structure_item',
+      targetKey: 'opening',
+      decision: 'accept',
+      sourceAnalysisId: okRec.analysis.id,
+      sourceRev: 1,
+      originalSnapshot: { summary: '测试开篇' },
+      overridePayload: null,
+      reason: '初审通过',
+      decidedBy: null,
+    });
+    const editedDec = await intake.submitDecision({
+      candidateId: candidate.id,
+      targetKind: 'structure_item',
+      targetKey: 'opening',
+      decision: 'edit',
+      sourceAnalysisId: okRec.analysis.id,
+      sourceRev: 1,
+      originalSnapshot: { summary: '测试开篇' },
+      overridePayload: { summary: '人工精修开篇' },
+      reason: '补充节奏说明',
+      decidedBy: null,
+    });
+    const activeDecs = await intake.listActiveDecisions(candidate.id);
+    assert.equal(activeDecs.length, 1);
+    assert.equal(activeDecs[0]?.id, editedDec.id);
+
+    // 文本修改后升 rev=2，且对 rev=2 成功后重跑 rev=1 不得把 activeAnalysisId 回退为旧版本
+    const bumped = await intake.addRevision(candidate.id, { content: '全新第二版剧本内容，用于触发 dirty 标记。' });
+    assert.equal(bumped.created, true);
+    assert.equal(bumped.candidate.rev, 2);
+    const rev2Ok = await intake.recordAnalysis({
+      candidateId: candidate.id,
+      sourceRev: 2,
+      status: 'succeeded',
+      engineId: 'cn.zhipu.glm-5-3-flash',
+      templateVersion: 'intake_analysis.v1',
+      latencyMs: 180,
+      promptTokens: null,
+      completionTokens: null,
+      totalTokens: null,
+      currency: 'CNY',
+      points: 0,
+      costMicros: 0n,
+      validationSummary: {
+        schemaValid: true, totalCitations: 1, validCitations: 1, rejectedCitations: 0, downgradedClaims: 0, rejectedDetails: [],
+      },
+      result: { ...validResult, structure: [{ ...validResult.structure[0]!, citations: [{ sourceRev: 2, quote: '全新第二版', startOffset: 0, endOffset: 5, ambiguous: false }] }] },
+      errorSummary: null,
+    });
+    assert.equal(rev2Ok.candidate.activeAnalysisId, rev2Ok.analysis.id);
+    const olderRevRec = await intake.recordAnalysis({
+      candidateId: candidate.id,
+      sourceRev: 1,
+      status: 'succeeded',
+      engineId: 'cn.zhipu.glm-5-3-flash',
+      templateVersion: 'intake_analysis.v1',
+      latencyMs: 120,
+      promptTokens: null,
+      completionTokens: null,
+      totalTokens: null,
+      currency: 'CNY',
+      points: 0,
+      costMicros: 0n,
+      validationSummary: {
+        schemaValid: true, totalCitations: 1, validCitations: 1, rejectedCitations: 0, downgradedClaims: 0, rejectedDetails: [],
+      },
+      result: validResult,
+      errorSummary: null,
+    });
+    assert.equal(olderRevRec.candidate.activeAnalysisId, rev2Ok.analysis.id);
+    const prod = await new PlanRepository(db, scope).createProduction('立项作品');
+    const promoted = await intake.markRevisionPromoted(candidate.id, 2, prod.id, {
+      sourceRev: 2,
+      sourceAnalysisId: okRec.analysis.id,
+      targetDurationSeconds: 60,
+      rawShotCount: 15,
+      rawDurationsSeconds: Array.from({ length: 15 }, () => 4),
+      normalizedDurationsSeconds: Array.from({ length: 15 }, () => 4),
+      importedCharacterCount: 0,
+      importedPlaceCount: 0,
+      promotedAt: new Date().toISOString(),
+    });
+    assert.equal(promoted.promotedProductionId, prod.id);
+    assert.equal((await intake.getCandidate(candidate.id))?.status, 'promoted');
   });
 });

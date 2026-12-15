@@ -236,7 +236,7 @@ type StudioState = {
   runtimeMode: 'local' | 'production' | null;
   role: MembershipRole | null;
   episodeAspectRatio: AspectRatio | null;
-  view: 'story' | 'canvas';
+  view: 'intake' | 'story' | 'canvas';
   preview: 'animatic' | 'render';
   productionId: string | null;
   episodeId: string | null;
@@ -267,7 +267,7 @@ type StudioState = {
   busyLabel: string;
   bootstrap(): Promise<void>;
   reconnect(): Promise<void>;
-  setView(view: 'story' | 'canvas'): void;
+  setView(view: 'intake' | 'story' | 'canvas'): void;
   setPreview(preview: 'animatic' | 'render'): void;
   selectShot(shotId: string): void;
   openCanvas(shotId: string): void;

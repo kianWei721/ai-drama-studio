@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import {
   CN_LAUNCH_CAPABILITIES, MockVendorAdapter, createSeedream55Adapter, createZhipuAdapters,
 } from '@ai-drama-studio/adapters-engine';
-import type { GenerationRequest, VendorAdapter } from '@ai-drama-studio/adapters-engine';
+import type { GenerationRequest, TextAnalysisRequest, TextAnalysisResult, VendorAdapter } from '@ai-drama-studio/adapters-engine';
 import { LocalFsBlobStore, createCnPorts, createGlobalPorts } from '@ai-drama-studio/adapters-region';
 import { readRuntimeProfile } from '@ai-drama-studio/contracts';
 import type { ExecutionScope, Shot, ShotBudget } from '@ai-drama-studio/contracts';
@@ -66,6 +66,226 @@ export async function mockMedia(mediaKind: 'image' | 'video', aspectRatio?: stri
   return stdout;
 }
 
+export function mockAnalyzeScript(request: TextAnalysisRequest): TextAnalysisResult {
+  const started = Date.now();
+  const startTag = '<SCRIPT_SOURCE>';
+  const endTag = '</SCRIPT_SOURCE>';
+  const startIdx = request.userPrompt.indexOf(startTag);
+  const endIdx = request.userPrompt.lastIndexOf(endTag);
+  const extracted = startIdx !== -1 && endIdx > startIdx
+    ? request.userPrompt.slice(startIdx + startTag.length, endIdx).replace(/^\r?\n|\r?\n$/gu, '')
+    : request.userPrompt;
+  const rawSource = extracted.replace(/\r\n?/gu, '\n');
+  const sentences = (rawSource.match(/[^。！？!?\n]+[。！？!?]?/gu) ?? [])
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+
+  const firstSentence = sentences[0] ?? '';
+  const goalSentence = sentences.find((s) => /要求|必须|寻找|想要|打算|决定|追查|救出|交给|赶到|守住|逃离|证明/u.test(s));
+  const conflictSentence = sentences.find((s) => /拦|阻|威胁|否则|冲突|拒绝|追捕|封锁|对峙|争执|背叛|危机|倒计时/u.test(s));
+  const turningSentence = sentences.find((s) => /却|竟|突然|原来|反转|真相|意外|直到|猛然|终于发现/u.test(s));
+  const challengeSentence = sentences.find((s) => /暴雨|大雨|雨夜|夜景|列车|追逐|爆炸|高空|航拍|钟楼|群像|人群|特效|水下|火场|齿轮/u.test(s));
+
+  const structure = [
+    firstSentence
+      ? {
+        key: 'opening',
+        summary: `开篇场景与初始事件：${firstSentence.slice(0, 60)}`,
+        evidenceStatus: 'supported',
+        citations: [{ quote: firstSentence }],
+      }
+      : {
+        key: 'opening',
+        summary: '',
+        evidenceStatus: 'missing_evidence',
+        missingReason: '原文缺少可定位的开篇事件描述',
+        citations: [],
+      },
+    goalSentence
+      ? {
+        key: 'goal',
+        summary: `核心目标线索：${goalSentence.slice(0, 60)}`,
+        evidenceStatus: 'supported',
+        citations: [{ quote: goalSentence }],
+      }
+      : {
+        key: 'goal',
+        summary: '',
+        evidenceStatus: 'missing_evidence',
+        missingReason: '原文未明确给出主角行动目标',
+        citations: [],
+      },
+    conflictSentence
+      ? {
+        key: 'conflict',
+        summary: `核心阻力与冲突：${conflictSentence.slice(0, 60)}`,
+        evidenceStatus: 'supported',
+        citations: [{ quote: conflictSentence }],
+      }
+      : {
+        key: 'conflict',
+        summary: '',
+        evidenceStatus: 'missing_evidence',
+        missingReason: '原文未出现明确的对抗或阻碍冲突',
+        citations: [],
+      },
+    turningSentence
+      ? {
+        key: 'turning_point',
+        summary: `叙事转折节点：${turningSentence.slice(0, 60)}`,
+        evidenceStatus: 'supported',
+        citations: [{ quote: turningSentence }],
+      }
+      : {
+        key: 'turning_point',
+        summary: '',
+        evidenceStatus: 'uncertain',
+        missingReason: '原文转折线索不显著，需人工复核确认',
+        citations: [],
+      },
+    challengeSentence
+      ? {
+        key: 'production_challenges',
+        summary: `视觉与制作难点：${challengeSentence.slice(0, 60)}`,
+        evidenceStatus: 'supported',
+        citations: [{ quote: challengeSentence }],
+      }
+      : {
+        key: 'production_challenges',
+        summary: '常规室内外镜头为主，未检出显著高难度视效关键词',
+        evidenceStatus: 'uncertain',
+        missingReason: '未在原文检出明确复杂视效描述',
+        citations: [],
+      },
+  ];
+
+  // 提取人物（匹配显式「人物：」声明或称谓+姓名模式）
+  const charMap = new Map<string, { name: string; aliases: string[]; description: string; quote: string }>();
+  const addChar = (name: string, desc: string, quote: string, alias?: string) => {
+    const clean = name.trim();
+    if (clean.length < 2 || clean.length > 10) return;
+    const existing = charMap.get(clean);
+    if (existing) {
+      if (alias && alias !== clean && !existing.aliases.includes(alias)) existing.aliases.push(alias);
+      return;
+    }
+    charMap.set(clean, {
+      name: clean,
+      aliases: alias && alias !== clean ? [alias] : [],
+      description: desc,
+      quote,
+    });
+  };
+  for (const m of rawSource.matchAll(/(?:人物|角色)[：:]\s*([^\n。；;]+)/gu)) {
+    for (const part of m[1]!.split(/[、,，/]/u)) {
+      const cleaned = part.trim().replace(/[（(][^）)]*[）)]/gu, '');
+      if (cleaned) addChar(cleaned, '剧本声明角色', m[0]);
+    }
+  }
+  const rolePatterns: readonly RegExp[] = [
+    /(?:值夜邮差|邮差|巡警|侦探|律师|医生|船工|记者|保安|摄影师|店长|经理|学生|女孩|少年|老船长|审计员|研究员|外卖员|修灯匠|管事)([\u4e00-\u9fa5]{2})(?![\u4e00-\u9fa5]?(?:的|了|着))/gu,
+    /([\u4e00-\u9fa5]{2,3})[：:][“"「]/gu,
+  ];
+  const stopCharNames = /^(?:自己|大家|他们|我们|众人|所有人|这个|那个|指出|带保|立刻|决定|要求|拒绝|坚持|发现)$/u;
+  for (const sentence of sentences) {
+    for (const pattern of rolePatterns) {
+      for (const m of sentence.matchAll(pattern)) {
+        const name = m[1]?.trim();
+        if (name && !stopCharNames.test(name) && !/[在拦说看走站笑问喊拿推递追带指把将背冲捡翻从向往的]/u.test(name)) {
+          addChar(name, `出场于：${sentence.slice(0, 40)}`, sentence);
+        }
+      }
+    }
+    for (const m of sentence.matchAll(/(老[\u4e00-\u9fa5]|阿[\u4e00-\u9fa5]|小[\u4e00-\u9fa5])(?=[拦说看走站笑问喊拿推递追拒绝])/gu)) {
+      const name = m[1]?.trim();
+      if (name) addChar(name, `出场于：${sentence.slice(0, 40)}`, sentence);
+    }
+  }
+
+  // 提取场景（按长词优先匹配标准地点名词，避免贪婪吞入前序动词或人名）
+  const placeMap = new Map<string, { name: string; description: string; quote: string }>();
+  const addPlace = (name: string, desc: string, quote: string) => {
+    const clean = name.trim();
+    if (clean.length < 2 || clean.length > 16 || placeMap.has(clean)) return;
+    placeMap.set(clean, { name: clean, description: desc, quote });
+  };
+  for (const m of rawSource.matchAll(/(?:场景|地点)[：:]\s*([^\n。；;]+)/gu)) {
+    for (const part of m[1]!.split(/[、,，/]/u)) {
+      const cleaned = part.trim();
+      if (cleaned) addPlace(cleaned, '剧本声明场景', m[0]);
+    }
+  }
+  const placeRegex = /(旧站台|旧船厂|地铁站|咖啡馆|档案馆|实验室|站台|渡口|钟楼|船厂|天台|雨巷|车站|诊所|仓库|街口|客厅|走廊|码头|废墟|书店|阁楼|医院|教室)/gu;
+  for (const sentence of sentences) {
+    for (const m of sentence.matchAll(placeRegex)) {
+      const cleaned = m[1]?.trim();
+      if (cleaned && cleaned.length >= 2) addPlace(cleaned, `场景线索：${sentence.slice(0, 40)}`, sentence);
+    }
+  }
+
+  const rubric = [
+    {
+      dimension: 'opening_conflict',
+      rating: firstSentence && conflictSentence ? 'clear' : firstSentence ? 'uncertain' : 'missing_evidence',
+      rationale: conflictSentence
+        ? '开篇与冲突线索均可在原文直接定位'
+        : '开篇存在场景描述但缺少强对抗冲突证据',
+      constraints: firstSentence ? ['前 5 秒建立核心悬念画面'] : [],
+      uncertainties: conflictSentence ? [] : ['缺少明确开篇冲突，建议人工补强钩子'],
+      citations: [firstSentence, conflictSentence]
+        .filter((s): s is string => Boolean(s))
+        .filter((s, i, arr) => arr.indexOf(s) === i)
+        .map((quote) => ({ quote })),
+    },
+    {
+      dimension: 'character_goal',
+      rating: goalSentence ? 'clear' : 'missing_evidence',
+      rationale: goalSentence ? '主角任务目标与时限在原文中清晰可见' : '原文未明确交代主角行动目标',
+      constraints: goalSentence ? ['保持主角外貌与动机连贯'] : [],
+      uncertainties: goalSentence ? [] : ['主角动机待补充确认'],
+      citations: goalSentence ? [{ quote: goalSentence }] : [],
+    },
+    {
+      dimension: 'complex_shots',
+      rating: challengeSentence ? 'clear' : 'uncertain',
+      rationale: challengeSentence
+        ? '原文含雨夜/高空/列车/群像等高复杂度镜头要素，需控制运镜与一致性'
+        : '未检出明显高难特效描述，需按实际分镜评估',
+      constraints: challengeSentence ? ['优先以首帧定妆+静态运镜预演，复杂动作再局部精渲'] : ['按常规中近景控制成本'],
+      uncertainties: challengeSentence ? [] : ['实拍镜头运动幅度尚未在分镜中确定'],
+      citations: challengeSentence ? [{ quote: challengeSentence }] : [],
+    },
+    {
+      dimension: 'budget_risk',
+      rating: challengeSentence ? 'clear' : 'uncertain',
+      rationale: challengeSentence
+        ? '复杂夜景/多场景或动态大场面存在返工与算力超支风险'
+        : '常规制作体量，但需结合最终角色数与参考图档位复核报价',
+      constraints: ['60 秒短片建议控制在 12–18 镜并启用按镜锁版'],
+      uncertainties: ['最终精渲比例取决于 Animatic 预演审片结论'],
+      citations: challengeSentence ? [{ quote: challengeSentence }] : [],
+    },
+  ];
+
+  const payload = {
+    structure,
+    characters: [...charMap.values()].slice(0, 12).map(({ name, aliases, description, quote }) => ({
+      name, aliases, description, citations: quote ? [{ quote }] : [],
+    })),
+    places: [...placeMap.values()].slice(0, 12).map(({ name, description, quote }) => ({
+      name, description, citations: quote ? [{ quote }] : [],
+    })),
+    rubric,
+  };
+
+  return {
+    rawText: JSON.stringify(payload),
+    engineId: request.engineRef.engineId,
+    latencyMs: Math.max(1, Date.now() - started),
+    usage: { promptTokens: null, completionTokens: null, totalTokens: null },
+  };
+}
+
 export function createStudioConfig(env: NodeJS.ProcessEnv = process.env) {
   const profile = readRuntimeProfile(env);
   const rawBlobRoot = env.BLOB_STORE_DIR?.trim() || env.BLOB_ROOT?.trim();
@@ -97,12 +317,17 @@ export function createStudioConfig(env: NodeJS.ProcessEnv = process.env) {
     }
     if (mock) {
       for (const capability of CN_LAUNCH_CAPABILITIES) {
-        adapters.push(new MockVendorAdapter(capability, outputStore, (request: GenerationRequest) => {
-          if (capability.mediaKind === 'text') {
-            return Buffer.from(JSON.stringify({ shots: mockShots(request.params.prompt ?? '', request.shotBudget) }));
-          }
-          return mockMedia(capability.mediaKind, request.params.aspectRatio);
-        }));
+        adapters.push(new MockVendorAdapter(
+          capability,
+          outputStore,
+          (request: GenerationRequest) => {
+            if (capability.mediaKind === 'text') {
+              return Buffer.from(JSON.stringify({ shots: mockShots(request.params.prompt ?? '', request.shotBudget) }));
+            }
+            return mockMedia(capability.mediaKind, request.params.aspectRatio);
+          },
+          capability.mediaKind === 'text' ? mockAnalyzeScript : undefined,
+        ));
       }
     }
   }

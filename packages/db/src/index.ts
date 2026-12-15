@@ -11,4 +11,8 @@ export type { RunSubmission, RunTokenStore } from './execution-repository.ts';
 export { createRedisRunTokenStore } from './redis-run-tokens.ts';
 export { LedgerRepository } from './ledger-repository.ts';
 export type { RecordLedgerInput } from './ledger-repository.ts';
+export { IntakeRepository, hashScriptContent, normalizeScriptContent } from './intake-repository.ts';
+export type {
+  AddRevisionInput, CreateCandidateInput, RecordAnalysisInput, SubmitDecisionInput,
+} from './intake-repository.ts';
 export type { RepositoryScope } from './repository-scope.ts';

@@ -11,6 +11,14 @@ BEGIN
       FOREIGN KEY (tenant_id, region, primary_artifact_id)
       REFERENCES artifact (tenant_id, region, id);
   END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'script_candidate'::regclass AND conname = 'script_candidate_active_analysis_fk'
+  ) THEN
+    ALTER TABLE script_candidate ADD CONSTRAINT script_candidate_active_analysis_fk
+      FOREIGN KEY (tenant_id, region, active_analysis_id)
+      REFERENCES script_analysis (tenant_id, region, id);
+  END IF;
 END;
 $$;
 

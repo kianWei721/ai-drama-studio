@@ -6,10 +6,15 @@ import {
 } from 'drizzle-orm/pg-core';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
-  ALLOWED_KIND_INTENT, CURRENCIES, MEDIA_KINDS, MEMBERSHIP_ROLES, NODE_INTENTS, NODE_KINDS,
-  REGION_CODES, RUN_STATUSES, SHOT_ANGLES, SHOT_SIZES, SHOT_SLOT_ROLES, SHOT_STATUSES, TASK_STATUSES,
+  ALLOWED_KIND_INTENT, ANALYSIS_STATUSES, CANDIDATE_STATUSES, CURRENCIES, MEDIA_KINDS, MEMBERSHIP_ROLES,
+  NODE_INTENTS, NODE_KINDS, REGION_CODES, REVIEW_DECISION_KINDS, REVIEW_TARGET_KINDS, RUN_STATUSES,
+  SHOT_ANGLES, SHOT_SIZES, SHOT_SLOT_ROLES, SHOT_STATUSES, TASK_STATUSES,
 } from '@ai-drama-studio/contracts';
-import type { CanonicalParams, ConsumedRevision, Currency, DirectorPresetId, EngineRef } from '@ai-drama-studio/contracts';
+import type {
+  AnalysisStatus, AnalysisValidationSummary, CandidateStatus, CanonicalParams, ConsumedRevision, Currency,
+  DirectorPresetId, EngineRef, PromotionMeta, ReviewDecisionKind, ReviewDecisionOverride, ReviewTargetKind,
+  VerifiedAnalysisResult,
+} from '@ai-drama-studio/contracts';
 
 export const regionCode = pgEnum('region_code', REGION_CODES);
 export const nodeKind = pgEnum('node_kind', NODE_KINDS);
@@ -450,4 +455,119 @@ export const shotCastItem = pgTable('shot_cast_item', {
   }),
   check('shot_cast_item_kind_check', sql`${t.assetKind} in ('character_variant', 'prop')`),
   check('shot_cast_item_position_check', sql`${t.position} >= 0`),
+]);
+
+export const scriptCandidate = pgTable('script_candidate', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  title: varchar('title', { length: 200 }).notNull(),
+  rev: bigint('rev', { mode: 'number' }).notNull().default(1),
+  // 指向最近一次成功通过校验的分析记录；循环外键由 apply-invariants.sql 延迟施加。
+  activeAnalysisId: text('active_analysis_id'),
+  status: varchar('status', { length: 32 }).$type<CandidateStatus>().notNull().default('draft'),
+}, (t) => [
+  scopedUnique('script_candidate_scope_key', t, t.id),
+  tenantForeignKey('script_candidate_tenant_fk', t),
+  check('script_candidate_rev_check', sql`${t.rev} between 1 and 9007199254740991`),
+  check('script_candidate_status_check', sql`${t.status} in (${sql.join(
+    CANDIDATE_STATUSES.map((s) => sql.raw(`'${s}'`)), sql`, `,
+  )})`),
+]);
+
+export const scriptRevision = pgTable('script_revision', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  candidateId: text('candidate_id').notNull(),
+  rev: bigint('rev', { mode: 'number' }).notNull(),
+  content: text('content').notNull(),
+  contentDigest: varchar('content_digest', { length: 64 }).notNull(),
+  targetDurationMs: integer('target_duration_ms').notNull().default(60_000),
+  aspectRatio: varchar('aspect_ratio', { length: 16 }).notNull().default('16:9'),
+  promotedProductionId: text('promoted_production_id'),
+  promotionMetaJson: jsonb('promotion_meta_json').$type<PromotionMeta>(),
+  createdBy: text('created_by'),
+}, (t) => [
+  scopedUnique('script_revision_scope_key', t, t.id),
+  unique('script_revision_candidate_rev_key').on(t.tenantId, t.region, t.candidateId, t.rev),
+  scopedForeignKey('script_revision_candidate_fk', t, scriptCandidate, t.candidateId, scriptCandidate.id),
+  scopedForeignKey('script_revision_production_fk', t, production, t.promotedProductionId, production.id),
+  uniqueIndex('script_revision_promoted_production_key')
+    .on(t.tenantId, t.region, t.promotedProductionId)
+    .where(sql`${t.promotedProductionId} is not null`),
+  check('script_revision_rev_check', sql`${t.rev} between 1 and 9007199254740991`),
+  check('script_revision_digest_check', sql`${t.contentDigest} ~ '^[0-9a-f]{64}$'`),
+  check('script_revision_duration_check', sql`${t.targetDurationMs} > 0`),
+  check('script_revision_aspect_ratio_check', sql`${t.aspectRatio} in ('1:1', '4:3', '3:4', '16:9', '9:16')`),
+]);
+
+export const scriptAnalysis = pgTable('script_analysis', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  candidateId: text('candidate_id').notNull(),
+  sourceRev: bigint('source_rev', { mode: 'number' }).notNull(),
+  status: varchar('status', { length: 32 }).$type<AnalysisStatus>().notNull(),
+  engineId: varchar('engine_id', { length: 128 }).notNull(),
+  templateVersion: varchar('template_version', { length: 64 }).notNull(),
+  latencyMs: integer('latency_ms').notNull().default(0),
+  promptTokens: integer('prompt_tokens'),
+  completionTokens: integer('completion_tokens'),
+  totalTokens: integer('total_tokens'),
+  currency: varchar('currency', { length: 3 }).$type<Currency>().notNull().default('CNY'),
+  points: bigint('points', { mode: 'number' }).notNull().default(0),
+  // 内部供应商成本，严禁通过公开接口或日志泄露（G10）。
+  costMicros: bigint('cost_micros', { mode: 'bigint' }).notNull().default(sql`0`),
+  validationSummaryJson: jsonb('validation_summary_json').$type<AnalysisValidationSummary>().notNull(),
+  resultJson: jsonb('result_json').$type<VerifiedAnalysisResult>(),
+  errorSummary: varchar('error_summary', { length: 500 }),
+}, (t) => [
+  scopedUnique('script_analysis_scope_key', t, t.id),
+  foreignKey({
+    name: 'script_analysis_revision_fk',
+    columns: [t.tenantId, t.region, t.candidateId, t.sourceRev],
+    foreignColumns: [scriptRevision.tenantId, scriptRevision.region, scriptRevision.candidateId, scriptRevision.rev],
+  }),
+  index('script_analysis_candidate_idx').on(t.tenantId, t.region, t.candidateId, t.sourceRev, t.createdAt),
+  check('script_analysis_status_check', sql`${t.status} in (${sql.join(
+    ANALYSIS_STATUSES.map((s) => sql.raw(`'${s}'`)), sql`, `,
+  )})`),
+  check('script_analysis_latency_check', sql`${t.latencyMs} >= 0`),
+  check('script_analysis_tokens_check', sql`
+    (${t.promptTokens} is null or ${t.promptTokens} >= 0)
+    and (${t.completionTokens} is null or ${t.completionTokens} >= 0)
+    and (${t.totalTokens} is null or ${t.totalTokens} >= 0)
+  `),
+  check('script_analysis_cost_check', sql`
+    ${t.currency} in (${sql.join(CURRENCIES.map((c) => sql.raw(`'${c}'`)), sql`, `)})
+    and ${t.points} between 0 and 9007199254740991
+    and ${t.costMicros} between 0 and 9007199254740991
+  `),
+]);
+
+export const scriptReviewDecision = pgTable('script_review_decision', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  candidateId: text('candidate_id').notNull(),
+  targetKind: varchar('target_kind', { length: 32 }).$type<ReviewTargetKind>().notNull(),
+  targetKey: varchar('target_key', { length: 128 }).notNull(),
+  decision: varchar('decision', { length: 16 }).$type<ReviewDecisionKind>().notNull(),
+  sourceAnalysisId: text('source_analysis_id'),
+  sourceRev: bigint('source_rev', { mode: 'number' }).notNull(),
+  originalSnapshotJson: jsonb('original_snapshot_json').$type<Record<string, unknown>>(),
+  overridePayloadJson: jsonb('override_payload_json').$type<ReviewDecisionOverride>(),
+  reason: text('reason').notNull().default(''),
+  decidedBy: text('decided_by'),
+}, (t) => [
+  scopedUnique('script_review_decision_scope_key', t, t.id),
+  scopedForeignKey('script_review_decision_candidate_fk', t, scriptCandidate, t.candidateId, scriptCandidate.id),
+  scopedForeignKey('script_review_decision_analysis_fk', t, scriptAnalysis, t.sourceAnalysisId, scriptAnalysis.id),
+  uniqueIndex('script_review_decision_active_key')
+    .on(t.tenantId, t.region, t.candidateId, t.targetKind, t.targetKey)
+    .where(sql`${t.deletedAt} is null`),
+  check('script_review_decision_target_kind_check', sql`${t.targetKind} in (${sql.join(
+    REVIEW_TARGET_KINDS.map((k) => sql.raw(`'${k}'`)), sql`, `,
+  )})`),
+  check('script_review_decision_kind_check', sql`${t.decision} in (${sql.join(
+    REVIEW_DECISION_KINDS.map((d) => sql.raw(`'${d}'`)), sql`, `,
+  )})`),
+  check('script_review_decision_rev_check', sql`${t.sourceRev} between 1 and 9007199254740991`),
 ]);

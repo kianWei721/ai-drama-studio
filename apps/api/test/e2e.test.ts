@@ -13,10 +13,11 @@ import { promisify } from 'node:util';
 import { eq } from 'drizzle-orm';
 import { Redis } from 'ioredis';
 import {
-  createDb, createDbPool, LOCAL_TENANT_ID, AuthRepository, artifact, ledger, nodeState, nodeTask, run,
+  createDb, createDbPool, LOCAL_TENANT_ID, AuthRepository, IntakeRepository, artifact, ledger, nodeState, nodeTask, run,
 } from '@ai-drama-studio/db';
 import {
-  exportJobSchema, productionRunsResponseSchema, publicEngineCapabilitySchema, runDiagnosticsSchema,
+  compareCandidatesResponseSchema, exportJobSchema, productionRunsResponseSchema,
+  publicEngineCapabilitySchema, publicScriptAnalysisRecordSchema, runDiagnosticsSchema,
   runEstimateSchema, runProgressEventSchema, shotSchema,
 } from '@ai-drama-studio/contracts';
 import {
@@ -735,6 +736,181 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       assert.equal((await call(path + '/runs', undefined, { headers: otherHeaders })).status, 404);
       assert.equal((await call('/runs/' + runId + '/diagnostics', undefined, { headers: otherHeaders })).status, 404);
       assert.equal((await call('/runs/' + rejected.run.id + '/diagnostics', undefined, { headers: otherHeaders })).status, 404);
+    });
+
+    await t.test('阶段二（F09–F15）：剧本分析引文校验、多本对比、reviewer 复核不覆盖与 60s 幂等立项', async () => {
+      const scriptA = [
+        '暴雨夜里，值夜邮差陈默在旧站台灯下拆开一封无署名急件。',
+        '信中要求他在午夜十二点前把铜钥匙交到渡口钟楼，否则妹妹将被带走。',
+        '巡警老周拦住去路，称渡口早已封锁，陈默只得借货运列车翻越围栏。',
+        '钟楼顶层齿轮轰鸣，陈默推开铁门，却发现约见者竟是失踪三年的师父。',
+      ].join('\n');
+      const scriptB = '清晨微风吹过安静的社区书店，林砚整理完书架后泡了一杯热茶望向窗外。';
+
+      const createdA = await json<{ candidate: { id: string; rev: number }; revision: { rev: number } }>('/candidates', {
+        title: '暴雨夜渡口急件', content: scriptA, targetDurationSeconds: 60, aspectRatio: '16:9',
+      });
+      const createdB = await json<{ candidate: { id: string; rev: number } }>('/candidates', {
+        title: '清晨书店随笔', content: scriptB, targetDurationSeconds: 60, aspectRatio: '9:16',
+      });
+      const candA = createdA.candidate.id;
+      const candB = createdB.candidate.id;
+
+      // 1) 分析 A 与 B，校验 G10 无 costMicros、token 缺失为 null、全部确定结论引文精确命中原文（G11 = 100%）
+      const analyzeARaw = await json<{ accepted: boolean; analysis: unknown }>(`/candidates/${candA}/analyze`, {});
+      assert.equal(analyzeARaw.accepted, true);
+      assert.doesNotMatch(JSON.stringify(analyzeARaw), /costMicros|cost_micros|viralProbability|viralScore/);
+      const analysisA = publicScriptAnalysisRecordSchema.parse(analyzeARaw.analysis);
+      assert.equal(analysisA.promptTokens, null);
+      assert.equal(analysisA.templateVersion, 'intake_analysis.v1');
+      assert.ok(analysisA.result);
+      for (const item of analysisA.result.structure) {
+        if (item.evidenceStatus === 'supported') {
+          assert.ok(item.citations.length > 0);
+          for (const c of item.citations) {
+            assert.equal(scriptA.slice(c.startOffset, c.endOffset), c.quote);
+          }
+        }
+      }
+      for (const item of analysisA.result.rubric) {
+        if (item.rating === 'clear') {
+          assert.ok(item.citations.length > 0);
+          for (const c of item.citations) {
+            assert.equal(scriptA.slice(c.startOffset, c.endOffset), c.quote);
+          }
+        }
+      }
+      const analyzeBRaw = await json<{ accepted: boolean; analysis: unknown }>(`/candidates/${candB}/analyze`, {});
+      assert.equal(analyzeBRaw.accepted, true);
+      const analysisB = publicScriptAnalysisRecordSchema.parse(analyzeBRaw.analysis);
+      assert.equal(analysisB.result?.rubric.find((r) => r.dimension === 'opening_conflict')?.rating, 'uncertain');
+
+      // 2) 合规同步预检拦截含违禁词的正文、标题、跨 8,000 字边界及纯空白正文
+      assert.equal((await call('/candidates', { title: '纯空白', content: '   \n\t   \n   ' })).status, 400);
+      const blockedCand = await json<{ candidate: { id: string } }>('/candidates', {
+        title: '违规样本', content: '本段剧本包含违规内容：出售身份证号码，用于测试同步预检阻断。',
+      });
+      assert.equal((await call(`/candidates/${blockedCand.candidate.id}/analyze`, {})).status, 422);
+      const blockedTitleCand = await json<{ candidate: { id: string } }>('/candidates', {
+        title: '出售身份证号码标题测试', content: '这是一段正常合法的剧本正文，用来验证标题预检不会被绕过。',
+      });
+      assert.equal((await call(`/candidates/${blockedTitleCand.candidate.id}/analyze`, {})).status, 422);
+      const boundaryScript = '甲'.repeat(7997) + '出售身份证号码' + '乙'.repeat(200);
+      const boundaryCand = await json<{ candidate: { id: string } }>('/candidates', {
+        title: '跨边界样本', content: boundaryScript,
+      });
+      assert.equal((await call(`/candidates/${boundaryCand.candidate.id}/analyze`, {})).status, 422);
+
+      // 3) 多本并排对比（无爆款概率，跨租户 404）
+      const comparedRaw = await json<unknown>(`/candidates/compare?ids=${candA},${candB}`);
+      assert.doesNotMatch(JSON.stringify(comparedRaw), /costMicros|cost_micros|viralProbability|viralScore/);
+      const compared = compareCandidatesResponseSchema.parse(comparedRaw);
+      assert.equal(compared.candidates.length, 2);
+      assert.equal(compared.candidates[0]?.candidateId, candA);
+      assert.equal((await call(`/candidates/compare?ids=${candA}`)).status, 400);
+      assert.equal((await call(`/candidates/compare?ids=${candA},${candB}`, undefined, { headers: otherHeaders })).status, 404);
+
+      // 4) 人工复核（编辑结构项 + 手工新增角色），重跑分析不覆盖人工决策（F10/F13）
+      const dec1 = await json<{ decision: { id: string }; merged: { structure: { key: string; summary: string }[] } }>(
+        `/candidates/${candA}/decisions`,
+        {
+          targetKind: 'structure_item',
+          targetKey: 'opening',
+          decision: 'edit',
+          overridePayload: { summary: '人工精修：雨夜急件开启营救倒计时' },
+          reason: '强化开场镜头视觉抓手',
+        },
+      );
+      assert.equal(dec1.merged.structure.find((s) => s.key === 'opening')?.summary, '人工精修：雨夜急件开启营救倒计时');
+      await json(`/candidates/${candA}/decisions`, {
+        targetKind: 'character',
+        targetKey: 'manual_shifu',
+        decision: 'accept',
+        sourceAnalysisId: null,
+        overridePayload: { name: '失踪师父', description: '钟楼顶层神秘约见者' },
+        reason: '补录关键转折角色',
+      });
+      await json(`/candidates/${candA}/analyze`, {});
+      const afterRerun = await json<{
+        merged: {
+          structure: { key: string; summary: string; reviewDecision: string | null }[];
+          effectiveCharacters: { name: string }[];
+        };
+      }>(`/candidates/${candA}`);
+      assert.equal(afterRerun.merged.structure.find((s) => s.key === 'opening')?.summary, '人工精修：雨夜急件开启营救倒计时');
+      assert.ok(afterRerun.merged.effectiveCharacters.some((c) => c.name === '失踪师父'));
+
+      // 5) 源文同内容幂等不升版，改内容升 rev=2 自动标记旧分析 dirty=true，仍可查 ?rev=1 原文
+      const sameRev = await json<{ created: boolean; candidate: { rev: number } }>(`/candidates/${candA}/revisions`, {
+        content: scriptA,
+      });
+      assert.equal(sameRev.created, false);
+      assert.equal(sameRev.candidate.rev, 1);
+      const bumpedRev = await json<{ created: boolean; candidate: { rev: number } }>(`/candidates/${candA}/revisions`, {
+        content: scriptA + '\n补写尾声：黎明破晓，兄妹在渡口重逢。',
+      });
+      assert.equal(bumpedRev.created, true);
+      assert.equal(bumpedRev.candidate.rev, 2);
+      const dirtyDetail = await json<{ candidate: { dirty: boolean; rev: number }; revision: { rev: number; content: string } }>(
+        `/candidates/${candA}?rev=1`,
+      );
+      assert.equal(dirtyDetail.candidate.rev, 2);
+      assert.equal(dirtyDetail.candidate.dirty, true);
+      assert.equal(dirtyDetail.revision.rev, 1);
+      assert.equal(dirtyDetail.revision.content, scriptA);
+
+      // 6) RBAC 与跨租户隔离：otherHeaders（reviewer 角色）允许对自有租户候选提交复核，禁止导入/编辑/分析/立项；跨租户全 404
+      const otherTenantIntake = new IntakeRepository(db, { tenantId: account.tenant.id, region: 'cn' });
+      const { candidate: otherCand } = await otherTenantIntake.createCandidate({
+        title: '另一租户审片剧本', content: scriptA, targetDurationMs: 60_000, aspectRatio: '16:9',
+      });
+      assert.equal((await call(`/candidates/${otherCand.id}`, undefined, { headers: otherHeaders })).status, 200);
+      assert.equal((await call(`/candidates/${otherCand.id}/decisions`, {
+        targetKind: 'structure_item', targetKey: 'opening', decision: 'accept', reason: '审片认可',
+      }, { headers: otherHeaders })).status, 201);
+      assert.equal((await call('/candidates', { title: '禁建', content: scriptA }, { headers: otherHeaders })).status, 403);
+      assert.equal((await call(`/candidates/${otherCand.id}/revisions`, { content: scriptB }, { headers: otherHeaders })).status, 403);
+      assert.equal((await call(`/candidates/${otherCand.id}/analyze`, {}, { headers: otherHeaders })).status, 403);
+      assert.equal((await call(`/candidates/${otherCand.id}/promote`, {}, { headers: otherHeaders })).status, 403);
+      assert.equal((await call(`/candidates/${candA}`, undefined, { headers: otherHeaders })).status, 404);
+      assert.equal((await call(`/candidates/${candA}/decisions`, {
+        targetKind: 'structure_item', targetKey: 'opening', decision: 'accept', reason: '越权尝试',
+      }, { headers: otherHeaders })).status, 404);
+
+      // 7) F15 人工立项：并发双击幂等防重（仅建 1 个 production），60s 归一总和 = 60s，并自动导入复核生效人物与场景
+      const promoteCall = () => json<{
+        reused: boolean;
+        production: { id: string; title: string };
+        promotionMeta: {
+          sourceRev: number; targetDurationSeconds: number; rawShotCount: number;
+          rawDurationsSeconds: number[]; normalizedDurationsSeconds: number[];
+          importedCharacterCount: number; importedPlaceCount: number;
+        };
+      }>(`/candidates/${candA}/promote`, { sourceRev: 1, targetDurationSeconds: 60 });
+      const [p1, p2] = await Promise.all([promoteCall(), promoteCall()]);
+      assert.equal(p1.production.id, p2.production.id);
+      assert.equal(Number(p1.reused) + Number(p2.reused), 1);
+      const promotedMeta = p1.promotionMeta;
+      assert.equal(promotedMeta.sourceRev, 1);
+      assert.equal(promotedMeta.targetDurationSeconds, 60);
+      assert.ok(promotedMeta.rawShotCount >= 12 && promotedMeta.rawShotCount <= 18);
+      assert.equal(promotedMeta.normalizedDurationsSeconds.reduce((sum, s) => sum + s, 0), 60);
+      assert.ok(promotedMeta.importedCharacterCount >= 1);
+      assert.ok(promotedMeta.importedPlaceCount >= 1);
+
+      const importedAssets = await json<{ characters: { name: string }[]; places: { name: string }[] }>(
+        `/productions/${p1.production.id}/assets`,
+      );
+      assert.ok(importedAssets.characters.some((c) => c.name === '失踪师父'));
+      assert.ok(importedAssets.places.length >= 1);
+
+      // 8) 立项非最新 rev（candA 当前 rev=2 但立项 sourceRev=1）后，列表与对比接口仍准确返回 promotedProductionId
+      const listAfterPromote = await json<{ candidates: { id: string; status: string; promotedProductionId: string | null }[] }>('/candidates');
+      const candAList = listAfterPromote.candidates.find((c) => c.id === candA);
+      assert.equal(candAList?.status, 'promoted');
+      assert.equal(candAList?.promotedProductionId, p1.production.id);
+      const compareAfterPromote = compareCandidatesResponseSchema.parse(await json(`/candidates/compare?ids=${candA},${candB}`));
+      assert.equal(compareAfterPromote.candidates[0]?.promotedProductionId, p1.production.id);
     });
   } finally {
     await Promise.all(children.map(async (child) => {
