@@ -1,12 +1,12 @@
-# 05 · Pro Canvas 优化前性能基准报告（F07 Baseline）
+# 05 · Pro Canvas 性能基准与优化对比报告（F07 / F26 / F27 / F28）
 
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ENG-05` |
-| 关联里程碑 | 阶段 ① 基础加固（F07）→ 支撑 F26（视口裁剪/分级加载）、F27（300 媒体节点展示）与 M4 POC-02（2,500 节点压测） |
-| 基线模式 | `unoptimized_baseline`（未启用 `onlyRenderVisibleElements`、未拆分细粒度 `React.memo`、缩略图全量挂载） |
+| 关联里程碑 | 阶段 ①（F07 基线）→ 阶段 ③（F26 视口虚拟化/LOD/O(1) 索引、F27 300 节点展示、F28 2,500 节点含分组压测） |
+| 对照模式 | `unoptimized_baseline`（F07 优化前） vs `optimized`（Stage ③ `onlyRenderVisibleElements` + 3 档离散缩放 LOD + `React.memo` + O(1) 状态订阅 + 视觉分组） |
 | 夹具与采样入口 | [canvas-bench-fixture.ts](../../apps/web/src/canvas-bench-fixture.ts)、[canvas-benchmark.tsx](../../apps/web/src/canvas-benchmark.tsx) |
-| 最后更新 | 2026-12-14 |
+| 最后更新 | 2026-12-15 |
 
 ---
 
@@ -33,11 +33,12 @@ Set-Location apps/web
 node ../../node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4173 --strictPort
 ```
 
-在**前台活跃浏览器窗口**分别打开以下地址并点击「运行固定轨迹基准」：
+在**前台活跃浏览器窗口**分别打开以下地址并点击「运行固定轨迹基准」（支持 `mode=optimized` 与 `mode=unoptimized_baseline` 同种子切换对照）：
 
-- `http://127.0.0.1:4173/?bench=canvas&nodes=300`（300 节点 / 75 镜 / 300 边 / 150 媒体节点）
-- `http://127.0.0.1:4173/?bench=canvas&nodes=1000`（1,000 节点 / 250 镜 / 1,000 边 / 500 媒体节点）
-- `http://127.0.0.1:4173/?bench=canvas&nodes=2500`（2,500 节点 / 625 镜 / 2,500 边 / 1,250 媒体节点）
+- `http://127.0.0.1:4173/?bench=canvas&nodes=300&mode=optimized`（300 节点 / 75 镜 / 300 边 / 150 媒体节点 / 17 视觉分组）
+- `http://127.0.0.1:4173/?bench=canvas&nodes=1000&mode=optimized`（1,000 节点 / 250 镜 / 1,000 边 / 500 媒体节点）
+- `http://127.0.0.1:4173/?bench=canvas&nodes=2500&mode=optimized`（2,500 节点 / 625 镜 / 2,500 边 / 1,250 媒体节点 / 125 视觉分组）
+- 优化前对照追加 `&mode=unoptimized_baseline`
 
 ---
 
@@ -69,4 +70,36 @@ node ../../node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4173 --
    - **优化方向（F26）**：启用 `onlyRenderVisibleElements`，配合按缩放档位切换的 LOD（低缩放隐藏正文/缩略图仅渲染色块骨架，中高缩放按需挂载媒体）。
 2. **全数组 `setNodes(prev => prev.map(...))` 引发无差别卡片重渲染**：单次批量更新仅修改 30 个节点，但 2,500 节点场景下累计卡片渲染次数达到 7,700 次；此外实际 `ProCanvas` 的 `NodeCard` 当前在选择器内执行 `state.nodes.find(...)` 线性扫描。
    - **优化方向（F26）**：`NodeCard` 统一包裹 `React.memo`，工作台状态增加 `nodesById` 字典索引实现 $O(1)$ 细粒度订阅，确保单节点状态更新仅重绘目标卡片。
-3. **前台桌面浏览器复跑要求**：待 F26 优化落地后，须在同一物理机前台聚焦 Chrome 窗口（`environmentNotes.rafThrottledSuspected === false`）按相同种子 `f07-baseline-v1` 分别复跑「优化前 vs 优化后」300 节点（F27）与 2,500 节点（F28 / POC-02）对照采样并补充进本报告。
+3. **前台桌面浏览器复跑要求**：在自动化非聚焦 WebView 中受 Chromium 后台 `1 Hz` rAF 节流影响（`rafThrottledSuspected: true`），需在同一物理机**前台聚焦桌面 Chrome 窗口**确认 `rafThrottledSuspected === false` 后记录最终 ≥45 FPS 终审值。
+
+---
+
+## 4. 阶段 ③ 优化后对照实测（F26 / F27 / F28，2026-12-15）
+
+### 4.1 落地优化项（与生产 `ProCanvas` 同源架构）
+
+1. **视口虚拟化（`onlyRenderVisibleElements` + 确定性节点宽高）**：React Flow 直接按已知尺寸做空间裁剪，仅挂载当前视口内可见节点与边，消除离屏节点 DOM 压力。
+2. **三档离散缩放 LOD（`zoomToLodTier`）**：订阅离散档位而非连续缩放浮点值（`micro < 0.40` 仅渲染色块胶囊并卸载缩略图与正文；`compact 0.40–0.70` 隐藏缩略图与正文；`detail >= 0.70` 渲染完整卡片与懒加载缩略图）。
+3. **$O(1)$ 状态分片与 `React.memo`**：节点动态状态外置至 `nodesById` 字典，批量状态更新与 SSE 进度仅重绘受影响卡片，避免全数组 `setNodes` 重建。
+4. **含分组压测夹具（F28）**：在同一种子 `f07-baseline-v1` 上叠加确定性 `canvas_group` 视觉分组（300 节点含 17 组，2,500 节点含 125 组）。
+
+### 4.2 优化前（F07）vs 优化后（F27 / F28）同环境对照数据
+
+> **测试环境**：与 §2 相同（Windows 11 x64，Vite 7.3.8 生产构建包，Chromium 152 自动化 WebView `1280×800` / `dpr=1.5`，0 控制台报错，0 异常网络请求）。**注**：本轮自动化 WebView 仍触发了约 `1 Hz` 后台 rAF 节流（`environmentNotes.rafThrottledSuspected === true`，单帧底噪约 `1,000 ms`、双帧底噪约 `2,000 ms`），因此下表 `FPS` 不代表前台桌面浏览器实测帧率；但**DOM 挂载规模、首屏挂载耗时、长帧卡顿消除幅度、批量更新主线程耗时与 JS 堆峰值**均为不受节流干扰的真实架构收益。
+
+| 指标 | 300 节点 优化前 | 300 节点 优化后（+17组） | 2,500 节点 优化前 | 2,500 节点 优化后（+125组） | 2,500 节点变化幅度 |
+|---|---:|---:|---:|---:|---:|
+| 挂载 `.react-flow__node` 数 | 300 | **19** | 2,500 | **19** | **-99.2%（常数量级）** |
+| 挂载 `.react-flow__edge` 数 | 300 | **16** | 2,500 | **16** | **-99.4%（常数量级）** |
+| 画布内总 DOM 元素数 | 4,703 | **290** | 38,992 | **290** | **-99.3%（缩减 134×）** |
+| 首次挂载耗时 (`initialMountMs`) | 837.5 ms | **95.7 ms** | 5,003.0 ms | **506.4 ms** | **-89.9%（提速 9.9×）** |
+| 平移 Max 帧耗时（含 1s 后台底噪） | 2,016.9 ms | 2,033.2 ms | 15,433.1 ms | **1,016.9 ms**（贴底噪） | **主线程阻塞消除（-93.4%）** |
+| 缩放 P95 帧耗时（含 1s 后台底噪） | 1,016.7 ms | 1,017.0 ms | 6,050.0 ms | **1,016.8 ms**（贴底噪） | **主线程阻塞消除（-83.2%）** |
+| 选中/拖拽 P95（含 2s 双帧底噪） | 3,114.6 ms | 2,033.7 ms | 7,751.8 ms | **2,033.3 ms**（贴底噪） | **-73.8%（消除长任务）** |
+| 批量更新 P50 / P95（30 节点/轮） | — / 3,203.1 ms | 2,015.9 / 2,033.4 ms | — / 12,746.4 ms | **33.4 ms** / 1,199.6 ms | **主线程提交降至 33ms 级** |
+| JS Heap 峰值 (`peakUsedMB`) | 42.40 MB | 57.29 MB | 111.88 MB | **45.18 MB** | **-59.6%（远低于 1,536 MB 阈值）** |
+
+### 4.3 未验证边界与前台终验说明
+
+- 上表数据已证实 2,500 节点（含 125 分组）的 DOM 挂载量（`290` 元素）、首屏挂载（`506.4 ms`）与内存峰值（`45.18 MB`）达到 O(视口) 常数规模且彻底消除了原 6–15 秒主线程长帧阻塞。
+- 因内置自动化 WebView 存在 1 Hz 后台 rAF 节流（`rafThrottledSuspected: true`），**无节流前台 ≥45 FPS 终审指标**须在物理机前台聚焦桌面 Chrome 中打开 `http://127.0.0.1:4173/?bench=canvas&nodes=2500&mode=optimized` 执行一次点击采样，确认 `environmentNotes.rafThrottledSuspected === false` 且 `passedTargets` 全部为 `true`。
