@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ENG-01` |
-| 文档版本 | v1.4 · 严格对齐 `packages/db`（M1+M2+M3+阶段②+阶段③ 画布编辑 28 张表基线） |
-| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[0002_m3_auth_and_cast.sql](../../packages/db/migrations/0002_m3_auth_and_cast.sql)、[0003_stage2_intake_analysis.sql](../../packages/db/migrations/0003_stage2_intake_analysis.sql)、[0004_stage3_canvas_editor.sql](../../packages/db/migrations/0004_stage3_canvas_editor.sql)、[revert-stage2-intake-analysis.sql](../../packages/db/sql/revert-stage2-intake-analysis.sql)、[revert-stage3-canvas-editor.sql](../../packages/db/sql/revert-stage3-canvas-editor.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
+| 文档版本 | v1.5 · 严格对齐 `packages/db`（M1+M2+M3+阶段②+阶段③+阶段④ 受控画布 Agent 31 张表基线） |
+| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[0002_m3_auth_and_cast.sql](../../packages/db/migrations/0002_m3_auth_and_cast.sql)、[0003_stage2_intake_analysis.sql](../../packages/db/migrations/0003_stage2_intake_analysis.sql)、[0004_stage3_canvas_editor.sql](../../packages/db/migrations/0004_stage3_canvas_editor.sql)、[0005_stage4_canvas_agent.sql](../../packages/db/migrations/0005_stage4_canvas_agent.sql)、[revert-stage2-intake-analysis.sql](../../packages/db/sql/revert-stage2-intake-analysis.sql)、[revert-stage3-canvas-editor.sql](../../packages/db/sql/revert-stage3-canvas-editor.sql)、[revert-stage4-canvas-agent.sql](../../packages/db/sql/revert-stage4-canvas-agent.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
 | 数据库版本 | PostgreSQL 16 / 17 + Drizzle ORM `0.45.x` + `drizzle-kit 0.31.x` |
 | 最后更新 | 2026-12-14 |
 
@@ -133,9 +133,9 @@ erDiagram
 由于 `shot` ↔ `node` ↔ `artifact` 存在跨表引用闭环，初始迁移 `0000_m1_initial.sql` 建表后，必须立即执行 `packages/db/sql/apply-invariants.sql` 施加两项核心不变量：
 
 1. **延迟施加 `shot_primary_artifact_fk` 与 `script_candidate_active_analysis_fk`**：幂等检查后分别为 `shot(tenant_id, region, primary_artifact_id)` → `artifact(tenant_id, region, id)` 及 `script_candidate(tenant_id, region, active_analysis_id)` → `script_analysis(tenant_id, region, id)` 绑定复合外键，保证指针绝不悬空或跨租户越权。
-2. **只追加账本触发器 `ledger_append_only`**：
-   - 触发函数 `reject_ledger_mutation()` 抛出 PostgreSQL 异常 `ERRCODE = '55000'`（`流水只允许追加`）；
-   - 挂载为 `BEFORE UPDATE OR DELETE OR TRUNCATE ON ledger FOR EACH STATEMENT`，哪怕应用层出现 Bug 也无法篡改或抹除任何财务流水。
+2. **只追加触发器 `ledger_append_only` 与 `agent_audit_log_append_only`**：
+   - 触发函数 `reject_ledger_mutation()` 与 `reject_agent_audit_mutation()` 抛出 PostgreSQL 异常 `ERRCODE = '55000'`；
+   - 分别挂载为 `BEFORE UPDATE OR DELETE OR TRUNCATE ON ledger` 与 `BEFORE UPDATE OR DELETE OR TRUNCATE ON agent_audit_log`（`FOR EACH STATEMENT`），确保财务流水与受控 Agent 审计日志均不可篡改或抹除。
 
 ### 5.3 启动期并发安全迁移（`bootstrapSchema`）
 
@@ -176,9 +176,19 @@ erDiagram
 
 回滚脚本见 [revert-stage3-canvas-editor.sql](../../packages/db/sql/revert-stage3-canvas-editor.sql)。
 
-### 6.3 M4 规划扩展表与保留策略
+### 6.3 阶段 ④ 受控画布 Agent 与审计表（`0005_stage4_canvas_agent.sql`，合入 31 表基线）
 
-随 Phase 1 后续里程碑推进，在保持现有 28 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
+| 表名 | 主键与复合约束 | 核心不变量 |
+|---|---|---|
+| `agent_proposal` | PK `id`；UQ `(tenant_id, region, id)`；复合 FK → `production`、`canvas`、`run(tenant_id, region, canvas_id, linked_run_id)`；IDX `(tenant_id, region, canvas_id, created_at)` | `base_canvas_rev >= 1`；`base_state_digest` 及报价摘要严格匹配 64 位 SHA-256 hex；点数范围 `0..9007199254740991`；不含 `cost_micros`；结构确认与付费确认令牌独立存储实现四重幂等 |
+| `agent_batch_item` | PK `id`；UQ `(tenant_id, region, proposal_id, seq)`；UQ `(tenant_id, region, idem_key)`；复合 FK → `agent_proposal`、`canvas`、`node_task` | `seq >= 0`；`attempt_count >= 0`；`seq=0` 对应原子结构批，`seq=1..N` 对应单节点付费生成任务；追踪 `pending/in_flight/completed/failed/unknown/skipped` 支撑 F36 先查后动恢复 |
+| `agent_audit_log` | PK `id`；复合 FK 仅指向 `tenant(tenant_id, region)`；IDX `(tenant_id, region, created_at)` 与 `(tenant_id, region, canvas_id, created_at)` | 不强绑 `canvas`/`proposal` 外键以确保跨项目越权或非法 ID 拒绝可落盘；表级 `CHECK(deleted_at IS NULL AND updated_at = created_at)` + 触发器 `agent_audit_log_append_only` 强制只追加不可变；全量脱敏且禁止落 `cost_micros` |
+
+回滚脚本见 [revert-stage4-canvas-agent.sql](../../packages/db/sql/revert-stage4-canvas-agent.sql)（先删不变量触发器再撤表与迁移记录，不触碰 `ledger`）。
+
+### 6.4 M4 规划扩展表与保留策略
+
+随 Phase 1 后续里程碑推进，在保持现有 31 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
 
 | 规划表 | 引入里程碑 | 核心职责 | 保留与分区策略 |
 |---|---|---|---|
