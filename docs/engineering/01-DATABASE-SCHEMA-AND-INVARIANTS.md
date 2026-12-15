@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ENG-01` |
-| 文档版本 | v1.3 · 严格对齐 `packages/db`（M1+M2+M3+阶段② 选题分析 27 张表基线） |
-| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[0002_m3_auth_and_cast.sql](../../packages/db/migrations/0002_m3_auth_and_cast.sql)、[0003_stage2_intake_analysis.sql](../../packages/db/migrations/0003_stage2_intake_analysis.sql)、[revert-m3-auth-and-cast.sql](../../packages/db/sql/revert-m3-auth-and-cast.sql)、[revert-stage2-intake-analysis.sql](../../packages/db/sql/revert-stage2-intake-analysis.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
+| 文档版本 | v1.4 · 严格对齐 `packages/db`（M1+M2+M3+阶段②+阶段③ 画布编辑 28 张表基线） |
+| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[0002_m3_auth_and_cast.sql](../../packages/db/migrations/0002_m3_auth_and_cast.sql)、[0003_stage2_intake_analysis.sql](../../packages/db/migrations/0003_stage2_intake_analysis.sql)、[0004_stage3_canvas_editor.sql](../../packages/db/migrations/0004_stage3_canvas_editor.sql)、[revert-stage2-intake-analysis.sql](../../packages/db/sql/revert-stage2-intake-analysis.sql)、[revert-stage3-canvas-editor.sql](../../packages/db/sql/revert-stage3-canvas-editor.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
 | 数据库版本 | PostgreSQL 16 / 17 + Drizzle ORM `0.45.x` + `drizzle-kit 0.31.x` |
 | 最后更新 | 2026-12-14 |
 
@@ -165,9 +165,20 @@ erDiagram
 
 回滚脚本见 [revert-stage2-intake-analysis.sql](../../packages/db/sql/revert-stage2-intake-analysis.sql)。
 
-### 6.2 M4 规划扩展表与保留策略
+### 6.2 阶段 ③ 画布编辑与分组扩展（`0004_stage3_canvas_editor.sql`，合入 28 表基线）
 
-随 Phase 1 后续里程碑推进，在保持现有 27 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
+| 表名 | 变更内容与复合约束 | 核心不变量 |
+|---|---|---|
+| `canvas` | 新增 `rev bigint NOT NULL DEFAULT 1`；`CHECK(rev BETWEEN 1 AND 9007199254740991)` | 画布级乐观锁版本，仅结构/布局/分组/内容编辑与重拆镜递增；Worker 异步执行回写 `node_state` 不递增 `canvas.rev` |
+| `canvas_group` | 新增独立视觉分组表：复合 PK `(tenant_id, region, canvas_id, id)`；FK `canvas`；`CHECK(width > 0 AND width <= 1000000 AND height > 0 AND height <= 1000000)` | 与依赖图 `node_binding` 物理正交，跨租户/跨画布天然隔离，不参与生成计费；删组仅解组清 `node.group_id` |
+| `node` | 放宽 `node_managed_slot_check` 为 `(slot_role IS NULL OR source_shot_id IS NOT NULL)`；收紧 `node_managed_slot_key` 仅覆盖 `slot_role IS NOT NULL`；新增绝对坐标 `pos_x`/`pos_y`（同空同非空、有限范围）与可空 `group_id` 复合 FK → `canvas_group` | 支持镜头级自主节点（不占系统槽位）与画布级自主节点；重拆镜绝不误删自主节点（G06） |
+| `node_binding` | 新增部分唯一索引 `node_binding_unique_pair_key(canvas_id, source_node_id, target_node_id, input_slot) WHERE deleted_at IS NULL` | 防止同源同目标同端口重复连线（F19） |
+
+回滚脚本见 [revert-stage3-canvas-editor.sql](../../packages/db/sql/revert-stage3-canvas-editor.sql)。
+
+### 6.3 M4 规划扩展表与保留策略
+
+随 Phase 1 后续里程碑推进，在保持现有 28 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
 
 | 规划表 | 引入里程碑 | 核心职责 | 保留与分区策略 |
 |---|---|---|---|

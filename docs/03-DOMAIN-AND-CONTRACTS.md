@@ -164,18 +164,23 @@ script_review_decision(id, tenant_id, region, candidate_id, target_kind, target_
 ### 3.4.3 现场（Stage）
 
 ```text
-canvas(id, production_id, episode_id, version, updated_at)
-node(id, canvas_id, kind, intent, pos_x, pos_y, size_w, size_h, frame_id,
-     engine_id, engine_rev, options_json, props_json, deleted, created_at)
-node_binding(node_id, port_key, upstream_ids jsonb, ord)
-  -- UNIQUE(node_id, port_key, ord)
+canvas(id, tenant_id, region, production_id, title, rev, created_at, updated_at, deleted_at)
+  -- rev 为画布结构/布局/分组乐观锁版本号（>= 1，仅前端/重拆镜编辑递增，Worker 异步回写 node_state 不递增）
+canvas_group(id, tenant_id, region, canvas_id, title, color, pos_x, pos_y, width, height, created_at, updated_at, deleted_at)
+  -- 画布视觉分组容器（F25/F28），与依赖图 node_binding 物理正交，不参与生成计费
+node(id, tenant_id, region, canvas_id, source_shot_id, slot_role, kind, intent, title, text,
+     engine_ref, params, pos_x, pos_y, group_id, created_at, updated_at, deleted_at)
+  -- CHECK(slot_role IS NULL OR source_shot_id IS NOT NULL)：受管节点(两者非空)、镜头级自主节点(slot_role 为空)、画布级自主节点(两者为空)
+  -- PARTIAL UNIQUE(canvas_id, source_shot_id, slot_role) WHERE deleted_at IS NULL AND slot_role IS NOT NULL
+  -- pos_x / pos_y 始终存储画布绝对坐标（同空或同非空）；group_id FK → canvas_group
+node_binding(id, tenant_id, region, canvas_id, source_node_id, target_node_id, input_slot, position, created_at, updated_at, deleted_at)
+  -- UNIQUE(canvas_id, target_node_id, input_slot, position) WHERE deleted_at IS NULL
+  -- UNIQUE(canvas_id, source_node_id, target_node_id, input_slot) WHERE deleted_at IS NULL
   -- binding 是依赖唯一事实源；不存在 edge 表
-node_state(node_id, status, rev, consumed_json, dirty, pinned)
+node_state(node_id, tenant_id, region, canvas_id, status, rev, consumed, dirty, pinned, primary_artifact_id)
   -- 列名就是 rev；rev 为节点产物版本，单调递增
-shot_node_link(shot_id, canvas_id, node_id, role, created_at)
-  -- 投影索引（非依赖边）：role ∈ keyframe|video|voice|frame
 canvas_user_state(canvas_id, user_id, viewport_json, last_seen_at)
-  -- 视口每人独立，不存 canvas 本体
+  -- 规划扩展：视口每人独立，不存 canvas 本体
 ```
 
 ### 3.4.4 执行（Execution）
@@ -512,7 +517,7 @@ interface CanonicalError {
 | 项目 / 集 / 镜 | `GET/POST /api/productions`、`GET /api/productions/{id}`、`POST /api/productions/{id}/split`、`PATCH /api/shots/{shotId}`、`POST /api/shots/{shotId}/primary` |
 | 资产库与参考图上传 | `GET /api/director-presets`、`POST /api/blobs/upload`、`GET /api/productions/{id}/assets`、`POST /api/productions/{id}/{characters,looks,places,props}`、`PATCH /api/characters/{id}`、`DELETE /api/characters/{id}`（仅 `owner`；默认绑定中返回 `409 asset_in_use`，`?force=true` 强制解除绑定，对未锁定节点同步移除已删角色参考图并重拼受管提示词，已锁定节点仅置脏不改参）、`POST /api/characters/{id}/variants` |
 | 镜头绑定角色与预设 | `POST /api/shots/{shotId}/cast`（持久化 `shot_cast` 与 `shot_cast_item`，注入 `referenceArtifactIds` 与四段提示词） |
-| 画布 / 节点 / 历史版本 | `PATCH /api/nodes/{nodeId}/params`、`GET /api/nodes/{nodeId}/artifacts?canvasId=...`、`GET /api/blobs/{digest}` |
+| 画布 / 节点 / 历史版本 | `PATCH /api/nodes/{nodeId}/params`、`POST /api/canvases/{canvasId}/commands`（阶段 ③ 统一批量图编辑命令：必带 `expectedCanvasRev` 乐观锁，可选 `clientToken` 仅作追踪预留不做回执重放、超时重试由 `expectedCanvasRev` 防重，支持 `dryRun` 影响预览、`create_node`/`update_node`/`delete_nodes`/`restore_nodes`/`create_binding`/`delete_binding`/`move_nodes`/`create_group`/`update_group`/`delete_group`，强制端口与引擎媒体类型兼容、环检测、受管节点与 3 条受管连线保护、活跃 Run 拓扑互斥，仅 `owner`/`editor` 可写）、`GET /api/nodes/{nodeId}/artifacts?canvasId=...`、`GET /api/blobs/{digest}` |
 | 报价与执行 | `POST /api/runs/estimate`（返回 `quoteDigest`、点数与币种，严格裁剪 `costMicros` / `totalCostMicros`）、`POST /api/runs`（必校验 `quoteDigest`）、`POST /api/runs/{runId}/cancel`（仅取消排队任务并幂等退款）、`GET /api/runs/{runId}/events`（SSE）、`GET /api/productions/{id}/runs?status=&limit=`（按作品与状态查询任务视图、脱敏失败原因、受影响镜头与重试模式区分）、`GET /api/runs/{runId}/diagnostics`（单次运行脱敏诊断：任务/耗时/重试/产物/公开结算，严禁返回 `costMicros`、凭据或原始正文） |
 | 余额与账本 | `GET /api/billing/balance`、`GET /api/billing/ledger`（仅返回 `points` / `settledPoints`，严格裁剪 `cost_micros`）、`POST /api/billing/dev-topup`（仅 `local` 且仅 `owner`） |
 | 导出 | `POST /api/productions/{id}/export`（按 `episode.aspect_ratio` 动态画幅导出；SRT 仅输出镜头对白 `dialogue`，不以镜头标题覆盖）、`GET /api/exports/{exportId}` |
