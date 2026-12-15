@@ -5,10 +5,10 @@ import { Redis } from 'ioredis';
 import { and, eq } from 'drizzle-orm';
 import { GraphCommandValidationError } from '@ai-drama-studio/domain';
 import {
-  AssetRepository, AuthRepository, bootstrapSchema, CanvasRevConflictError, createDb, createDbPool,
+  AgentRepository, AssetRepository, AuthRepository, bootstrapSchema, CanvasRevConflictError, createDb, createDbPool,
   createRedisRunTokenStore, ExecutionRepository, IntakeRepository,
   LedgerRepository, LOCAL_TENANT_ID, PlanRepository, StageRepository, summarizeRunStatus,
-  blob, ledger, nodeTask, run,
+  agentAuditLog, blob, ledger, nodeTask, run,
 } from '../src/index.ts';
 import type { Db, RepositoryScope, RunSubmission, RunTokenStore } from '../src/index.ts';
 
@@ -89,9 +89,10 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     return { plan, stage, execution, billing, production, episode, shot, canvas, request };
   }
 
-  test('并发引导得到二十八张业务表，并启用指针外键、追加流水触发器与全阶段仓储', async () => {
+  test('并发引导得到三十一张业务表，并启用指针外键、追加流水/审计触发器与全阶段仓储', async () => {
     const result = await pool.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public' order by tablename");
     assert.deepEqual(result.rows.map(({ tablename }) => tablename), [
+      'agent_audit_log', 'agent_batch_item', 'agent_proposal',
       'app_user', 'artifact', 'blob', 'canvas', 'canvas_group', 'character', 'character_variant', 'episode', 'ledger', 'look',
       'membership', 'node', 'node_binding', 'node_state', 'node_task', 'place', 'production', 'prop', 'run',
       'script_analysis', 'script_candidate', 'script_review_decision', 'script_revision',
@@ -703,5 +704,90 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     });
     const afterRebind = await env.stage.getCanvas(env.canvas.id);
     assert.ok(afterRebind?.bindings.some((b) => b.sourceNodeId === 'auto-1' && b.targetNodeId === 'ephemeral-1' && b.position === 2));
+  });
+
+  test('阶段 ④ 受控 Agent 三表约束、只追加审计触发器与跨租户隔离', async () => {
+    const env = await fixture(scope, 'stage4-db');
+    const agentRepo = new AgentRepository(db, scope);
+    const otherAgentRepo = new AgentRepository(db, other);
+
+    assert.equal(await agentRepo.checkAuditInsertPrivilege(), true);
+
+    const created = await agentRepo.createProposalWithInitialItem({
+      productionId: env.production.id,
+      canvasId: env.canvas.id,
+      createdBy: null,
+      createdRole: 'owner',
+      toolId: 'canvas.plan_replace_references',
+      toolVersion: '1.0.0',
+      plannerMode: 'deterministic',
+      userInstruction: '批量替换参考输入',
+      summary: '批量替换 1 个节点的参考输入',
+      baseCanvasRev: 1,
+      baseStateDigest: idem('stage4-base-state'),
+      commands: [],
+      preview: {
+        commandsPreview: {
+          createdNodeIds: [], updatedNodeIds: [], deletedNodeIds: [], restoredNodeIds: [],
+          createdBindings: [], removedBindings: [], movedNodeIds: [],
+          createdGroupIds: [], updatedGroupIds: [], deletedGroupIds: [],
+          affectedDownstreamNodeIds: [], skippedPinnedNodeIds: [],
+        },
+        skippedPinnedItems: [],
+        executionScopeNodeIds: [],
+        estimatedPoints: 0,
+        estimateCurrency: 'CNY',
+        estimatedItems: [],
+        noOp: true,
+        summary: '测试提案',
+      },
+      executionScopeNodeIds: [],
+      estimatedPoints: 0,
+      estimateCurrency: 'CNY',
+      previewQuoteDigest: null,
+      expiresAt: new Date(Date.now() + 600_000),
+      structureBatchIdemKey: idem('stage4-struct-batch'),
+    });
+    assert.equal(created.items.length, 1);
+    assert.equal(created.items[0]?.seq, 0);
+
+    // 跨租户不可读取该提案
+    assert.equal(await otherAgentRepo.getProposal(created.proposal.id), undefined);
+
+    // 审计日志可记录不存在画布的越权拒绝，且强制脱敏剔除 costMicros
+    const auditRow = await agentRepo.appendAuditLog({
+      canvasId: 'non-existent-foreign-canvas',
+      actorRole: 'editor',
+      eventKind: 'tool_rejected',
+      toolId: 'canvas.read_context',
+      toolVersion: '1.0.0',
+      outcome: 'rejected',
+      errorCode: 'not_found',
+      errorSummary: '越权拒绝 Bearer secret_token_value',
+      payloadSummary: { costMicros: 999_000, apiKey: 'sk-1234567890', note: 'safe' },
+    });
+    assert.equal('costMicros' in auditRow.payloadSummaryJson, false);
+    assert.equal('apiKey' in auditRow.payloadSummaryJson, false);
+    assert.doesNotMatch(auditRow.errorSummary ?? '', /secret_token_value/);
+
+    // 触发器 agent_audit_log_append_only 严禁 UPDATE / DELETE / TRUNCATE
+    const isAppendOnlyErr = (err: unknown) => {
+      const text = err instanceof Error
+        ? `${err.message} ${err.cause instanceof Error ? err.cause.message : ''}`
+        : String(err);
+      return /受控助手审计日志只允许追加/.test(text);
+    };
+    await assert.rejects(
+      () => db.update(agentAuditLog).set({ outcome: 'allowed' }).where(eq(agentAuditLog.id, auditRow.id)),
+      isAppendOnlyErr,
+    );
+    await assert.rejects(
+      () => db.delete(agentAuditLog).where(eq(agentAuditLog.id, auditRow.id)),
+      isAppendOnlyErr,
+    );
+    await assert.rejects(
+      () => pool.query('TRUNCATE TABLE agent_audit_log'),
+      isAppendOnlyErr,
+    );
   });
 });
