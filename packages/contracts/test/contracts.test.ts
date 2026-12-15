@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  ALLOWED_KIND_INTENT, MEDIA_KINDS, NODE_INTENTS, NODE_KINDS, RUN_STATUSES, SHOT_ANGLES,
-  SHOT_SIZES, TASK_STATUSES, bindingSchema, canonicalParamsSchema, engineCapabilitySchema,
-  ledgerEntrySchema, nodeKindSchema, nodeStateSchema, productionRunsResponseSchema,
-  publicEngineCapabilitySchema, publicScriptAnalysisRecordSchema, rawAnalysisOutputSchema,
-  readRuntimeProfile, regionCodeSchema, REVIEW_DECISION_KINDS, REVIEW_TARGET_KINDS,
-  RUBRIC_DIMENSIONS, RUBRIC_RATINGS, runDiagnosticsSchema, runEstimateSchema,
+  ALLOWED_KIND_INTENT, AUTONOMOUS_NODE_KINDS, CANVAS_GROUP_COLORS, MEDIA_KINDS, NODE_INTENTS,
+  NODE_KINDS, RUN_STATUSES, SHOT_ANGLES, SHOT_SIZES, TASK_STATUSES, WRITABLE_INPUT_SLOTS,
+  bindingSchema, canonicalParamsSchema, canvasCommandsRequestSchema, canvasGroupSchema,
+  engineCapabilitySchema, ledgerEntrySchema, nodeKindSchema, nodeStateSchema,
+  productionRunsResponseSchema, publicEngineCapabilitySchema, publicScriptAnalysisRecordSchema,
+  rawAnalysisOutputSchema, readRuntimeProfile, regionCodeSchema, REVIEW_DECISION_KINDS,
+  REVIEW_TARGET_KINDS, RUBRIC_DIMENSIONS, RUBRIC_RATINGS, runDiagnosticsSchema, runEstimateSchema,
   sanitizeDiagnosticText, STRUCTURE_ITEM_KEYS, TASK_RETRY_MODES, toPublicEngineCapability,
 } from '../src/index.ts';
 
@@ -306,4 +307,47 @@ test('阶段二选题分析契约：固定量表枚举、拒绝爆款概率字�
   };
   assert.equal(publicScriptAnalysisRecordSchema.safeParse(publicAnalysis).success, true);
   assert.equal(publicScriptAnalysisRecordSchema.safeParse({ ...publicAnalysis, costMicros: 1000 }).success, false);
+});
+
+test('阶段三画布命令契约：覆盖十类命令、自主节点枚举、分组色彩与越界校验', () => {
+  assert.deepEqual(AUTONOMOUS_NODE_KINDS, ['visual', 'prose', 'sound']);
+  assert.deepEqual(CANVAS_GROUP_COLORS, ['slate', 'sage', 'amber', 'rose', 'indigo']);
+  assert.deepEqual(WRITABLE_INPUT_SLOTS, ['story', 'prompt', 'reference', 'image', 'audio', 'context']);
+
+  const parsed = canvasCommandsRequestSchema.parse({
+    expectedCanvasRev: 1,
+    commands: [
+      { type: 'create_node', nodeId: 'n1', kind: 'prose', intent: 'import', title: '词条', posX: 10, posY: 20 },
+      { type: 'update_node', nodeId: 'n1', title: '新词条', text: '细雨' },
+      { type: 'create_binding', binding: { sourceNodeId: 'n1', targetNodeId: 'n2', inputSlot: 'prompt', position: 0 } },
+      { type: 'delete_binding', sourceNodeId: 'n1', targetNodeId: 'n2', inputSlot: 'prompt' },
+      { type: 'move_nodes', moves: [{ nodeId: 'n1', posX: 30, posY: 40 }] },
+      { type: 'create_group', groupId: 'g1', title: '组一', posX: 0, posY: 0, width: 200, height: 150, nodeIds: ['n1'] },
+      { type: 'update_group', groupId: 'g1', delta: { dx: 10, dy: -10 } },
+      { type: 'delete_group', groupId: 'g1' },
+      { type: 'delete_nodes', nodeIds: ['n1'] },
+      { type: 'restore_nodes', nodes: [{ nodeId: 'n1', posX: 30, posY: 40 }] },
+    ],
+  });
+  assert.equal(parsed.dryRun, false);
+  assert.equal(parsed.commands.length, 10);
+
+  // 拒绝非法自主节点种类、空命令批次、非法 expectedCanvasRev 和越界坐标
+  assert.equal(canvasCommandsRequestSchema.safeParse({ expectedCanvasRev: 1, commands: [] }).success, false);
+  assert.equal(canvasCommandsRequestSchema.safeParse({ expectedCanvasRev: 0, commands: [{ type: 'delete_group', groupId: 'g1' }] }).success, false);
+  assert.equal(canvasCommandsRequestSchema.safeParse({
+    expectedCanvasRev: 1,
+    commands: [{ type: 'create_node', nodeId: 'f1', kind: 'frame', intent: 'draft', title: '非法框', posX: 0, posY: 0 }],
+  }).success, false);
+  assert.equal(canvasCommandsRequestSchema.safeParse({
+    expectedCanvasRev: 1,
+    commands: [{ type: 'move_nodes', moves: [{ nodeId: 'n1', posX: Number.NaN, posY: 0 }] }],
+  }).success, false);
+
+  assert.equal(canvasGroupSchema.safeParse({
+    id: 'g1', canvasId: 'c1', title: '组', color: 'sage', posX: 0, posY: 0, width: 320, height: 240,
+  }).success, true);
+  assert.equal(canvasGroupSchema.safeParse({
+    id: 'g1', canvasId: 'c1', title: '组', color: 'sage', posX: 0, posY: 0, width: 0, height: 240,
+  }).success, false);
 });

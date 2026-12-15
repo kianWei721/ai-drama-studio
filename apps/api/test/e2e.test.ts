@@ -315,12 +315,14 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       const secondMotionUrl = '/nodes/' + encodeURIComponent(secondMotionBefore.id) + '/params';
       await json(secondMotionUrl, { canvasId: canvas.id, params: secondMotionBefore.params, pinned: true }, { method: 'PATCH' });
       assert.equal((await call('/characters/' + tempChar.id, undefined, { method: 'DELETE' })).status, 409);
+      const beforeForce = await json<{ canvas: { rev: number } }>(path);
       const forced = await json<{ deleted: boolean; detachedShotIds: string[] }>(
         '/characters/' + tempChar.id + '?force=true', undefined, { method: 'DELETE' },
       );
       assert.equal(forced.deleted, true);
       assert.deepEqual(forced.detachedShotIds, [secondShot.id]);
-      const afterForce = await json<{ nodes: CanvasNode[] }>(path);
+      const afterForce = await json<{ canvas: { rev: number }; nodes: CanvasNode[] }>(path);
+      assert.equal(afterForce.canvas.rev, beforeForce.canvas.rev + 1);
       const secondKeyframeAfter = afterForce.nodes.find((n) => n.id === secondKeyframeBefore.id)!;
       const secondMotionAfter = afterForce.nodes.find((n) => n.id === secondMotionBefore.id)!;
       assert.equal(secondKeyframeAfter.state.dirty, true);
@@ -911,6 +913,181 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       assert.equal(candAList?.promotedProductionId, p1.production.id);
       const compareAfterPromote = compareCandidatesResponseSchema.parse(await json(`/candidates/compare?ids=${candA},${candB}`));
       assert.equal(compareAfterPromote.candidates[0]?.promotedProductionId, p1.production.id);
+    });
+
+    await t.test('阶段三（F17–F25）：统一画布命令、端口与环校验、分组、乐观锁冲突、RBAC 与重拆镜保护自主节点', async () => {
+      const stageDetail = await json<{
+        canvas: { id: string; rev: number };
+        shots: { id: string }[];
+        nodes: CanvasNode[];
+        bindings: { sourceNodeId: string; targetNodeId: string; inputSlot: string }[];
+        groups: { id: string; title: string }[];
+      }>(path);
+      const cid = stageDetail.canvas.id;
+      let canvasRev = stageDetail.canvas.rev;
+      assert.ok(canvasRev >= 1);
+      const shot0 = stageDetail.shots[0]!;
+      const kfNode = stageDetail.nodes.find((n) => n.sourceShotId === shot0.id && n.slotRole === 'keyframe')!;
+      const scriptNode = stageDetail.nodes.find((n) => n.sourceShotId === shot0.id && n.slotRole === 'script')!;
+      const voiceNode = stageDetail.nodes.find((n) => n.sourceShotId === shot0.id && n.slotRole === 'voice')!;
+      const motionNode = stageDetail.nodes.find((n) => n.sourceShotId === shot0.id && n.slotRole === 'motion')!;
+
+      // 1) reviewer 与跨租户无权调用 /commands（G08）
+      assert.equal((await call(`/canvases/${cid}/commands`, {
+        expectedCanvasRev: canvasRev,
+        commands: [{ type: 'move_nodes', moves: [{ nodeId: kfNode.id, posX: 300, posY: 40 }] }],
+      }, { headers: otherHeaders })).status, 403);
+
+      // 2) 创建镜头级自主节点 + 画布级自主节点 + 合法连线 + 分组
+      const createdCmd = await json<{
+        canvasRev: number;
+        nodes: CanvasNode[];
+        bindings: { sourceNodeId: string; targetNodeId: string; inputSlot: string }[];
+        groups: { id: string; title: string }[];
+      }>(`/canvases/${cid}/commands`, {
+        expectedCanvasRev: canvasRev,
+        commands: [
+          {
+            type: 'create_node', nodeId: 'auto_prompt_1', kind: 'prose', intent: 'import',
+            title: '镜头级自主补充词', text: '潮湿反光地面', sourceShotId: shot0.id, posX: 40, posY: 320,
+          },
+          {
+            type: 'create_node', nodeId: 'auto_prompt_2', kind: 'prose', intent: 'import',
+            title: '画布级全局风格词', text: '胶片颗粒', posX: 40, posY: 460,
+          },
+          {
+            type: 'create_binding',
+            binding: { sourceNodeId: 'auto_prompt_2', targetNodeId: 'auto_prompt_1', inputSlot: 'context', position: 0 },
+          },
+          {
+            type: 'create_binding',
+            binding: { sourceNodeId: 'auto_prompt_1', targetNodeId: kfNode.id, inputSlot: 'prompt', position: 0 },
+          },
+          {
+            type: 'create_group', groupId: 'grp_notes', title: '自主提示组', color: 'sage',
+            posX: 20, posY: 300, width: 280, height: 260, nodeIds: ['auto_prompt_1', 'auto_prompt_2'],
+          },
+        ],
+      });
+      assert.equal(createdCmd.canvasRev, canvasRev + 1);
+      const oldCanvasRev = canvasRev;
+      canvasRev = createdCmd.canvasRev;
+      assert.ok(createdCmd.nodes.some((n) => n.id === 'auto_prompt_1' && n.sourceShotId === shot0.id && !n.slotRole));
+      assert.ok(createdCmd.groups.some((g) => g.id === 'grp_notes'));
+
+      // 3) 乐观锁冲突返回 409 canvas_rev_conflict + serverRev（F24）
+      const conflictRes = await call(`/canvases/${cid}/commands`, {
+        expectedCanvasRev: oldCanvasRev,
+        commands: [{ type: 'move_nodes', moves: [{ nodeId: 'auto_prompt_1', posX: 99, posY: 399 }] }],
+      });
+      assert.equal(conflictRes.status, 409);
+      const conflictBody = await conflictRes.json() as { code: string; details?: { serverRev: number } };
+      assert.equal(conflictBody.code, 'canvas_rev_conflict');
+      assert.equal(conflictBody.details?.serverRev, canvasRev);
+
+      // 4) 拒绝成环（G05）、拒绝端口类型不符（F19）、拒绝删受管主干连线与受管节点（F18/F20）
+      const cycleRes = await call(`/canvases/${cid}/commands`, {
+        expectedCanvasRev: canvasRev,
+        commands: [{
+          type: 'create_binding',
+          binding: { sourceNodeId: 'auto_prompt_1', targetNodeId: 'auto_prompt_2', inputSlot: 'context', position: 0 },
+        }],
+      });
+      assert.equal(cycleRes.status, 409);
+      assert.equal((await cycleRes.json() as { code: string }).code, 'cycle_detected');
+
+      const mismatchRes = await call(`/canvases/${cid}/commands`, {
+        expectedCanvasRev: canvasRev,
+        commands: [{
+          type: 'create_binding',
+          binding: { sourceNodeId: voiceNode.id, targetNodeId: kfNode.id, inputSlot: 'reference', position: 0 },
+        }],
+      });
+      assert.equal(mismatchRes.status, 400);
+      assert.equal((await mismatchRes.json() as { code: string }).code, 'port_type_mismatch');
+
+      for (const [sId, tId, slot] of [
+        [scriptNode.id, kfNode.id, 'story'],
+        [kfNode.id, motionNode.id, 'image'],
+        [voiceNode.id, motionNode.id, 'audio'],
+      ] as const) {
+        const delProtected = await call(`/canvases/${cid}/commands`, {
+          expectedCanvasRev: canvasRev,
+          commands: [{ type: 'delete_binding', sourceNodeId: sId, targetNodeId: tId, inputSlot: slot }],
+        });
+        assert.equal(delProtected.status, 409);
+        assert.equal((await delProtected.json() as { code: string }).code, 'managed_binding_protected');
+      }
+
+      // 5) dryRun 删除预览不改图；真删除自主节点后无悬空绑定；restore_nodes 恢复
+      const dryDel = await json<{ dryRun: boolean; canvasRev: number; preview: { deletedNodeIds: string[]; removedBindings: unknown[] } }>(
+        `/canvases/${cid}/commands`,
+        { expectedCanvasRev: canvasRev, dryRun: true, commands: [{ type: 'delete_nodes', nodeIds: ['auto_prompt_1'] }] },
+      );
+      assert.equal(dryDel.dryRun, true);
+      assert.equal(dryDel.canvasRev, canvasRev);
+      assert.deepEqual(dryDel.preview.deletedNodeIds, ['auto_prompt_1']);
+      assert.equal(dryDel.preview.removedBindings.length, 2);
+
+      const delOk = await json<{ canvasRev: number; bindings: { sourceNodeId: string; targetNodeId: string }[] }>(
+        `/canvases/${cid}/commands`,
+        { expectedCanvasRev: canvasRev, commands: [{ type: 'delete_nodes', nodeIds: ['auto_prompt_1'] }] },
+      );
+      canvasRev = delOk.canvasRev;
+      assert.equal(delOk.bindings.some((b) => b.sourceNodeId === 'auto_prompt_1' || b.targetNodeId === 'auto_prompt_1'), false);
+
+      const restoredOk = await json<{ canvasRev: number; nodes: CanvasNode[]; bindings: { sourceNodeId: string; targetNodeId: string; inputSlot: string }[] }>(
+        `/canvases/${cid}/commands`,
+        {
+          expectedCanvasRev: canvasRev,
+          commands: [{
+            type: 'restore_nodes',
+            nodes: [{ nodeId: 'auto_prompt_1', posX: 50, posY: 330, groupId: 'grp_notes' }],
+            bindings: [{ sourceNodeId: 'auto_prompt_2', targetNodeId: 'auto_prompt_1', inputSlot: 'context', position: 0 }],
+          }],
+        },
+      );
+      canvasRev = restoredOk.canvasRev;
+      assert.ok(restoredOk.nodes.some((n) => n.id === 'auto_prompt_1'));
+      assert.ok(restoredOk.bindings.some((b) => b.sourceNodeId === 'auto_prompt_2' && b.targetNodeId === 'auto_prompt_1'));
+
+      // 6) 整集重拆镜绝不误删自主节点，镜头级自主节点（含已软删节点）自动转为画布级且保留内部绑定（G06 + 决策 2A + P1-5）
+      const createdBeforeResplit = await json<{ canvasRev: number }>(`/canvases/${cid}/commands`, {
+        expectedCanvasRev: canvasRev,
+        commands: [{
+          type: 'create_node', nodeId: 'auto_deleted_before_resplit', kind: 'prose', intent: 'import',
+          title: '重拆镜前删除的镜头级节点', text: '旧镜备注', sourceShotId: shot0.id, posX: 80, posY: 520,
+        }],
+      });
+      const softDelShotAuto = await json<{ canvasRev: number }>(`/canvases/${cid}/commands`, {
+        expectedCanvasRev: createdBeforeResplit.canvasRev,
+        commands: [{ type: 'delete_nodes', nodeIds: ['auto_deleted_before_resplit'] }],
+      });
+      canvasRev = softDelShotAuto.canvasRev;
+
+      const resplit = await json<{ nodes: CanvasNode[]; bindings: { sourceNodeId: string; targetNodeId: string }[] }>(
+        path + '/split',
+        { storyText: '黎明微光照亮渡口，旧钟楼停止转动，邮差收起信封踏上归途。', targetDurationSeconds: 9 },
+      );
+      const keptAuto1 = resplit.nodes.find((n) => n.id === 'auto_prompt_1');
+      const keptAuto2 = resplit.nodes.find((n) => n.id === 'auto_prompt_2');
+      assert.ok(keptAuto1, '重拆镜不应删除镜头级自主节点');
+      assert.equal(keptAuto1.sourceShotId, undefined, '原镜头级自主节点应自动转为画布级');
+      assert.ok(keptAuto2, '重拆镜不应删除画布级自主节点');
+      assert.ok(resplit.bindings.some((b) => b.sourceNodeId === 'auto_prompt_2' && b.targetNodeId === 'auto_prompt_1'));
+
+      // 重拆镜后恢复旧镜头级已删自主节点，sourceShotId 必须已清为 undefined（无悬空旧镜头引用）
+      const afterResplitDetail = await json<{ canvas: { rev: number } }>(path);
+      const restoredAfterResplit = await json<{ canvasRev: number; nodes: CanvasNode[] }>(
+        `/canvases/${cid}/commands`,
+        {
+          expectedCanvasRev: afterResplitDetail.canvas.rev,
+          commands: [{ type: 'restore_nodes', nodes: [{ nodeId: 'auto_deleted_before_resplit', posX: 90, posY: 530 }] }],
+        },
+      );
+      const revivedNode = restoredAfterResplit.nodes.find((n) => n.id === 'auto_deleted_before_resplit');
+      assert.ok(revivedNode);
+      assert.equal(revivedNode.sourceShotId, undefined);
     });
   } finally {
     await Promise.all(children.map(async (child) => {

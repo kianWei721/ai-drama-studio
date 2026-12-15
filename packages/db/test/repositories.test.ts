@@ -3,9 +3,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { Redis } from 'ioredis';
 import { and, eq } from 'drizzle-orm';
+import { GraphCommandValidationError } from '@ai-drama-studio/domain';
 import {
-  AssetRepository, AuthRepository, bootstrapSchema, createDb, createDbPool, createRedisRunTokenStore, ExecutionRepository,
-  IntakeRepository, LedgerRepository, LOCAL_TENANT_ID, PlanRepository, StageRepository, summarizeRunStatus,
+  AssetRepository, AuthRepository, bootstrapSchema, CanvasRevConflictError, createDb, createDbPool,
+  createRedisRunTokenStore, ExecutionRepository, IntakeRepository,
+  LedgerRepository, LOCAL_TENANT_ID, PlanRepository, StageRepository, summarizeRunStatus,
   blob, ledger, nodeTask, run,
 } from '../src/index.ts';
 import type { Db, RepositoryScope, RunSubmission, RunTokenStore } from '../src/index.ts';
@@ -87,10 +89,10 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     return { plan, stage, execution, billing, production, episode, shot, canvas, request };
   }
 
-  test('并发引导得到二十七张业务表，并启用指针外键、追加流水触发器与 M2/M3/阶段二仓储', async () => {
+  test('并发引导得到二十八张业务表，并启用指针外键、追加流水触发器与全阶段仓储', async () => {
     const result = await pool.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public' order by tablename");
     assert.deepEqual(result.rows.map(({ tablename }) => tablename), [
-      'app_user', 'artifact', 'blob', 'canvas', 'character', 'character_variant', 'episode', 'ledger', 'look',
+      'app_user', 'artifact', 'blob', 'canvas', 'canvas_group', 'character', 'character_variant', 'episode', 'ledger', 'look',
       'membership', 'node', 'node_binding', 'node_state', 'node_task', 'place', 'production', 'prop', 'run',
       'script_analysis', 'script_candidate', 'script_review_decision', 'script_revision',
       'shot', 'shot_cast', 'shot_cast_item', 'tenant', 'user_session',
@@ -571,5 +573,135 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     });
     assert.equal(promoted.promotedProductionId, prod.id);
     assert.equal((await intake.getCandidate(candidate.id))?.status, 'promoted');
+  });
+
+  test('阶段三画布命令仓储：canvas.rev 乐观锁、自主节点、分组、删除恢复保留产物与跨租户隔离', async () => {
+    const env = await fixture(scope, 'stage3-commands');
+    const initial = await env.stage.getCanvas(env.canvas.id);
+    assert.ok(initial);
+    const rev0 = Number(initial.canvas.rev);
+
+    // 1) dryRun 预览零写入且不推进 canvas.rev
+    const previewRes = await env.stage.applyCanvasCommands(env.canvas.id, {
+      expectedCanvasRev: rev0,
+      dryRun: true,
+      commands: [
+        { type: 'create_node', nodeId: 'auto-1', kind: 'prose', intent: 'import', title: '自主节点', text: '备注', sourceShotId: env.shot.id, posX: 120, posY: 220 },
+      ],
+    });
+    assert.equal(previewRes.dryRun, true);
+    assert.equal(previewRes.canvasRev, rev0);
+    assert.deepEqual(previewRes.preview.createdNodeIds, ['auto-1']);
+    assert.equal((await env.stage.getCanvas(env.canvas.id))?.nodes.some((n) => n.id === 'auto-1'), false);
+
+    // 2) 真实提交：建自主节点 + 建分组 + 连线
+    const applyRes = await env.stage.applyCanvasCommands(env.canvas.id, {
+      expectedCanvasRev: rev0,
+      commands: [
+        { type: 'create_node', nodeId: 'auto-1', kind: 'prose', intent: 'import', title: '自主镜头备注', text: '测试', sourceShotId: env.shot.id, posX: 120, posY: 220 },
+        { type: 'create_group', groupId: 'grp-a', title: '测试分组', color: 'indigo', posX: 80, posY: 180, width: 300, height: 200, nodeIds: ['auto-1'] },
+      ],
+    });
+    assert.equal(applyRes.canvasRev, rev0 + 1);
+
+    // 3) 乐观锁冲突：传入旧 rev0 必须抛出 CanvasRevConflictError 并附 serverRev
+    await assert.rejects(
+      env.stage.applyCanvasCommands(env.canvas.id, {
+        expectedCanvasRev: rev0,
+        commands: [{ type: 'move_nodes', moves: [{ nodeId: 'auto-1', posX: 200, posY: 300 }] }],
+      }),
+      (err: unknown) => err instanceof CanvasRevConflictError && err.serverRev === rev0 + 1,
+    );
+
+    // 4) 删除自主节点后通过 restore_nodes 恢复并保持原有 node_state.rev 不重置
+    const delRes = await env.stage.applyCanvasCommands(env.canvas.id, {
+      expectedCanvasRev: rev0 + 1,
+      commands: [{ type: 'delete_nodes', nodeIds: ['auto-1'] }],
+    });
+    assert.equal((await env.stage.getCanvas(env.canvas.id))?.nodes.some((n) => n.id === 'auto-1'), false);
+    const restoreRes = await env.stage.applyCanvasCommands(env.canvas.id, {
+      expectedCanvasRev: delRes.canvasRev,
+      commands: [{ type: 'restore_nodes', nodes: [{ nodeId: 'auto-1', posX: 180, posY: 260, groupId: 'grp-a' }] }],
+    });
+    const afterRestore = await env.stage.getCanvas(env.canvas.id);
+    const restoredNode = afterRestore?.nodes.find((n) => n.id === 'auto-1');
+    assert.ok(restoredNode);
+    assert.equal(restoredNode.posX, 180);
+    assert.equal(restoredNode.groupId, 'grp-a');
+    assert.equal(afterRestore?.groups[0]?.id, 'grp-a');
+
+    // 5) 跨租户调用返回不存在（G08），且不同租户可使用相同 groupId（复合主键隔离 P0-1）
+    await assert.rejects(
+      new StageRepository(db, other).applyCanvasCommands(env.canvas.id, {
+        expectedCanvasRev: restoreRes.canvasRev,
+        commands: [{ type: 'delete_group', groupId: 'grp-a' }],
+      }),
+      /不存在/,
+    );
+    const otherEnv = await fixture(other, 'stage3-other-tenant-group');
+    const otherInitial = await otherEnv.stage.getCanvas(otherEnv.canvas.id);
+    const otherGrp = await otherEnv.stage.applyCanvasCommands(otherEnv.canvas.id, {
+      expectedCanvasRev: Number(otherInitial!.canvas.rev),
+      commands: [{ type: 'create_group', groupId: 'grp-a', title: '租户二同名分组', color: 'sage', posX: 0, posY: 0, width: 200, height: 150, nodeIds: [] }],
+    });
+    assert.equal(otherGrp.canvasRev, Number(otherInitial!.canvas.rev) + 1);
+
+    // 6) 软删分组或自主节点后复用同 ID 必须在模拟期返回 409 而非撞主键 500（P0-1 / P1-3）
+    const delGrpAndNode = await env.stage.applyCanvasCommands(env.canvas.id, {
+      expectedCanvasRev: restoreRes.canvasRev,
+      commands: [
+        { type: 'delete_group', groupId: 'grp-a' },
+        { type: 'delete_nodes', nodeIds: ['auto-1'] },
+      ],
+    });
+    await assert.rejects(
+      env.stage.applyCanvasCommands(env.canvas.id, {
+        expectedCanvasRev: delGrpAndNode.canvasRev,
+        dryRun: true,
+        commands: [{ type: 'create_group', groupId: 'grp-a', title: '复用旧组', color: 'slate', posX: 0, posY: 0, width: 100, height: 100, nodeIds: [] }],
+      }),
+      (err: unknown) => err instanceof GraphCommandValidationError && err.code === 'group_already_exists',
+    );
+    await assert.rejects(
+      env.stage.applyCanvasCommands(env.canvas.id, {
+        expectedCanvasRev: delGrpAndNode.canvasRev,
+        dryRun: true,
+        commands: [{ type: 'create_node', nodeId: 'auto-1', kind: 'prose', intent: 'import', title: '复用旧节点', text: '', posX: 0, posY: 0 }],
+      }),
+      (err: unknown) => err instanceof GraphCommandValidationError && err.code === 'node_already_exists',
+    );
+
+    // 7) 同批次组合命令差量落库：restore + update、delete_binding + create_binding、create + delete + restore（P0-2）
+    const comboRes = await env.stage.applyCanvasCommands(env.canvas.id, {
+      expectedCanvasRev: delGrpAndNode.canvasRev,
+      commands: [
+        { type: 'restore_nodes', nodes: [{ nodeId: 'auto-1', posX: 60, posY: 70 }] },
+        { type: 'update_node', nodeId: 'auto-1', title: '恢复后即改标题', text: '恢复后新正文' },
+        { type: 'create_node', nodeId: 'ephemeral-1', kind: 'prose', intent: 'import', title: '瞬态节点', text: 'ok', posX: 10, posY: 10 },
+        { type: 'delete_nodes', nodeIds: ['ephemeral-1'] },
+        { type: 'restore_nodes', nodes: [{ nodeId: 'ephemeral-1', posX: 33, posY: 44 }] },
+        { type: 'create_binding', binding: { sourceNodeId: 'auto-1', targetNodeId: 'ephemeral-1', inputSlot: 'context', position: 0 } },
+        { type: 'delete_binding', sourceNodeId: 'auto-1', targetNodeId: 'ephemeral-1', inputSlot: 'context' },
+        { type: 'create_binding', binding: { sourceNodeId: 'auto-1', targetNodeId: 'ephemeral-1', inputSlot: 'context', position: 1 } },
+      ],
+    });
+    const afterCombo = await env.stage.getCanvas(env.canvas.id);
+    const updatedRestored = afterCombo?.nodes.find((n) => n.id === 'auto-1');
+    assert.equal(updatedRestored?.title, '恢复后即改标题');
+    assert.equal(updatedRestored?.text, '恢复后新正文');
+    assert.equal(updatedRestored?.state.rev, 1);
+    assert.equal(afterCombo?.nodes.find((n) => n.id === 'ephemeral-1')?.posX, 33);
+    assert.ok(afterCombo?.bindings.some((b) => b.sourceNodeId === 'auto-1' && b.targetNodeId === 'ephemeral-1' && b.position === 1));
+
+    // 同批删再重建已有绑定（改 position 与同 position）零 23505
+    await env.stage.applyCanvasCommands(env.canvas.id, {
+      expectedCanvasRev: comboRes.canvasRev,
+      commands: [
+        { type: 'delete_binding', sourceNodeId: 'auto-1', targetNodeId: 'ephemeral-1', inputSlot: 'context' },
+        { type: 'create_binding', binding: { sourceNodeId: 'auto-1', targetNodeId: 'ephemeral-1', inputSlot: 'context', position: 2 } },
+      ],
+    });
+    const afterRebind = await env.stage.getCanvas(env.canvas.id);
+    assert.ok(afterRebind?.bindings.some((b) => b.sourceNodeId === 'auto-1' && b.targetNodeId === 'ephemeral-1' && b.position === 2));
   });
 });
