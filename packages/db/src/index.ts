@@ -5,7 +5,9 @@ export { AuthRepository, hashPassword, hashSessionToken, normalizeEmail, verifyP
 export type { SessionPrincipal } from './auth-repository.ts';
 export { PlanRepository, LOCAL_TENANT_ID } from './plan-repository.ts';
 export { AssetRepository } from './asset-repository.ts';
-export { StageRepository } from './stage-repository.ts';
+export {
+  CanvasRevConflictError, CanvasRunActiveError, StageRepository,
+} from './stage-repository.ts';
 export { ExecutionRepository, summarizeRunStatus, updateRunStatus } from './execution-repository.ts';
 export type { RunSubmission, RunTokenStore } from './execution-repository.ts';
 export { createRedisRunTokenStore } from './redis-run-tokens.ts';

@@ -1,4 +1,4 @@
-import { bindingSchema } from '@ai-drama-studio/contracts';
+import { bindingSchema, canvasGroupSchema } from '@ai-drama-studio/contracts';
 import type { Shot } from '@ai-drama-studio/contracts';
 import type { CanvasNode } from '@ai-drama-studio/domain';
 import type { StageRepository, episode, shot } from '@ai-drama-studio/db';
@@ -6,12 +6,15 @@ import type { StageRepository, episode, shot } from '@ai-drama-studio/db';
 type Graph = NonNullable<Awaited<ReturnType<StageRepository['getCanvas']>>>;
 
 export function wireNode(row: Graph['nodes'][number]): CanvasNode {
-  const { id, kind, intent, title, text, params, sourceShotId, slotRole, engineRef, state } = row;
+  const { id, kind, intent, title, text, params, sourceShotId, slotRole, engineRef, posX, posY, groupId, state } = row;
   const { rev, dirty, pinned, consumed, status, primaryArtifactId } = state;
   return {
     id, kind, intent, title, text, params,
     ...(sourceShotId && { sourceShotId }), ...(slotRole && { slotRole }), ...(engineRef && { engineRef }),
-    state: { rev, dirty, pinned, consumed, status, primaryArtifactId },
+    posX: posX ?? null,
+    posY: posY ?? null,
+    groupId: groupId ?? null,
+    state: { rev: Number(rev), dirty, pinned, consumed, status, primaryArtifactId },
   };
 }
 
@@ -26,6 +29,11 @@ export function wireEpisode({ id, productionId, title, targetDurationMs, aspectR
 }
 
 export function wireGraph(graph: Graph) {
-  return { nodes: graph.nodes.map(wireNode), bindings: graph.bindings.map(({ sourceNodeId, targetNodeId, inputSlot, position }) =>
-    bindingSchema.parse({ sourceNodeId, targetNodeId, inputSlot, position })) };
+  return {
+    canvasRev: Number(graph.canvas.rev),
+    nodes: graph.nodes.map(wireNode),
+    bindings: graph.bindings.map(({ sourceNodeId, targetNodeId, inputSlot, position }) =>
+      bindingSchema.parse({ sourceNodeId, targetNodeId, inputSlot, position })),
+    groups: graph.groups.map((g) => canvasGroupSchema.parse(g)),
+  };
 }

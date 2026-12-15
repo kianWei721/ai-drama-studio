@@ -1,6 +1,6 @@
 import { Body, Controller, Get, HttpException, Inject, Injectable, Module, Param, Patch, Post, Req } from '@nestjs/common';
 import type { FastifyRequest } from 'fastify';
-import { and, asc, eq, inArray, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   AssetRepository, PlanRepository, StageRepository, artifact, character, canvas, episode, node, nodeBinding, nodeState, run, shot, shotCast, shotCastItem,
@@ -182,7 +182,7 @@ class ProductionController {
       const stage = await new StageRepository(db, scope).createCanvas({ productionId: production.id, title: input.title });
       return {
         production: { id: production.id, title: production.title }, episode: wireEpisode(createdEpisode),
-        canvas: { id: stage.id, productionId: production.id, episodeId: createdEpisode.id },
+        canvas: { id: stage.id, productionId: production.id, episodeId: createdEpisode.id, rev: Number(stage.rev) },
       };
     });
   }
@@ -213,7 +213,7 @@ class ProductionController {
         })),
         activeRun: active ? { runId: active.id, scopeNodeIds: active.scopeJson, status: active.status, demo: false } : null,
         production: { id, title: result.production.title }, episode: wireEpisode(result.episode),
-        canvas: { id: result.canvas.id, productionId: id, episodeId: result.episode.id },
+        canvas: { id: result.canvas.id, productionId: id, episodeId: result.episode.id, rev: Number(graph.canvas.rev) },
         shots, ...wireGraph(graph),
       };
     }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
@@ -236,14 +236,23 @@ class ProductionController {
       const previous = await plan.listShots(result.episode.id);
       const previousIds = previous.map(({ id }) => id);
       if (previousIds.length) {
+        // 仅检查和软删受管槽位节点（slotRole IS NOT NULL），绝不误删用户自主节点（G06 + 决策 2A）。
         const [lockedState] = await db.select({ id: nodeState.nodeId }).from(nodeState).innerJoin(node, and(
           liveScope(node, scope), eq(node.canvasId, nodeState.canvasId), eq(node.id, nodeState.nodeId),
         )).where(and(liveScope(nodeState, scope), eq(nodeState.canvasId, canvasId), eq(nodeState.pinned, true),
-          inArray(node.sourceShotId, previousIds))).limit(1);
+          isNotNull(node.slotRole), inArray(node.sourceShotId, previousIds))).limit(1);
         if (lockedState) apiError(409, 'pinned_node', '请先解锁该集的受管节点');
         const deletedAt = new Date();
-        const removed = await db.update(node).set({ deletedAt }).where(and(liveScope(node, scope),
-          eq(node.canvasId, canvasId), inArray(node.sourceShotId, previousIds))).returning({ id: node.id });
+        // 原归属旧镜头的自主节点（含已软删行，防后续 restore_nodes 复活悬空 sourceShotId）自动转为画布级自主节点（sourceShotId = null），保留节点及其内部连线与历史产物。
+        await db.update(node).set({ sourceShotId: null }).where(and(
+          eq(node.tenantId, scope.tenantId),
+          eq(node.region, scope.region),
+          eq(node.canvasId, canvasId),
+          isNull(node.slotRole),
+          inArray(node.sourceShotId, previousIds),
+        ));
+        const removed = await db.update(node).set({ deletedAt, groupId: null }).where(and(liveScope(node, scope),
+          eq(node.canvasId, canvasId), isNotNull(node.slotRole), inArray(node.sourceShotId, previousIds))).returning({ id: node.id });
         const ids = removed.map(({ id }) => id);
         if (ids.length) {
           await db.update(nodeBinding).set({ deletedAt }).where(and(liveScope(nodeBinding, scope), eq(nodeBinding.canvasId, canvasId),
@@ -446,6 +455,8 @@ class ShotsController {
         && (nextImageSlice + nextVideoSlice) !== binding.promptDigest) {
         await assets.saveShotCast(shotId, { ...binding, promptDigest: nextImageSlice + nextVideoSlice });
       }
+      await db.update(canvas).set({ rev: sql`${canvas.rev} + 1` })
+        .where(and(liveScope(canvas, scope), eq(canvas.id, canvasRow.id)));
       return { shot: wiredShot, nodes: updatedManaged };
     });
   }

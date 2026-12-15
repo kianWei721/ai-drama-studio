@@ -29,6 +29,13 @@
       "when": 1797273304736,
       "tag": "0003_stage2_intake_analysis",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797306983155,
+      "tag": "0004_stage3_canvas_editor",
+      "breakpoints": true
     }
   ]
 }

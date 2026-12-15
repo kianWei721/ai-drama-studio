@@ -31,8 +31,14 @@ export type ResolvedRequestContext = {
 
 const CONTEXT_SYMBOL = Symbol('studio.request.context');
 
-export function apiError(status: number, code: string, message: string, retryable = status >= 500): never {
-  throw new HttpException({ code, message, retryable }, status);
+export function apiError(
+  status: number,
+  code: string,
+  message: string,
+  retryable = status >= 500,
+  details?: Record<string, unknown>,
+): never {
+  throw new HttpException({ code, message, retryable, ...(details ? { details } : {}) }, status);
 }
 
 export function parse<T>(schema: { safeParse(input: unknown): { success: true; data: T } | { success: false } }, input: unknown): T {

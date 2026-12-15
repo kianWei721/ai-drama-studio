@@ -3,6 +3,7 @@ export { computeShotBudget, normalizeShotDurations } from './shot-durations.ts';
 export { composeShotPrompt, DIRECTOR_PRESETS } from './prompt-engine.ts';
 export type { CastSubject, DirectorPresetSpec, PromptComposeInput } from './prompt-engine.ts';
 export * from './intake-analysis.ts';
+export * from './canvas-commands.ts';
 export type { ShotBudget } from '@ai-drama-studio/contracts';
 import type {
   Binding, CanonicalParams, Currency, EngineCapability, EngineRef,
@@ -76,6 +77,9 @@ export type CanvasNode = {
   text: string;
   params: CanonicalParams;
   engineRef?: EngineRef;
+  posX?: number | null;
+  posY?: number | null;
+  groupId?: string | null;
   state: NodeState;
 };
 

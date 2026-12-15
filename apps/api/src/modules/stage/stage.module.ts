@@ -5,11 +5,16 @@ import { Body, Controller, Get, Inject, Module, Param, Patch, Post, Query, Req, 
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { and, eq, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
-import { AssetRepository, StageRepository, blob, canvas, run, node as stageNode } from '@ai-drama-studio/db';
-import { TERMINAL_RUN_STATUSES, canonicalParamsSchema, engineRefSchema } from '@ai-drama-studio/contracts';
+import {
+  AssetRepository, CanvasRevConflictError, CanvasRunActiveError, StageRepository, blob, canvas, run, node as stageNode,
+} from '@ai-drama-studio/db';
+import {
+  TERMINAL_RUN_STATUSES, canonicalParamsSchema, canvasCommandsRequestSchema, engineRefSchema,
+} from '@ai-drama-studio/contracts';
+import { GraphCommandValidationError } from '@ai-drama-studio/domain';
 import { detectBlobMediaType } from '@ai-drama-studio/adapters-region';
 import { liveScope } from '@ai-drama-studio/worker';
-import { wireNode } from '../../serializers.ts';
+import { wireGraph, wireNode } from '../../serializers.ts';
 import { apiError, found, parse, Studio } from '../../studio.module.ts';
 
 const uploadImageSchema = z.strictObject({
@@ -155,5 +160,50 @@ class BlobController {
   }
 }
 
-@Module({ controllers: [NodesController, BlobController] })
+@Controller('canvases')
+class CanvasController {
+  constructor(@Inject(Studio) private readonly studio: Studio) {}
+
+  @Post(':canvasId/commands')
+  async applyCommands(@Req() request: FastifyRequest, @Param('canvasId') canvasId: string, @Body() body: unknown) {
+    const input = parse(canvasCommandsRequestSchema, body);
+    const scope = await this.studio.scope(request);
+    const engineMediaKindById = new Map(
+      this.studio.config.ports.vendorAdapterRegistry.list().map((entry) => [entry.engineId, entry.mediaKind]),
+    );
+    const repo = new StageRepository(this.studio.db, scope);
+    try {
+      const result = await repo.applyCanvasCommands(canvasId, {
+        expectedCanvasRev: input.expectedCanvasRev,
+        dryRun: input.dryRun,
+        commands: input.commands,
+        engineMediaKindById,
+      });
+      if (result.dryRun) {
+        return result;
+      }
+      const updated = found(await repo.getCanvas(canvasId), '画布');
+      return {
+        ...result,
+        ...wireGraph(updated),
+      };
+    } catch (error) {
+      if (error instanceof CanvasRevConflictError) {
+        apiError(409, 'canvas_rev_conflict', error.message, false, { serverRev: error.serverRev });
+      }
+      if (error instanceof CanvasRunActiveError) {
+        apiError(409, 'run_active', error.message, true);
+      }
+      if (error instanceof GraphCommandValidationError) {
+        apiError(error.status, error.code, error.message);
+      }
+      if (error instanceof Error && error.message.endsWith('不存在')) {
+        apiError(404, 'not_found', error.message);
+      }
+      throw error;
+    }
+  }
+}
+
+@Module({ controllers: [NodesController, CanvasController, BlobController] })
 export class StageModule {}

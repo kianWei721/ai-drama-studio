@@ -237,6 +237,7 @@ class CharactersController {
         const plan = new PlanRepository(db, scope);
         const remainingChars = await repo.listCharacters(existing.productionId);
         const charMap = new Map(remainingChars.map((c) => [c.id, c]));
+        let mutatedCanvasNodes = false;
         for (const shotId of detached) {
           const shotRow = await plan.getShot(shotId);
           const binding = await repo.getShotCast(shotId);
@@ -345,6 +346,7 @@ class CharactersController {
                 eq(node.canvasId, stageRow.id),
                 eq(node.id, row.id),
               ));
+              mutatedCanvasNodes = true;
               if (managed && recomposed) {
                 const slice = hashKey(recomposed.slice(0, 8000)).slice(0, 32);
                 if (isKeyframe) nextImageSlice = slice;
@@ -364,6 +366,10 @@ class CharactersController {
               .set({ promptDigest: nextImageSlice + nextVideoSlice })
               .where(and(liveScope(shotCast, scope), eq(shotCast.shotId, shotId)));
           }
+        }
+        if (mutatedCanvasNodes) {
+          await db.update(canvas).set({ rev: sql`${canvas.rev} + 1` })
+            .where(and(liveScope(canvas, scope), eq(canvas.id, stageRow.id)));
         }
       }
       return detached;

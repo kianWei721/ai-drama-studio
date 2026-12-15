@@ -1,17 +1,17 @@
 import { newEntityId } from './entity-id.ts';
 import { sql } from 'drizzle-orm';
 import {
-  bigint, boolean, check, foreignKey, index, integer, jsonb, pgEnum, pgTable,
+  bigint, boolean, check, doublePrecision, foreignKey, index, integer, jsonb, pgEnum, pgTable,
   primaryKey, text, timestamp, unique, uniqueIndex, varchar,
 } from 'drizzle-orm/pg-core';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
-  ALLOWED_KIND_INTENT, ANALYSIS_STATUSES, CANDIDATE_STATUSES, CURRENCIES, MEDIA_KINDS, MEMBERSHIP_ROLES,
+  ALLOWED_KIND_INTENT, ANALYSIS_STATUSES, CANDIDATE_STATUSES, CANVAS_GROUP_COLORS, CURRENCIES, MEDIA_KINDS, MEMBERSHIP_ROLES,
   NODE_INTENTS, NODE_KINDS, REGION_CODES, REVIEW_DECISION_KINDS, REVIEW_TARGET_KINDS, RUN_STATUSES,
   SHOT_ANGLES, SHOT_SIZES, SHOT_SLOT_ROLES, SHOT_STATUSES, TASK_STATUSES,
 } from '@ai-drama-studio/contracts';
 import type {
-  AnalysisStatus, AnalysisValidationSummary, CandidateStatus, CanonicalParams, ConsumedRevision, Currency,
+  AnalysisStatus, AnalysisValidationSummary, CandidateStatus, CanonicalParams, CanvasGroupColor, ConsumedRevision, Currency,
   DirectorPresetId, EngineRef, PromotionMeta, ReviewDecisionKind, ReviewDecisionOverride, ReviewTargetKind,
   VerifiedAnalysisResult,
 } from '@ai-drama-studio/contracts';
@@ -186,9 +186,31 @@ export const canvas = pgTable('canvas', {
   ...scopedColumns(),
   productionId: text('production_id').notNull(),
   title: varchar('title', { length: 200 }).notNull(),
+  rev: bigint('rev', { mode: 'number' }).notNull().default(1),
 }, (t) => [
   scopedUnique('canvas_scope_key', t, t.id),
   scopedForeignKey('canvas_production_fk', t, production, t.productionId, production.id),
+  check('canvas_rev_check', sql`${t.rev} between 1 and 9007199254740991`),
+]);
+
+export const canvasGroup = pgTable('canvas_group', {
+  id: text('id').$defaultFn(newEntityId).notNull(),
+  ...scopedColumns(),
+  canvasId: text('canvas_id').notNull(),
+  title: varchar('title', { length: 200 }).notNull(),
+  color: varchar('color', { length: 32 }).$type<CanvasGroupColor>().notNull().default('slate'),
+  posX: doublePrecision('pos_x').notNull(),
+  posY: doublePrecision('pos_y').notNull(),
+  width: doublePrecision('width').notNull(),
+  height: doublePrecision('height').notNull(),
+}, (t) => [
+  primaryKey({ name: 'canvas_group_canvas_pk', columns: [t.tenantId, t.region, t.canvasId, t.id] }),
+  scopedForeignKey('canvas_group_canvas_fk', t, canvas, t.canvasId, canvas.id),
+  check('canvas_group_color_check', sql`${t.color} in (${sql.join(
+    CANVAS_GROUP_COLORS.map((c) => sql.raw(`'${c}'`)), sql`, `,
+  )})`),
+  check('canvas_group_size_check', sql`${t.width} > 0 and ${t.width} <= 1000000 and ${t.height} > 0 and ${t.height} <= 1000000`),
+  check('canvas_group_pos_check', sql`${t.posX} between -1000000 and 1000000 and ${t.posY} between -1000000 and 1000000`),
 ]);
 
 export const node = pgTable('node', {
@@ -204,12 +226,25 @@ export const node = pgTable('node', {
   text: text('text').notNull().default(''),
   engineRef: jsonb('engine_ref').$type<EngineRef>(),
   params: jsonb('params').$type<CanonicalParams>().notNull().default({}),
+  posX: doublePrecision('pos_x'),
+  posY: doublePrecision('pos_y'),
+  groupId: text('group_id'),
 }, (t) => [
   primaryKey({ name: 'node_canvas_pk', columns: [t.tenantId, t.region, t.canvasId, t.id] }),
   scopedForeignKey('node_canvas_fk', t, canvas, t.canvasId, canvas.id),
   scopedForeignKey('node_shot_fk', t, shot, t.sourceShotId, shot.id),
-  uniqueIndex('node_managed_slot_key').on(t.canvasId, t.sourceShotId, t.slotRole).where(sql`${t.deletedAt} is null`),
-  check('node_managed_slot_check', sql`(${t.sourceShotId} is null) = (${t.slotRole} is null)`),
+  foreignKey({
+    name: 'node_group_fk',
+    columns: [t.tenantId, t.region, t.canvasId, t.groupId],
+    foreignColumns: [canvasGroup.tenantId, canvasGroup.region, canvasGroup.canvasId, canvasGroup.id],
+  }),
+  uniqueIndex('node_managed_slot_key').on(t.canvasId, t.sourceShotId, t.slotRole)
+    .where(sql`${t.deletedAt} is null and ${t.slotRole} is not null`),
+  check('node_managed_slot_check', sql`(${t.slotRole} is null or ${t.sourceShotId} is not null)`),
+  check('node_pos_pair_check', sql`
+    (${t.posX} is null) = (${t.posY} is null)
+    and (${t.posX} is null or (${t.posX} between -1000000 and 1000000 and ${t.posY} between -1000000 and 1000000))
+  `),
   check('node_kind_intent_check', sql.join(NODE_KINDS.map((kind) =>
     sql`(${t.kind} = ${sql.raw(`'${kind}'`)} and ${t.intent} in (${sql.join(
       ALLOWED_KIND_INTENT[kind].map((intent) => sql.raw(`'${intent}'`)), sql`, `,
@@ -244,6 +279,8 @@ export const nodeBinding = pgTable('node_binding', {
   canvasNodeForeignKey('node_binding_target_fk', t, t.targetNodeId),
   uniqueIndex('node_binding_input_key')
     .on(t.canvasId, t.targetNodeId, t.inputSlot, t.position).where(sql`${t.deletedAt} is null`),
+  uniqueIndex('node_binding_unique_pair_key')
+    .on(t.canvasId, t.sourceNodeId, t.targetNodeId, t.inputSlot).where(sql`${t.deletedAt} is null`),
   check('node_binding_position_check', sql`${t.position} >= 0`),
   check('node_binding_self_check', sql`${t.sourceNodeId} <> ${t.targetNodeId}`),
 ]);

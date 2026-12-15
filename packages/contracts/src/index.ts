@@ -579,3 +579,4 @@ export const runDiagnosticsSchema = z.strictObject({
 export type RunDiagnostics = z.infer<typeof runDiagnosticsSchema>;
 
 export * from './intake.ts';
+export * from './canvas-commands.ts';
