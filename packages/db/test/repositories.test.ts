@@ -5,10 +5,10 @@ import { Redis } from 'ioredis';
 import { and, eq } from 'drizzle-orm';
 import { GraphCommandValidationError } from '@ai-drama-studio/domain';
 import {
-  AgentRepository, AssetRepository, AuthRepository, bootstrapSchema, CanvasRevConflictError, createDb, createDbPool,
-  createRedisRunTokenStore, ExecutionRepository, IntakeRepository,
-  LedgerRepository, LOCAL_TENANT_ID, PlanRepository, StageRepository, summarizeRunStatus,
-  agentAuditLog, blob, ledger, nodeTask, run,
+  AgentRepository, ArtifactReviewValidationError, AssetRepository, AuthRepository, bootstrapSchema,
+  CanvasRevConflictError, createDb, createDbPool, createRedisRunTokenStore, ExecutionRepository,
+  IntakeRepository, LedgerRepository, LOCAL_TENANT_ID, MetricsRepository, PlanRepository, StageRepository,
+  summarizeRunStatus, agentAuditLog, artifactReview, blob, costReconciliation, ledger, nodeTask, run,
 } from '../src/index.ts';
 import type { Db, RepositoryScope, RunSubmission, RunTokenStore } from '../src/index.ts';
 
@@ -89,11 +89,12 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     return { plan, stage, execution, billing, production, episode, shot, canvas, request };
   }
 
-  test('并发引导得到三十一张业务表，并启用指针外键、追加流水/审计触发器与全阶段仓储', async () => {
+  test('并发引导得到三十三张业务表，并启用指针外键、追加流水/审计触发器与全阶段仓储', async () => {
     const result = await pool.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public' order by tablename");
     assert.deepEqual(result.rows.map(({ tablename }) => tablename), [
       'agent_audit_log', 'agent_batch_item', 'agent_proposal',
-      'app_user', 'artifact', 'blob', 'canvas', 'canvas_group', 'character', 'character_variant', 'episode', 'ledger', 'look',
+      'app_user', 'artifact', 'artifact_review', 'blob', 'canvas', 'canvas_group', 'character', 'character_variant',
+      'cost_reconciliation', 'episode', 'ledger', 'look',
       'membership', 'node', 'node_binding', 'node_state', 'node_task', 'place', 'production', 'prop', 'run',
       'script_analysis', 'script_candidate', 'script_review_decision', 'script_revision',
       'shot', 'shot_cast', 'shot_cast_item', 'tenant', 'user_session',
@@ -789,5 +790,189 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
       () => pool.query('TRUNCATE TABLE agent_audit_log'),
       isAppendOnlyErr,
     );
+  });
+
+  test('阶段 ⑤-A：artifact_review 返工链与历史留存、parent_artifact_id 自引用外键与 cost_reconciliation 不变式', async () => {
+    const project = await fixture(scope, 'stage5a-metrics');
+    const metricsRepo = new MetricsRepository(db, scope);
+    const otherMetricsRepo = new MetricsRepository(db, other);
+
+    // 1. 生成 v1
+    const r1 = await project.execution.createRun({
+      canvasId: project.canvas.id,
+      scopeNodeIds: ['render'],
+      clientToken: 'stage5a-run-1',
+      tasks: [{
+        nodeId: 'render',
+        idemKey: idem('stage5a-task-1'),
+        engineId: engineRef.engineId,
+        mediaKind: 'video',
+        taskKind: 'motion_video',
+        difficultyTier: 'ref_0_1',
+      }],
+    });
+    const t1 = r1.tasks[0]!;
+    assert.equal(t1.engineId, engineRef.engineId);
+    assert.equal(t1.taskKind, 'motion_video');
+    const a1 = await project.execution.persistTaskOutput(t1.id, {
+      blobDigest: idem('stage5a-blob-1'),
+      storageKey: `s5/${idem('stage5a-blob-1')}`,
+      mediaKind: 'video',
+      mediaType: 'video/mp4',
+      rev: 0,
+      upstreamRevs: { input: 0 },
+    });
+    assert.equal(a1.parentArtifactId, null);
+
+    // 2. 评审 v1：先 candidate 再 rework，保留历史且仅保留一条 is_current = true
+    const rev1 = await metricsRepo.submitArtifactReview({
+      productionId: project.production.id,
+      artifactId: a1.id,
+      decision: 'candidate',
+      reworkNote: '初版候选',
+      reviewedBy: 'reviewer@example.com',
+    });
+    assert.equal(rev1?.displayStatus, 'candidate');
+    const rev2 = await metricsRepo.submitArtifactReview({
+      productionId: project.production.id,
+      artifactId: a1.id,
+      decision: 'rework',
+      reworkReason: 'model_defect',
+      reworkNote: '画面闪烁',
+      reviewedBy: 'reviewer@example.com',
+    });
+    assert.equal(rev2?.displayStatus, 'rework');
+    assert.equal(rev2?.history.length, 2);
+    assert.equal(rev2?.history.filter((h) => h.isCurrent).length, 1);
+
+    // 跨租户与自替代拒绝
+    assert.equal(await otherMetricsRepo.listProductionArtifactsWithReviews(project.production.id), null);
+    await assert.rejects(
+      () => metricsRepo.submitArtifactReview({
+        productionId: project.production.id,
+        artifactId: a1.id,
+        decision: 'rework',
+        reworkReason: 'manual_choice',
+        reworkNote: '',
+        supersededByArtifactId: a1.id,
+      }),
+      ArtifactReviewValidationError,
+    );
+
+    // 3. 重新生成 v2：自动回填 parent_artifact_id 与前驱 rework 的 superseded_by_artifact_id
+    const r2 = await project.execution.createRun({
+      canvasId: project.canvas.id,
+      scopeNodeIds: ['render'],
+      clientToken: 'stage5a-run-2',
+      tasks: [{
+        nodeId: 'render',
+        idemKey: idem('stage5a-task-2'),
+        engineId: engineRef.engineId,
+        mediaKind: 'video',
+        taskKind: 'motion_video',
+        difficultyTier: 'ref_0_1',
+      }],
+    });
+    const t2 = r2.tasks[0]!;
+    const a2 = await project.execution.persistTaskOutput(t2.id, {
+      blobDigest: idem('stage5a-blob-2'),
+      storageKey: `s5/${idem('stage5a-blob-2')}`,
+      mediaKind: 'video',
+      mediaType: 'video/mp4',
+      rev: 1,
+      upstreamRevs: { input: 0 },
+    });
+    assert.equal(a2.parentArtifactId, a1.id);
+
+    const listed = await metricsRepo.listProductionArtifactsWithReviews(project.production.id);
+    const v1View = listed?.artifacts.find((a) => a.artifactId === a1.id);
+    const v2View = listed?.artifacts.find((a) => a.artifactId === a2.id);
+    assert.equal(v1View?.currentReview?.supersededByArtifactId, a2.id);
+    assert.deepEqual(v1View?.successorArtifactIds, [a2.id]);
+    assert.equal(v2View?.parentArtifactId, a1.id);
+
+    // 数据库级约束：artifact_review 不允许绕过仓储插入第二条 current 或缺返工原因
+    await assert.rejects(() => db.insert(artifactReview).values({
+      ...scope,
+      productionId: project.production.id,
+      artifactId: a1.id,
+      decision: 'adopted',
+      isCurrent: true,
+    }));
+    await assert.rejects(() => db.insert(artifactReview).values({
+      ...scope,
+      productionId: project.production.id,
+      artifactId: a2.id,
+      decision: 'rework',
+      reworkReason: null,
+      isCurrent: true,
+    }));
+
+    // 4. cost_reconciliation 约束与对账保护
+    const est = await metricsRepo.upsertTaskCostReconciliation({
+      taskId: t1.id,
+      currency: 'CNY',
+      costSource: 'estimated',
+      estimatedCostMicros: 20_000n,
+    });
+    assert.equal(est.costSource, 'estimated');
+    assert.equal(est.actualCostMicros, null);
+
+    // 禁止伪造未对账实付或双主体
+    await assert.rejects(() => db.insert(costReconciliation).values({
+      ...scope,
+      taskId: t2.id,
+      analysisId: null,
+      currency: 'CNY',
+      costSource: 'estimated',
+      estimatedCostMicros: 10_000n,
+      actualCostMicros: 9_000n,
+    }));
+    await assert.rejects(() => db.insert(costReconciliation).values({
+      ...scope,
+      taskId: null,
+      analysisId: null,
+      currency: 'CNY',
+      costSource: 'estimated',
+      estimatedCostMicros: 10_000n,
+    }));
+
+    // 核对实付后，后续估算回写不可覆盖已对账记录
+    const reconciled = await metricsRepo.recordActualCostReconciliation({
+      taskId: t1.id,
+      actualCostMicros: 18_500n,
+      vendorBillRef: 'BILL-TEST-001',
+      reconciledBy: 'ops-tester',
+    });
+    assert.equal(reconciled.costSource, 'actual_reconciled');
+    assert.equal(reconciled.actualCostMicros, 18_500n);
+    const afterRetry = await metricsRepo.upsertTaskCostReconciliation({
+      taskId: t1.id,
+      currency: 'CNY',
+      costSource: 'estimated',
+      estimatedCostMicros: 99_999n,
+    });
+    assert.equal(afterRetry.costSource, 'actual_reconciled');
+    assert.equal(afterRetry.actualCostMicros, 18_500n);
+
+    // 无账本流水任务拒绝静默猜测币种，显式传 currency 方可对账
+    await assert.rejects(
+      () => metricsRepo.recordActualCostReconciliation({
+        taskId: t2.id,
+        actualCostMicros: 9_000n,
+        vendorBillRef: 'BILL-TEST-002',
+        reconciledBy: 'ops-tester',
+      }),
+      /显式指定/,
+    );
+    const t2Reconciled = await metricsRepo.recordActualCostReconciliation({
+      taskId: t2.id,
+      currency: 'USD',
+      actualCostMicros: 9_000n,
+      vendorBillRef: 'BILL-TEST-002',
+      reconciledBy: 'ops-tester',
+    });
+    assert.equal(t2Reconciled.currency, 'USD');
+    assert.equal(t2Reconciled.actualCostMicros, 9_000n);
   });
 });
