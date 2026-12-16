@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 文档状态 | v0.5 · M1+M2+M3+阶段②+阶段③+阶段④+阶段⑤-A 生产复盘与描述统计契约基线 |
+| 文档状态 | v0.6 · M1+M2+M3+阶段②+阶段③+阶段④+阶段⑤-A+阶段⑤-B 媒体工程与供应商调度契约基线 |
 | 决策效力 | **本文是命名的唯一权威**。文档之间、代码与文档之间冲突时，以本文为准 |
 | 适用范围 | API、数据库、事件、区域端口、UI 参数契约 |
 | 最后更新 | 2026-12-15 |
@@ -267,6 +267,27 @@ agent_audit_log(id, tenant_id, region, proposal_id, canvas_id, actor_user_id, ac
   -- 仅对 tenant(tenant_id, region) 建复合外键（保障跨项目/非法 ID 越权拒绝可落审计）
   -- 只追加不可变：CHECK(deleted_at IS NULL AND updated_at = created_at) + 触发器 agent_audit_log_append_only
   -- payload_summary_json 与 error_summary 严禁包含 costMicros/cost_micros、凭据或原始敏感正文
+
+-- 阶段 ⑤-B：分片续传、项目级资源鉴权与派生媒体表（0007_stage5b_media_and_scheduling.sql）
+production_blob(tenant_id, region, production_id, blob_digest, source_kind, created_at, updated_at, deleted_at)
+  -- 复合 PK(tenant_id, region, production_id, blob_digest)；复合 FK → production / blob
+  -- source_kind ∈ upload | chunked_upload | task_output | proxy | export
+  -- 显式定义作品级资源归属，跨项目访问统一返回 404 not_found
+
+upload_session(id, tenant_id, region, production_id, filename, media_kind, declared_media_type,
+               total_bytes, chunk_size, total_chunks, expected_sha256, status,
+               received_chunks_json, artifact_id, blob_digest, expires_at, created_by,
+               created_at, updated_at, deleted_at)
+  -- UQ(tenant_id, region, id)；复合 FK → production / artifact
+  -- status ∈ uploading | completed | aborted | expired；仅 completed 时 artifact_id 与 blob_digest 同非空
+  -- expected_sha256 严格 64 位小写 hex；支持断网续传、重复片幂等与过期会话清理
+
+media_derivative(id, tenant_id, region, production_id, source_artifact_id, derivative_kind,
+                 status, blob_digest, media_type, width, height, bytes, error_summary, attempt_count,
+                 created_at, updated_at, deleted_at)
+  -- UQ(tenant_id, region, id)；PARTIAL UQ(tenant_id, region, source_artifact_id, derivative_kind) WHERE deleted_at IS NULL
+  -- derivative_kind ∈ thumbnail_image | proxy_video；status ∈ pending | ready | failed
+  -- 仅 ready 时 blob_digest 与 media_type 同非空；导出永远只读原始 artifact.blob_digest，编辑预览按需用缩略图/代理
 ```
 
 ### 3.4.9 保留策略
@@ -564,10 +585,11 @@ interface CanonicalError {
 | 画布 / 节点 / 历史版本 | `PATCH /api/nodes/{nodeId}/params`、`POST /api/canvases/{canvasId}/commands`（阶段 ③ 统一批量图编辑命令：必带 `expectedCanvasRev` 乐观锁，可选 `clientToken` 仅作追踪预留不做回执重放、超时重试由 `expectedCanvasRev` 防重，支持 `dryRun` 影响预览、`create_node`/`update_node`/`delete_nodes`/`restore_nodes`/`create_binding`/`delete_binding`/`move_nodes`/`create_group`/`update_group`/`delete_group`，强制端口与引擎媒体类型兼容、环检测、受管节点与 3 条受管连线保护、活跃 Run 拓扑互斥，仅 `owner`/`editor` 可写）、`GET /api/nodes/{nodeId}/artifacts?canvasId=...`、`GET /api/blobs/{digest}` |
 | 受控画布 Agent（阶段 ④） | `GET /api/agent/tools`（已注册轻量工具目录与版本/权限/风险描述）、`GET /api/agent/canvases/{canvasId}/context`（F29 权限裁剪上下文读取，跨项目/跨租户/跨区拒绝）、`POST /api/agent/canvases/{canvasId}/preview`（`@ReviewerAllowed`，纯只读无落库预览：Diff、跳过锁定项、受影响下游、模拟点数，审计熔断期仍可用）、`POST /api/agent/proposals`（仅 `owner`/`editor`，写提案并记审计，受 G13 熔断约束）、`GET /api/agent/proposals?canvasId=`、`GET /api/agent/proposals/{id}`、`POST /api/agent/proposals/{id}/reject`（取消无写入）、`POST /api/agent/proposals/{id}/confirm-structure`（必带 `confirmToken`，核验未过期/创建者或 `owner` 实时写权限/审计可用/`canvas.rev` + `baseStateDigest` 后复用 `StageRepository.applyCanvasCommands` 落盘，含付费范围时基于新状态重算正式 `executionQuoteDigest`）、`POST /api/agent/proposals/{id}/confirm-execution`（必带 `confirmToken`/`expectedQuoteDigest`/`maxAcceptedPoints`，复用 `RunSubmissionService` 冻结建任务并投队列，绝不自动运行全图）、`POST /api/agent/proposals/{id}/recover`（F36 `reconcile` 先查后动 / `retry_failed` 仅重跑已核实可重试失败项，禁盲目重放已计费与 `unknown` 项）、`GET /api/agent/audit`（脱敏审计日志：`owner` 查全租户、`editor` 查本画布/本人、`reviewer` 返 403）、`GET /api/agent/audit/health`、`POST /api/agent/audit/fault`（仅 `local` 且 `owner` 可用的受控故障演练开关） |
 | 生产复盘与描述统计（阶段 ⑤-A） | `GET /api/productions/{id}/artifacts/reviews`（F38/F39 按产物版本列出当前评审态、未评审 `unreviewed` 单列、原版本 `parentArtifactId` 与后继版本 `supersededByArtifactId` 返工链及历史评审轨迹）、`POST /api/productions/{id}/artifacts/{artifactId}/review`（`@ReviewerAllowed`，打标 `candidate`/`adopted`/`discarded`/`rework` 与返工原因，追加新评审不篡改历史）、`GET /api/productions/{id}/metrics/shots`（F40 单镜按币种分列估算/已结算/已退款/未知点数与单秒点数成本，无有效时长返 `null`，严禁返回 `costMicros`）、`GET /api/productions/{id}/metrics/episodes`（F40 单集核算与采用/导出版本核对，严格裁剪 `costMicros`）、`GET /api/productions/{id}/metrics/models`（F41 按 `engineId × taskKind × difficultyTier × currency` 分组展示样本量、技术失败数、审核覆盖率、采用率与点数统计，分母为 0 返 `null`，仅做描述统计不作优劣排名） |
-| 报价与执行 | `POST /api/runs/estimate`（返回 `quoteDigest`、点数与币种，严格裁剪 `costMicros` / `totalCostMicros`）、`POST /api/runs`（必校验 `quoteDigest`）、`POST /api/runs/{runId}/cancel`（仅取消排队任务并幂等退款）、`GET /api/runs/{runId}/events`（SSE）、`GET /api/productions/{id}/runs?status=&limit=`（按作品与状态查询任务视图、脱敏失败原因、受影响镜头与重试模式区分）、`GET /api/runs/{runId}/diagnostics`（单次运行脱敏诊断：任务/耗时/重试/产物/公开结算，严禁返回 `costMicros`、凭据或原始正文） |
+| 媒体工程、资源鉴权与资产追溯（阶段 ⑤-B） | `POST /api/productions/{id}/uploads`（F42 创建分片续传会话）、`GET /api/productions/{id}/uploads/{uploadId}`（查询已收/缺失分片）、`PUT /api/productions/{id}/uploads/{uploadId}/chunks/{chunkIndex}`（分片校验与重复片幂等写入）、`POST /api/productions/{id}/uploads/{uploadId}/complete`（整文件 SHA-256 与魔数校验后落盘并尽力派生缩略图或代理）、`DELETE /api/productions/{id}/uploads/{uploadId}`（取消并清临时分片）、`POST /api/productions/{id}/uploads/cleanup-expired`（`@OwnerOnly` 清理过期会话与分片）、`POST /api/blobs/upload`（兼容 ≤5MB 小图，必带 `productionId`）、`GET /api/productions/{id}/blobs/{digest}?variant=original\|thumbnail\|proxy` 与兼容路由 `GET /api/blobs/{digest}?productionId={id}`（强制作品级鉴权，跨项目统一返回 `404 not_found`）、`GET /api/productions/{id}/artifacts/{artifactId}/derivatives`、`POST /api/productions/{id}/artifacts/{artifactId}/derivatives/retry`（F43 代理失败可恢复）、`GET /api/productions/{id}/assets/references`（F44 跨镜/画布引用追踪）、`GET /api/productions/{id}/assets/{assetKind}/{assetId}/impact`（删除前受影响镜头与节点预览）、`GET /api/productions/{id}/nodes/{nodeId}/versions`、`POST /api/productions/{id}/nodes/{nodeId}/versions/{artifactId}/restore`（历史产物版本无损找回）、`GET /api/productions/{id}/assets/deleted`、`POST /api/productions/{id}/assets/characters/{characterId}/restore`（软删角色与变体恢复） |
+| 报价与执行 | `POST /api/runs/estimate`（返回 `quoteDigest`、点数与币种，严格裁剪 `costMicros` / `totalCostMicros`）、`POST /api/runs`（必校验 `quoteDigest`，可选 `priority` 1–20 队列优先级）、`POST /api/runs/{runId}/cancel`（仅取消排队任务并幂等退款）、`GET /api/runs/{runId}/events`（SSE）、`GET /api/productions/{id}/runs?status=&limit=`（按作品与状态查询任务视图、脱敏失败原因、受影响镜头与重试模式区分）、`GET /api/runs/{runId}/diagnostics`（单次运行脱敏诊断：任务/耗时/重试/产物/公开结算，严禁返回 `costMicros`、凭据或原始正文） |
 | 余额与账本 | `GET /api/billing/balance`、`GET /api/billing/ledger`（仅返回 `points` / `settledPoints`，严格裁剪 `cost_micros`）、`POST /api/billing/dev-topup`（仅 `local` 且仅 `owner`） |
-| 导出 | `POST /api/productions/{id}/export`（按 `episode.aspect_ratio` 动态画幅导出；SRT 仅输出镜头对白 `dialogue`，不以镜头标题覆盖）、`GET /api/exports/{exportId}` |
-| 引擎与健康 | `GET /api/health`、`GET /api/engines`（公开能力视图仅返回点数与币种，严格裁剪 `costMicros`） |
+| 导出 | `POST /api/productions/{id}/export`（按 `episode.aspect_ratio` 动态画幅导出；强制读取原始 `artifact.blob_digest`，不使用代理媒体；SRT 仅输出镜头对白 `dialogue`，不以镜头标题覆盖）、`GET /api/exports/{exportId}` |
+| 引擎与健康 | `GET /api/health`、`GET /api/engines`（公开能力视图仅返回点数与币种，严格裁剪 `costMicros`）、`GET /api/engines/status`（F45 供应商适配实态矩阵：真实/Mock/未配置状态、限流与超时策略、`fail_closed_no_cross_region` 说明，不含密钥或内部成本） |
 
 ### 3.11.3 领域事件
 
@@ -644,6 +666,17 @@ type MetricTaskKind =
   | 'script_split' | 'script_analysis'
   | 'autonomous_visual' | 'autonomous_prose' | 'autonomous_sound';
 type DifficultyTier = 'ref_0_1' | 'ref_2_4' | 'ref_5_plus' | 'short_script' | 'long_script';
+
+type ProductionBlobSourceKind = 'upload' | 'chunked_upload' | 'task_output' | 'proxy' | 'export';
+type UploadSessionStatus = 'uploading' | 'completed' | 'aborted' | 'expired';
+type MediaDerivativeKind = 'thumbnail_image' | 'proxy_video';
+type MediaDerivativeStatus = 'pending' | 'ready' | 'failed';
+type AssetImpactKind = 'character' | 'look' | 'place' | 'prop' | 'artifact';
+type VendorAdapterRuntimeMode = 'live' | 'mock' | 'unconfigured';
+type VendorErrorCode =
+  | 'rate_limited' | 'timeout' | 'upstream_down' | 'precheck_failed'
+  | 'invalid_request' | 'auth_failed' | 'region_unavailable' | 'stale_revision'
+  | 'invalid_reference' | 'job_failed';
 ```
 
 - 任务重试只允许 `failed(retryable)` → `retrying` → `submitted`，重试次数上限由任务策略配置。

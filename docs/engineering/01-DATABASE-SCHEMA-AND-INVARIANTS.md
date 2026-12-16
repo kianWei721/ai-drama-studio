@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ENG-01` |
-| 文档版本 | v1.6 · 严格对齐 `packages/db`（M1+M2+M3+阶段②+阶段③+阶段④+阶段⑤-A 生产复盘与描述统计 33 张表基线） |
-| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[0002_m3_auth_and_cast.sql](../../packages/db/migrations/0002_m3_auth_and_cast.sql)、[0003_stage2_intake_analysis.sql](../../packages/db/migrations/0003_stage2_intake_analysis.sql)、[0004_stage3_canvas_editor.sql](../../packages/db/migrations/0004_stage3_canvas_editor.sql)、[0005_stage4_canvas_agent.sql](../../packages/db/migrations/0005_stage4_canvas_agent.sql)、[0006_stage5a_production_metrics.sql](../../packages/db/migrations/0006_stage5a_production_metrics.sql)、[revert-stage2-intake-analysis.sql](../../packages/db/sql/revert-stage2-intake-analysis.sql)、[revert-stage3-canvas-editor.sql](../../packages/db/sql/revert-stage3-canvas-editor.sql)、[revert-stage4-canvas-agent.sql](../../packages/db/sql/revert-stage4-canvas-agent.sql)、[revert-stage5a-production-metrics.sql](../../packages/db/sql/revert-stage5a-production-metrics.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
+| 文档版本 | v1.7 · 严格对齐 `packages/db`（M1+M2+M3+阶段②+阶段③+阶段④+阶段⑤-A+阶段⑤-B 媒体工程与资源鉴权 36 张表基线） |
+| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[0002_m3_auth_and_cast.sql](../../packages/db/migrations/0002_m3_auth_and_cast.sql)、[0003_stage2_intake_analysis.sql](../../packages/db/migrations/0003_stage2_intake_analysis.sql)、[0004_stage3_canvas_editor.sql](../../packages/db/migrations/0004_stage3_canvas_editor.sql)、[0005_stage4_canvas_agent.sql](../../packages/db/migrations/0005_stage4_canvas_agent.sql)、[0006_stage5a_production_metrics.sql](../../packages/db/migrations/0006_stage5a_production_metrics.sql)、[0007_stage5b_media_and_scheduling.sql](../../packages/db/migrations/0007_stage5b_media_and_scheduling.sql)、[revert-stage2-intake-analysis.sql](../../packages/db/sql/revert-stage2-intake-analysis.sql)、[revert-stage3-canvas-editor.sql](../../packages/db/sql/revert-stage3-canvas-editor.sql)、[revert-stage4-canvas-agent.sql](../../packages/db/sql/revert-stage4-canvas-agent.sql)、[revert-stage5a-production-metrics.sql](../../packages/db/sql/revert-stage5a-production-metrics.sql)、[revert-stage5b-media-and-scheduling.sql](../../packages/db/sql/revert-stage5b-media-and-scheduling.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
 | 数据库版本 | PostgreSQL 16 / 17 + Drizzle ORM `0.45.x` + `drizzle-kit 0.31.x` |
 | 最后更新 | 2026-12-15 |
 
@@ -197,9 +197,20 @@ erDiagram
 
 回滚脚本见 [revert-stage5a-production-metrics.sql](../../packages/db/sql/revert-stage5a-production-metrics.sql)（不触碰 `ledger` 与 `agent_audit_log` 及其触发器）。
 
-### 6.5 M4 与阶段 ⑤-B 规划扩展表与保留策略
+### 6.5 阶段 ⑤-B 媒体工程与作品级资源鉴权扩展（`0007_stage5b_media_and_scheduling.sql`，合入 36 表基线）
 
-随 Phase 1 后续里程碑推进，在保持现有 33 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
+| 表名 | 变更内容与复合约束 | 核心不变量 |
+|---|---|---|
+| `artifact` | 新增可空列 `production_id text`、复合 FK `artifact_production_fk` → `production(tenant_id, region, id)` 与索引 `artifact_prod_idx` | 显式锚定外部导入/分片上传与任务产物的作品归属；跨作品引用与访问统一拒绝 |
+| `production_blob` | 新增作品级资源授权表：复合 PK `(tenant_id, region, production_id, blob_digest)`；复合 FK → `production` / `blob`；IDX `production_blob_digest_idx` | `source_kind ∈ upload\|chunked_upload\|task_output\|proxy\|export`；允许同租户跨作品内容寻址去重，同时严格隔离跨作品读取（缺失即返回 `404 not_found`） |
+| `upload_session` | 新增可续传分片上传会话表：PK `id`；UQ `(tenant_id, region, id)`；复合 FK → `production` / `artifact`；IDX `upload_session_prod_idx` | `status ∈ uploading\|completed\|aborted\|expired`；`total_bytes BETWEEN 1 AND 536870912`；`chunk_size BETWEEN 1024 AND 10485760`；`expected_sha256` 严格 64 位小写 hex；仅 `completed` 时 `artifact_id` 与 `blob_digest` 同非空 |
+| `media_derivative` | 新增缩略图/代理媒体派生表：PK `id`；PARTIAL UQ `(tenant_id, region, source_artifact_id, derivative_kind) WHERE deleted_at IS NULL`；复合 FK → `production` / `artifact` / `blob` | `derivative_kind ∈ thumbnail_image\|proxy_video`；`status ∈ pending\|ready\|failed`；仅 `ready` 时 `blob_digest` 与 `media_type` 同非空；导出管线永远只读原件 `artifact.blob_digest` |
+
+回滚脚本见 [revert-stage5b-media-and-scheduling.sql](../../packages/db/sql/revert-stage5b-media-and-scheduling.sql)（不触碰 `ledger` 与 `agent_audit_log` 及其触发器）。
+
+### 6.6 M4 规划扩展表与保留策略
+
+随 Phase 1 后续里程碑推进，在保持现有 36 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
 
 | 规划表 | 引入里程碑 | 核心职责 | 保留与分区策略 |
 |---|---|---|---|
