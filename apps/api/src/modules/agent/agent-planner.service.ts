@@ -330,15 +330,28 @@ export class AgentPlannerService {
     const unique = [...new Set(referenceArtifactIds)];
     if (!unique.length) return;
     const [rows, foreignArtifactIds] = await Promise.all([
-      db.select({ id: artifact.id, canvasId: artifact.canvasId }).from(artifact).where(and(
+      db.select({
+        id: artifact.id,
+        canvasId: artifact.canvasId,
+        productionId: artifact.productionId,
+      }).from(artifact).where(and(
         liveScope(artifact, scope),
-        or(eq(artifact.canvasId, canvasId), isNull(artifact.canvasId)),
+        or(
+          eq(artifact.canvasId, canvasId),
+          eq(artifact.productionId, productionId),
+          and(isNull(artifact.canvasId), isNull(artifact.productionId)),
+        ),
         eq(artifact.mediaKind, 'image'),
         inArray(artifact.id, unique),
       )),
       this.listForeignProductionArtifactIds(db, scope, productionId),
     ]);
-    if (rows.length !== unique.length || rows.some((row) => row.canvasId === null && foreignArtifactIds.has(row.id))) {
+    if (
+      rows.length !== unique.length
+      || rows.some((row) =>
+        (row.productionId !== null && row.productionId !== productionId)
+        || (row.canvasId === null && row.productionId === null && foreignArtifactIds.has(row.id)))
+    ) {
       apiError(400, 'invalid_reference', '参考图必须属于当前画布或本作品资产库（已拒绝跨项目或非法产物引用）');
     }
   }

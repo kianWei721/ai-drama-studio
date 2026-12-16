@@ -289,6 +289,7 @@ export const createRunRequestSchema = z.strictObject({
   scopeNodeIds: z.array(idSchema).min(1).max(200),
   clientToken: z.string().trim().min(8).max(128),
   quoteDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  priority: z.int().min(1).max(20).optional(),
 });
 export type CreateRunRequest = z.infer<typeof createRunRequestSchema>;
 
@@ -560,3 +561,4 @@ export * from './intake.ts';
 export * from './canvas-commands.ts';
 export * from './agent.ts';
 export * from './production-metrics.ts';
+export * from './media-engineering.ts';

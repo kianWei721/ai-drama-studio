@@ -5,3 +5,5 @@ export * from './reference-images.ts';
 export * from './studio-config.ts';
 export * from './persistence.ts';
 export * from './reconcile-orphans.ts';
+export * from './media-proxy.ts';
+export * from './vendor-scheduler.ts';

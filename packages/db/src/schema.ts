@@ -9,18 +9,21 @@ import {
   AGENT_AUDIT_EVENT_KINDS, AGENT_AUDIT_OUTCOMES, AGENT_BATCH_ITEM_KINDS, AGENT_BATCH_ITEM_STATUSES,
   AGENT_BATCH_PHASES, AGENT_PLANNER_MODES, AGENT_PROPOSAL_STATUSES, AGENT_PROPOSAL_TOOL_IDS,
   ALLOWED_KIND_INTENT, ANALYSIS_STATUSES, ARTIFACT_REVIEW_DECISIONS, CANDIDATE_STATUSES,
-  CANVAS_GROUP_COLORS, COST_SOURCES, CURRENCIES, DIFFICULTY_TIERS, MEDIA_KINDS, MEMBERSHIP_ROLES,
-  METRIC_TASK_KINDS, NODE_INTENTS, NODE_KINDS, REGION_CODES, REVIEW_DECISION_KINDS,
-  REVIEW_TARGET_KINDS, REWORK_REASONS, RUN_STATUSES,
-  SHOT_ANGLES, SHOT_SIZES, SHOT_SLOT_ROLES, SHOT_STATUSES, TASK_STATUSES,
+  CANVAS_GROUP_COLORS, COST_SOURCES, CURRENCIES, DIFFICULTY_TIERS,
+  MAX_CHUNKED_UPLOAD_BYTES, MAX_UPLOAD_CHUNKS, MAX_UPLOAD_CHUNK_SIZE, MEDIA_DERIVATIVE_KINDS,
+  MEDIA_DERIVATIVE_STATUSES, MEDIA_KINDS, MEMBERSHIP_ROLES, METRIC_TASK_KINDS,
+  MIN_UPLOAD_CHUNK_SIZE, NODE_INTENTS, NODE_KINDS, PRODUCTION_BLOB_SOURCE_KINDS, REGION_CODES,
+  REVIEW_DECISION_KINDS, REVIEW_TARGET_KINDS, REWORK_REASONS, RUN_STATUSES,
+  SHOT_ANGLES, SHOT_SIZES, SHOT_SLOT_ROLES, SHOT_STATUSES, TASK_STATUSES, UPLOAD_SESSION_STATUSES,
 } from '@ai-drama-studio/contracts';
 import type {
   AgentAuditEventKind, AgentAuditOutcome, AgentBatchItemKind, AgentBatchItemStatus, AgentBatchPhase,
   AgentPlannerMode, AgentProposalPreview, AgentProposalStatus, AgentProposalToolId,
   AnalysisStatus, AnalysisValidationSummary, ArtifactReviewDecision, CandidateStatus,
   CanonicalParams, CanvasGroupColor, ConsumedRevision, CostSource, Currency, DifficultyTier,
-  DirectorPresetId, EngineRef, GraphCommand, MediaKind, MetricTaskKind, PromotionMeta,
-  ReviewDecisionKind, ReviewDecisionOverride, ReviewTargetKind, ReworkReason,
+  DirectorPresetId, EngineRef, GraphCommand, MediaDerivativeKind, MediaDerivativeStatus, MediaKind,
+  MetricTaskKind, ProductionBlobSourceKind, PromotionMeta, ReviewDecisionKind,
+  ReviewDecisionOverride, ReviewTargetKind, ReworkReason, UploadSessionStatus,
   VerifiedAnalysisResult,
 } from '@ai-drama-studio/contracts';
 
@@ -362,6 +365,8 @@ export const blob = pgTable('blob', {
 export const artifact = pgTable('artifact', {
   id: text('id').$defaultFn(newEntityId).primaryKey(),
   ...scopedColumns(),
+  // 阶段 ⑤-B：显式锚定作品归属，防止跨作品参考图绑定或越权访问。
+  productionId: text('production_id'),
   taskId: text('task_id'),
   canvasId: text('canvas_id'),
   nodeId: text('node_id'),
@@ -374,6 +379,8 @@ export const artifact = pgTable('artifact', {
 }, (t) => [
   scopedUnique('artifact_scope_key', t, t.id),
   unique('artifact_node_id_key').on(t.tenantId, t.region, t.canvasId, t.nodeId, t.id),
+  index('artifact_prod_idx').on(t.tenantId, t.region, t.productionId),
+  scopedForeignKey('artifact_production_fk', t, production, t.productionId, production.id),
   scopedForeignKey('artifact_task_fk', t, nodeTask, t.taskId, nodeTask.id),
   foreignKey({
     name: 'artifact_task_node_fk',
@@ -848,4 +855,95 @@ export const costReconciliation = pgTable('cost_reconciliation', {
       or (${t.costSource} <> 'actual_reconciled' and ${t.actualCostMicros} is null and ${t.reconciledAt} is null)
     )
   `),
+]);
+
+// 阶段 ⑤-B：作品级 Blob 资源归属表（F42 独立资源鉴权，跨作品访问统一返回 404 not_found）。
+export const productionBlob = pgTable('production_blob', {
+  ...scopedColumns(),
+  productionId: text('production_id').notNull(),
+  blobDigest: varchar('blob_digest', { length: 64 }).notNull(),
+  sourceKind: varchar('source_kind', { length: 32 }).$type<ProductionBlobSourceKind>().notNull(),
+}, (t) => [
+  primaryKey({ name: 'production_blob_pk', columns: [t.tenantId, t.region, t.productionId, t.blobDigest] }),
+  scopedForeignKey('production_blob_production_fk', t, production, t.productionId, production.id),
+  scopedForeignKey('production_blob_blob_fk', t, blob, t.blobDigest, blob.digest),
+  index('production_blob_digest_idx').on(t.tenantId, t.region, t.blobDigest),
+  check('production_blob_source_check', sql`${t.sourceKind} in (${sql.join(
+    PRODUCTION_BLOB_SOURCE_KINDS.map((k) => sql.raw(`'${k}'`)), sql`, `,
+  )})`),
+]);
+
+// 阶段 ⑤-B：可续传分片上传会话表（F42：断点续传、重复片幂等、整文件校验与过期清理）。
+export const uploadSession = pgTable('upload_session', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  productionId: text('production_id').notNull(),
+  filename: varchar('filename', { length: 255 }).notNull(),
+  mediaKind: mediaKind('media_kind').notNull(),
+  declaredMediaType: varchar('declared_media_type', { length: 200 }).notNull(),
+  totalBytes: bigint('total_bytes', { mode: 'number' }).notNull(),
+  chunkSize: integer('chunk_size').notNull(),
+  totalChunks: integer('total_chunks').notNull(),
+  expectedSha256: varchar('expected_sha256', { length: 64 }).notNull(),
+  status: varchar('status', { length: 24 }).$type<UploadSessionStatus>().notNull().default('uploading'),
+  receivedChunksJson: jsonb('received_chunks_json').$type<number[]>().notNull().default([]),
+  artifactId: text('artifact_id'),
+  blobDigest: varchar('blob_digest', { length: 64 }),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  createdBy: text('created_by'),
+}, (t) => [
+  scopedUnique('upload_session_scope_key', t, t.id),
+  scopedForeignKey('upload_session_production_fk', t, production, t.productionId, production.id),
+  scopedForeignKey('upload_session_artifact_fk', t, artifact, t.artifactId, artifact.id),
+  index('upload_session_prod_idx').on(t.tenantId, t.region, t.productionId, t.status, t.expiresAt),
+  check('upload_session_status_check', sql`${t.status} in (${sql.join(
+    UPLOAD_SESSION_STATUSES.map((s) => sql.raw(`'${s}'`)), sql`, `,
+  )})`),
+  check('upload_session_size_check', sql`
+    ${t.totalBytes} between 1 and ${sql.raw(String(MAX_CHUNKED_UPLOAD_BYTES))}
+    and ${t.chunkSize} between ${sql.raw(String(MIN_UPLOAD_CHUNK_SIZE))} and ${sql.raw(String(MAX_UPLOAD_CHUNK_SIZE))}
+    and ${t.totalChunks} between 1 and ${sql.raw(String(MAX_UPLOAD_CHUNKS))}
+  `),
+  check('upload_session_sha256_check', sql`${t.expectedSha256} ~ '^[0-9a-f]{64}$'`),
+  check('upload_session_completed_check', sql`
+    (${t.status} = 'completed' and ${t.artifactId} is not null and ${t.blobDigest} is not null)
+    or (${t.status} <> 'completed' and ${t.artifactId} is null and ${t.blobDigest} is null)
+  `),
+]);
+
+// 阶段 ⑤-B：缩略图与代理媒体派生表（F43：编辑预览用代理，导出永远只读原件 artifact.blob_digest）。
+export const mediaDerivative = pgTable('media_derivative', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  productionId: text('production_id').notNull(),
+  sourceArtifactId: text('source_artifact_id').notNull(),
+  derivativeKind: varchar('derivative_kind', { length: 32 }).$type<MediaDerivativeKind>().notNull(),
+  status: varchar('status', { length: 24 }).$type<MediaDerivativeStatus>().notNull().default('pending'),
+  blobDigest: varchar('blob_digest', { length: 64 }),
+  mediaType: varchar('media_type', { length: 200 }),
+  width: integer('width'),
+  height: integer('height'),
+  bytes: bigint('bytes', { mode: 'number' }),
+  errorSummary: varchar('error_summary', { length: 500 }),
+  attemptCount: integer('attempt_count').notNull().default(0),
+}, (t) => [
+  scopedUnique('media_derivative_scope_key', t, t.id),
+  uniqueIndex('media_derivative_unique_key')
+    .on(t.tenantId, t.region, t.sourceArtifactId, t.derivativeKind)
+    .where(sql`${t.deletedAt} is null`),
+  scopedForeignKey('media_derivative_production_fk', t, production, t.productionId, production.id),
+  scopedForeignKey('media_derivative_artifact_fk', t, artifact, t.sourceArtifactId, artifact.id),
+  scopedForeignKey('media_derivative_blob_fk', t, blob, t.blobDigest, blob.digest),
+  index('media_derivative_prod_idx').on(t.tenantId, t.region, t.productionId, t.sourceArtifactId),
+  check('media_derivative_kind_check', sql`${t.derivativeKind} in (${sql.join(
+    MEDIA_DERIVATIVE_KINDS.map((k) => sql.raw(`'${k}'`)), sql`, `,
+  )})`),
+  check('media_derivative_status_check', sql`${t.status} in (${sql.join(
+    MEDIA_DERIVATIVE_STATUSES.map((s) => sql.raw(`'${s}'`)), sql`, `,
+  )})`),
+  check('media_derivative_ready_check', sql`
+    (${t.status} = 'ready' and ${t.blobDigest} is not null and ${t.mediaType} is not null)
+    or (${t.status} <> 'ready' and ${t.blobDigest} is null)
+  `),
+  check('media_derivative_attempt_check', sql`${t.attemptCount} >= 0`),
 ]);

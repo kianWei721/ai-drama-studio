@@ -2,14 +2,20 @@ import { Body, Controller, Delete, Get, Inject, Module, Param, Patch, Post, Quer
 import type { FastifyRequest } from 'fastify';
 import { and, asc, eq, inArray, notInArray, sql } from 'drizzle-orm';
 import { hashKey, liveScope } from '@ai-drama-studio/worker';
-import { AssetRepository, PlanRepository, canvas, character, node, nodeState, run, shotCast } from '@ai-drama-studio/db';
+import { AssetRepository, NodeVersionRestoreError, PlanRepository, canvas, character, node, nodeState, run, shotCast } from '@ai-drama-studio/db';
 import {
+  assetImpactKindSchema,
+  assetImpactResponseSchema,
   canonicalParamsSchema,
   createCharacterRequestSchema,
   createCharacterVariantRequestSchema,
   createLookRequestSchema,
   createPlaceRequestSchema,
   createPropRequestSchema,
+  deletedAssetsResponseSchema,
+  nodeVersionsResponseSchema,
+  productionAssetReferencesResponseSchema,
+  restoreNodeVersionRequestSchema,
   TERMINAL_RUN_STATUSES,
 } from '@ai-drama-studio/contracts';
 import { composeShotPrompt, DIRECTOR_PRESETS } from '@ai-drama-studio/domain';
@@ -17,6 +23,7 @@ import type { CastSubject } from '@ai-drama-studio/domain';
 import { z } from 'zod';
 import { wireShot } from '../../serializers.ts';
 import { apiError, found, OwnerOnly, parse, Public, Studio } from '../../studio.module.ts';
+import { productionBlobUrl } from '../media/media.service.ts';
 
 const updateCharacterSchema = z.strictObject({
   name: z.string().trim().min(1).max(200).optional(),
@@ -54,7 +61,7 @@ class ProductionAssetsController {
       ...props.flatMap((p) => p.referenceArtifactIds),
     ];
     const artifactRows = await assets.listArtifactsByIds([...new Set(allArtifactIds)]);
-    const artifactUrls = Object.fromEntries(artifactRows.map((row) => [row.id, '/api/blobs/' + row.blobDigest]));
+    const artifactUrls = Object.fromEntries(artifactRows.map((row) => [row.id, productionBlobUrl(id, row.blobDigest)]));
     const variantsByChar = new Map<string, typeof variants>();
     for (const v of variants) {
       const list = variantsByChar.get(v.characterId) ?? [];
@@ -130,12 +137,12 @@ class ProductionAssetsController {
     found(await new PlanRepository(this.studio.db, scope).getProduction(id), '作品');
     const assets = new AssetRepository(this.studio.db, scope);
     if (input.referenceArtifactIds.length) {
-      const existing = await assets.listArtifactsByIds(input.referenceArtifactIds);
+      const existing = await assets.listArtifactsForProductionByIds(id, input.referenceArtifactIds);
       if (
         existing.length !== new Set(input.referenceArtifactIds).size
         || existing.some((item) => item.mediaKind !== 'image')
       ) {
-        apiError(400, 'invalid_artifact', '存在无效、非图像或不属于当前租户的参考图产物');
+        apiError(400, 'invalid_artifact', '存在无效、非图像或不属于当前作品的参考图产物');
       }
     }
     const created = await assets.createPlace(id, input);
@@ -157,12 +164,12 @@ class ProductionAssetsController {
     found(await new PlanRepository(this.studio.db, scope).getProduction(id), '作品');
     const assets = new AssetRepository(this.studio.db, scope);
     if (input.referenceArtifactIds.length) {
-      const existing = await assets.listArtifactsByIds(input.referenceArtifactIds);
+      const existing = await assets.listArtifactsForProductionByIds(id, input.referenceArtifactIds);
       if (
         existing.length !== new Set(input.referenceArtifactIds).size
         || existing.some((item) => item.mediaKind !== 'image')
       ) {
-        apiError(400, 'invalid_artifact', '存在无效、非图像或不属于当前租户的参考图产物');
+        apiError(400, 'invalid_artifact', '存在无效、非图像或不属于当前作品的参考图产物');
       }
     }
     const created = await assets.createProp(id, input);
@@ -173,6 +180,91 @@ class ProductionAssetsController {
         name: created.name,
         description: created.description,
         referenceArtifactIds: created.referenceArtifactIds,
+      },
+    };
+  }
+
+  @Get(':id/assets/references')
+  async listAssetReferences(@Req() request: FastifyRequest, @Param('id') id: string) {
+    const scope = await this.studio.scope(request);
+    const data = found(await new AssetRepository(this.studio.db, scope).listProductionAssetReferences(id), '作品');
+    return productionAssetReferencesResponseSchema.parse(data);
+  }
+
+  @Get(':id/assets/:assetKind/:assetId/impact')
+  async getAssetImpact(
+    @Req() request: FastifyRequest,
+    @Param('id') id: string,
+    @Param('assetKind') rawKind: string,
+    @Param('assetId') assetId: string,
+  ) {
+    const assetKind = parse(assetImpactKindSchema, rawKind);
+    const scope = await this.studio.scope(request);
+    const data = found(await new AssetRepository(this.studio.db, scope).getAssetImpact(id, assetKind, assetId), '资产');
+    return assetImpactResponseSchema.parse(data);
+  }
+
+  @Get(':id/nodes/:nodeId/versions')
+  async listNodeVersions(
+    @Req() request: FastifyRequest,
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+  ) {
+    const scope = await this.studio.scope(request);
+    const data = found(await new AssetRepository(this.studio.db, scope).listNodeVersions(id, nodeId), '节点');
+    return nodeVersionsResponseSchema.parse(data);
+  }
+
+  @Post(':id/nodes/:nodeId/versions/:artifactId/restore')
+  async restoreNodeVersion(
+    @Req() request: FastifyRequest,
+    @Param('id') id: string,
+    @Param('nodeId') nodeId: string,
+    @Param('artifactId') artifactId: string,
+    @Body() body: unknown,
+  ) {
+    const input = body === undefined ? { syncShotPrimary: false } : parse(restoreNodeVersionRequestSchema, body);
+    const scope = await this.studio.scope(request);
+    try {
+      const data = found(
+        await new AssetRepository(this.studio.db, scope).restoreNodeVersion(id, nodeId, artifactId, input.syncShotPrimary),
+        '节点历史版本',
+      );
+      return nodeVersionsResponseSchema.parse(data);
+    } catch (error) {
+      if (error instanceof NodeVersionRestoreError) {
+        apiError(error.status, error.code, error.message);
+      }
+      throw error;
+    }
+  }
+
+  @Get(':id/assets/deleted')
+  async listDeletedAssets(@Req() request: FastifyRequest, @Param('id') id: string) {
+    const scope = await this.studio.scope(request);
+    const data = found(await new AssetRepository(this.studio.db, scope).listDeletedCharacters(id), '作品');
+    return deletedAssetsResponseSchema.parse(data);
+  }
+
+  @OwnerOnly()
+  @Post(':id/assets/characters/:characterId/restore')
+  async restoreCharacter(
+    @Req() request: FastifyRequest,
+    @Param('id') id: string,
+    @Param('characterId') characterId: string,
+  ) {
+    const scope = await this.studio.scope(request);
+    const restored = found(
+      await new AssetRepository(this.studio.db, scope).restoreDeletedCharacter(id, characterId),
+      '已删除角色',
+    );
+    return {
+      restored: true,
+      character: {
+        id: restored.id,
+        productionId: restored.productionId,
+        name: restored.name,
+        description: restored.description,
       },
     };
   }
@@ -382,14 +474,14 @@ class CharactersController {
     const input = parse(createCharacterVariantRequestSchema, body);
     const scope = await this.studio.scope(request);
     const assets = new AssetRepository(this.studio.db, scope);
-    found(await assets.getCharacter(id), '角色');
+    const charRow = found(await assets.getCharacter(id), '角色');
     if (input.referenceArtifactIds.length) {
-      const existing = await assets.listArtifactsByIds(input.referenceArtifactIds);
+      const existing = await assets.listArtifactsForProductionByIds(charRow.productionId, input.referenceArtifactIds);
       if (
         existing.length !== new Set(input.referenceArtifactIds).size
         || existing.some((item) => item.mediaKind !== 'image')
       ) {
-        apiError(400, 'invalid_artifact', '存在无效、非图像或不属于当前租户的参考图产物');
+        apiError(400, 'invalid_artifact', '存在无效、非图像或不属于当前作品的参考图产物');
       }
     }
     const created = await assets.createCharacterVariant(id, input);

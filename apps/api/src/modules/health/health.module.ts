@@ -1,5 +1,5 @@
 import { Controller, Get, Inject, Module, Query } from '@nestjs/common';
-import { mediaKindSchema, toPublicEngineCapability } from '@ai-drama-studio/contracts';
+import { engineStatusResponseSchema, mediaKindSchema, toPublicEngineCapability } from '@ai-drama-studio/contracts';
 import { parse, Public, Studio } from '../../studio.module.ts';
 
 @Public()
@@ -26,6 +26,16 @@ class HealthController {
     return this.studio.config.ports.vendorAdapterRegistry
       .list(kind === undefined ? undefined : parse(mediaKindSchema, kind))
       .map(toPublicEngineCapability);
+  }
+
+  @Get('engines/status')
+  engineStatus() {
+    return engineStatusResponseSchema.parse({
+      region: this.studio.config.profile.region,
+      runtimeMode: this.studio.config.profile.mode,
+      fallbackPolicy: 'fail_closed_no_cross_region',
+      engines: this.studio.config.engineStatuses,
+    });
   }
 }
 

@@ -12,7 +12,7 @@ import { appendLedgerEntry, assertLedgerReplay, lockTenant } from './ledger-repo
 import type { ReserveLedgerEntry } from './ledger-repository.ts';
 import { lockCanvas, required, scoped, ScopedRepository } from './repository-scope.ts';
 import type { RepositoryScope } from './repository-scope.ts';
-import { artifact, artifactReview, blob, ledger, node, nodeBinding, nodeState, nodeTask, run } from './schema.ts';
+import { artifact, artifactReview, blob, canvas, ledger, node, nodeBinding, nodeState, nodeTask, productionBlob, run } from './schema.ts';
 
 export interface RunTokenStore {
   setIfAbsent(key: string, value: string, ttlSeconds: number): Promise<boolean>;
@@ -285,6 +285,10 @@ export class ExecutionRepository extends ScopedRepository {
         prevArtifactId = latestArt?.id ?? null;
       }
 
+      const [stageRow] = await tx.select({ productionId: canvas.productionId }).from(canvas)
+        .where(and(scoped(canvas, this.scope), eq(canvas.id, task.canvasId)));
+      const productionId = stageRow?.productionId ?? null;
+
       const upstream = await tx.select({ id: nodeBinding.sourceNodeId, rev: nodeState.rev }).from(nodeBinding)
         .leftJoin(nodeState, and(scoped(nodeState, this.scope), eq(nodeState.canvasId, nodeBinding.canvasId),
           eq(nodeState.nodeId, nodeBinding.sourceNodeId)))
@@ -294,8 +298,17 @@ export class ExecutionRepository extends ScopedRepository {
       }).onConflictDoUpdate({
         target: [blob.tenantId, blob.region, blob.digest], set: { refCount: sql`${blob.refCount} + 1` },
       });
+      if (productionId) {
+        await tx.insert(productionBlob).values({
+          ...this.scope, productionId, blobDigest: output.blobDigest, sourceKind: 'task_output',
+        }).onConflictDoUpdate({
+          target: [productionBlob.tenantId, productionBlob.region, productionBlob.productionId, productionBlob.blobDigest],
+          set: { deletedAt: null, updatedAt: new Date() },
+        });
+      }
       const [inserted] = await tx.insert(artifact).values({
         ...this.scope,
+        productionId,
         taskId,
         canvasId: task.canvasId,
         nodeId: task.nodeId,

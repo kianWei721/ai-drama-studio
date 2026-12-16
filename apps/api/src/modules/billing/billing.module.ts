@@ -23,9 +23,17 @@ export class Estimates {
     const selected = [...scopeNodeIds].sort().map((id) => found(byId.get(id), '范围节点'));
     const references = [...new Set(selected.flatMap(({ params }) => params.referenceArtifactIds ?? []))];
     if (references.length) {
-      const rows = await db.select({ id: artifact.id }).from(artifact).where(and(liveScope(artifact, scope),
-        or(eq(artifact.canvasId, canvasId), isNull(artifact.canvasId)), eq(artifact.mediaKind, 'image'), inArray(artifact.id, references)));
-      if (rows.length !== references.length) apiError(400, 'invalid_reference', '参考图必须属于当前画布或项目资产库');
+      const rows = await db.select({ id: artifact.id }).from(artifact).where(and(
+        liveScope(artifact, scope),
+        or(
+          eq(artifact.canvasId, canvasId),
+          eq(artifact.productionId, graph.canvas.productionId),
+          and(isNull(artifact.canvasId), isNull(artifact.productionId)),
+        ),
+        eq(artifact.mediaKind, 'image'),
+        inArray(artifact.id, references),
+      ));
+      if (rows.length !== references.length) apiError(400, 'invalid_reference', '参考图必须属于当前作品或画布');
     }
     const priced = selected.map((node) => {
       const capability = node.engineRef && capabilities.get(node.engineRef.engineId);

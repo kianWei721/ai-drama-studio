@@ -1264,9 +1264,13 @@ export const useStudioStore = create<StudioState>()((set, get) => {
       });
       const targetProductionId = get().productionId;
       if (get().connection === 'online') {
+        if (!targetProductionId) {
+          showToast('请先创建或打开作品后再上传参考图', 'error');
+          return null;
+        }
         try {
           set({ busy: true, busyLabel: '上传参考图', errorBanner: null });
-          const uploaded = await uploadReferenceImage(dataUrl);
+          const uploaded = await uploadReferenceImage(targetProductionId, dataUrl);
           set((state) => ({
             ...(state.productionId === targetProductionId
               ? { artifactUrls: { ...state.artifactUrls, [uploaded.artifactId]: uploaded.url } }

@@ -84,11 +84,13 @@ function CurrencyPointsCells({ buckets }: { buckets: readonly CurrencyPointsBuck
 }
 
 function ArtifactReviewCard({
+  productionId,
   item,
   canReview,
   submitting,
   onSubmit,
 }: {
+  productionId: string;
   item: ArtifactReviewView;
   canReview: boolean;
   submitting: boolean;
@@ -137,7 +139,7 @@ function ArtifactReviewCard({
         {item.mediaKind === 'image' ? (
           <img
             className="metrics-thumb"
-            src={blobUrl(item.blobDigest)}
+            src={blobUrl(item.blobDigest, productionId, 'thumbnail')}
             alt={item.nodeTitle ?? item.artifactId}
             loading="lazy"
           />
@@ -390,6 +392,7 @@ export function MetricsStudio() {
               {filteredArtifacts.map((item) => (
                 <ArtifactReviewCard
                   key={item.artifactId}
+                  productionId={productionId}
                   item={item}
                   canReview={connection === 'online'}
                   submitting={submittingId === item.artifactId}

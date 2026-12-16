@@ -12,7 +12,7 @@ import {
   runDiagnosticsSchema, runProgressEventSchema, runStatusSchema, sanitizeDiagnosticText,
 } from '@ai-drama-studio/contracts';
 import type { CreateRunRequest, Currency, MediaKind, RunProgressEvent, RunStatus, TaskRetryMode, TaskStatus } from '@ai-drama-studio/contracts';
-import { inferDifficultyTier, inferMetricTaskKind } from '@ai-drama-studio/domain';
+import { inferDifficultyTier, inferMetricTaskKind, normalizeTaskPriority } from '@ai-drama-studio/domain';
 import { completedEvent, hashKey, isRunComplete, isTaskComplete, liveScope, runChannel, taskEvent } from '@ai-drama-studio/worker';
 import type { ExportWork } from '@ai-drama-studio/worker';
 import { apiError, found, parse, ReviewerAllowed, Studio } from '../../studio.module.ts';
@@ -111,6 +111,7 @@ export class RunSubmissionService {
     }
 
     const runScopeDigest = hashKey({ scopeNodeIds, clientToken });
+    const priority = normalizeTaskPriority(input.priority);
     const capabilities = this.studio.config.ports.vendorAdapterRegistry.list();
     const rows = estimate.items.map((item) => {
       const targetNode = selected.find(({ id }) => id === item.nodeId)!;
@@ -148,6 +149,7 @@ export class RunSubmissionService {
           referenceCount,
           textLength: targetNode.text.length,
         }),
+        priority,
         reserve: {
           idemKey: hashKey({ quoteId: idemKey, kind: 'reserve' }), computePoints: -item.computePoints,
           currency: item.currency, costMicros: costByNodeId.get(item.nodeId) ?? 0n,
@@ -171,10 +173,12 @@ export class RunSubmissionService {
     canvasId: string,
     runId: string,
     receipt?: { key: string; digest: string },
+    priority?: number,
   ) {
+    const normalizedPriority = normalizeTaskPriority(priority);
     await this.studio.generation.add('generation', {
       scope: { ...scope, productionId, canvasId }, runId,
-    }, { jobId: runId, attempts: 3, backoff: { type: 'exponential', delay: 1000 } });
+    }, { jobId: runId, priority: normalizedPriority, attempts: 3, backoff: { type: 'exponential', delay: 1000 } });
     if (receipt) {
       try {
         await this.studio.redis.set(receipt.key, JSON.stringify({ digest: receipt.digest, runId }), 'EX', 600);
@@ -208,7 +212,7 @@ export class RunSubmissionService {
     if (!isRunComplete(created.run.status)) {
       await this.enqueueRun(scope, created.productionId, canvasId, created.run.id, {
         key: created.receiptKey, digest: created.digest,
-      });
+      }, input.priority);
     }
     return created;
   }
@@ -248,7 +252,7 @@ class RunController {
       if (isRunComplete(result.run.status)) {
         try {
           const job = await this.studio.generation.getJob(runId);
-          if (job && ['waiting', 'delayed'].includes(await job.getState())) await job.remove();
+          if (job && ['waiting', 'delayed', 'prioritized'].includes(await job.getState())) await job.remove();
         } catch {
           // 清理排队作业失败不影响数据库终态与退款。
         }

@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { link, lstat, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 
 export type BlobInfo = { digest: string; storageKey: string; mediaType: string; bytes: number };
 
 export interface BlobStore {
   put(bytes: Uint8Array): Promise<BlobInfo>;
+  putFile?(sourceFilePath: string): Promise<BlobInfo>;
   get(digest: string): Promise<Uint8Array>;
   exists(digest: string): Promise<boolean>;
 }
@@ -35,6 +38,13 @@ export function detectBlobMediaType(bytes: Uint8Array): string {
   if (header.subarray(0, 8).equals(pngSignature)) return 'image/png';
   if (header.subarray(0, 3).equals(jpegSignature)) return 'image/jpeg';
   if (header.toString('latin1', 0, 4) === 'RIFF' && header.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  if (header.toString('latin1', 0, 4) === 'RIFF' && header.toString('latin1', 8, 12) === 'WAVE') return 'audio/wav';
+  if (
+    header.toString('latin1', 0, 3) === 'ID3'
+    || (header.length >= 2 && header[0] === 0xff && (header[1]! & 0xe0) === 0xe0)
+  ) {
+    return 'audio/mpeg';
+  }
   if (header.length >= 12 && header.toString('latin1', 4, 8) === 'ftyp') {
     const brand = header.toString('latin1', 8, 12);
     if (['M4A ', 'M4B ', 'M4P '].includes(brand)) return 'audio/mp4';
@@ -104,6 +114,49 @@ export class LocalFsBlobStore implements BlobStore {
       if (!absent(error, 'EEXIST') || !(await this.exists(digest))) throw error;
     } finally {
       await unlink(temporary);
+    }
+    return info;
+  }
+
+  /**
+   * 流式将本地临时文件按 SHA-256 原子发布至内容寻址存储，避免大文件整份载入堆内存。
+   */
+  async putFile(sourceFilePath: string): Promise<BlobInfo> {
+    const hash = createHash('sha256');
+    const headChunks: Buffer[] = [];
+    let headLen = 0;
+    let totalBytes = 0;
+    for await (const chunk of createReadStream(sourceFilePath)) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      hash.update(buf);
+      totalBytes += buf.byteLength;
+      if (headLen < 1024) {
+        const take = Math.min(1024 - headLen, buf.byteLength);
+        headChunks.push(buf.subarray(0, take));
+        headLen += take;
+      }
+    }
+    const digest = hash.digest('hex');
+    const header = Buffer.concat(headChunks, headLen);
+    const info: BlobInfo = {
+      digest,
+      storageKey: `${digest.slice(0, 2)}/${digest}`,
+      mediaType: detectBlobMediaType(header),
+      bytes: totalBytes,
+    };
+    if (await this.exists(digest)) return info;
+
+    const targetPath = this.path(digest);
+    await mkdir(dirname(targetPath), { recursive: true });
+    await this.checkShard(targetPath);
+    const temporary = join(dirname(targetPath), `.${randomUUID()}.tmp`);
+    try {
+      await pipeline(createReadStream(sourceFilePath), createWriteStream(temporary, { flags: 'wx' }));
+      await link(temporary, targetPath);
+    } catch (error) {
+      if (!absent(error, 'EEXIST') || !(await this.exists(digest))) throw error;
+    } finally {
+      await unlink(temporary).catch(() => {});
     }
     return info;
   }

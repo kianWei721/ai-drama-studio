@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import type { RunStatus } from '@ai-drama-studio/contracts';
 import { ApiError, blobUrl, request, setShotPrimary } from './api-client.ts';
@@ -157,9 +157,35 @@ export function WorkspaceControls() {
 
 type Version = { id: string; rev: number; blobDigest: string; mediaKind: string };
 
+// F43：离屏/卸载时主动释放视频解码缓冲区，避免长会话内存累积。
+export function ReleasablePreviewVideo({
+  src,
+  controls = false,
+  playsInline = false,
+  muted = true,
+}: {
+  src: string;
+  controls?: boolean;
+  playsInline?: boolean;
+  muted?: boolean;
+}) {
+  const ref = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    return () => {
+      if (!el) return;
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+    };
+  }, [src]);
+  return <video ref={ref} controls={controls} playsInline={playsInline} muted={muted} preload="metadata" src={src} />;
+}
+
 export function VersionHistory({ nodeId, rev, shotId, primaryId, disabled }: {
   nodeId: string; rev: number; shotId: string; primaryId: string | null; disabled: boolean;
 }) {
+  const productionId = useStudioStore(s => s.productionId);
   const canvasId = useStudioStore(s => s.canvasId);
   const online = useStudioStore(s => s.connection === 'online');
   const toast = useStudioStore(s => s.showToast);
@@ -189,8 +215,9 @@ export function VersionHistory({ nodeId, rev, shotId, primaryId, disabled }: {
     {primaryId && <button className="ghost" disabled={disabled || saving} onClick={() => void select(null)}>跟随最新</button>}
     {items.map(item => <button className="ghost" key={item.id} disabled={disabled || saving || primaryId === item.id}
       onClick={() => void select(item.id)}>
-      {item.mediaKind === 'image' ? <img alt="" src={blobUrl(item.blobDigest)} loading="lazy" />
-        : <video muted preload="metadata" src={blobUrl(item.blobDigest)} />}
+      {item.mediaKind === 'image'
+        ? <img alt="" src={blobUrl(item.blobDigest, productionId, 'thumbnail')} loading="lazy" />
+        : <ReleasablePreviewVideo src={blobUrl(item.blobDigest, productionId, 'proxy')} />}
       rev {item.rev} · {primaryId === item.id ? '已固定' : '设为本镜主产物'}
     </button>)}
   </details>;

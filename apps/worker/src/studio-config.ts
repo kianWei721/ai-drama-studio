@@ -9,7 +9,8 @@ import {
 import type { GenerationRequest, TextAnalysisRequest, TextAnalysisResult, VendorAdapter } from '@ai-drama-studio/adapters-engine';
 import { LocalFsBlobStore, createCnPorts, createGlobalPorts } from '@ai-drama-studio/adapters-region';
 import { readRuntimeProfile } from '@ai-drama-studio/contracts';
-import type { ExecutionScope, Shot, ShotBudget } from '@ai-drama-studio/contracts';
+import type { ExecutionScope, PublicEngineStatusItem, Shot, ShotBudget } from '@ai-drama-studio/contracts';
+import { defaultVendorLimitsFor } from '@ai-drama-studio/domain';
 import { createBlobReferenceResolver } from './reference-images.ts';
 
 const runFile = promisify(execFile);
@@ -19,6 +20,7 @@ export const DEFAULT_REDIS_URL = 'redis://127.0.0.1:16379';
 export const SPLIT_ENGINE = 'cn.zhipu.glm-5-3-flash';
 export const KEYFRAME_ENGINE = 'cn.zhipu.cogview-3-flash';
 export const MOTION_ENGINE = 'cn.zhipu.cogvideox-flash';
+export const VOICE_ENGINE = 'cn.volc.tts-1-0';
 
 export type RunWork = { scope: ExecutionScope; runId: string };
 export type ExportWork = {
@@ -52,7 +54,18 @@ export function mockShots(story: string, budget?: ShotBudget): Pick<Shot,
   });
 }
 
-export async function mockMedia(mediaKind: 'image' | 'video', aspectRatio?: string) {
+export async function mockMedia(mediaKind: 'image' | 'video' | 'audio', aspectRatio?: string) {
+  if (mediaKind === 'audio') {
+    // 离线生成 2 秒 440Hz AAC M4A（M4A ftyp 魔数被 detectBlobMediaType 识别为 audio/mp4）
+    const { stdout } = await runFile('ffmpeg', [
+      '-nostdin', '-v', 'error',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+      '-c:a', 'aac', '-b:a', '64k',
+      '-movflags', '+frag_keyframe+empty_moov',
+      '-f', 'ipod', 'pipe:1',
+    ], { encoding: 'buffer', windowsHide: true, timeout: 30_000 });
+    return stdout;
+  }
   const dimensions: Readonly<Record<string, string>> = {
     '1:1': '320x320', '4:3': '320x240', '3:4': '240x320', '16:9': '320x180', '9:16': '180x320',
   };
@@ -413,10 +426,52 @@ export function createStudioConfig(env: NodeJS.ProcessEnv = process.env) {
     requireExternalReview: profile.mode === 'production',
     ...(env.AIGC_CONTENT_PRODUCER && { contentProducer: env.AIGC_CONTENT_PRODUCER }),
   }) : createGlobalPorts();
+
+  const liveEngineIds = new Set(mock ? [] : adapters.map((a) => a.capability.engineId));
+  const mockEngineIds = new Set(mock ? adapters.map((a) => a.capability.engineId) : []);
+  const parseEnvInt = (key: string) => {
+    const raw = env[key]?.trim();
+    if (!raw || !/^\d+$/.test(raw)) return undefined;
+    return Number(raw);
+  };
+  const schedulerOverrides = {
+    ...(parseEnvInt('VENDOR_MAX_CONCURRENCY') !== undefined && { maxConcurrent: parseEnvInt('VENDOR_MAX_CONCURRENCY')! }),
+    ...(parseEnvInt('VENDOR_RATE_LIMIT_PER_MIN') !== undefined && { rateLimitPerMinute: parseEnvInt('VENDOR_RATE_LIMIT_PER_MIN')! }),
+    ...(parseEnvInt('VENDOR_TIMEOUT_MS') !== undefined && { timeoutMs: parseEnvInt('VENDOR_TIMEOUT_MS')! }),
+  };
+
+  const engineStatuses: PublicEngineStatusItem[] = ports.vendorAdapterRegistry.list().map((cap) => {
+    const mode = liveEngineIds.has(cap.engineId)
+      ? 'live'
+      : mockEngineIds.has(cap.engineId)
+        ? 'mock'
+        : 'unconfigured';
+    const note = cap.mediaKind === 'audio'
+      ? (mode === 'mock'
+        ? 'CN 语音目录占位：本地 Mock 生成离线音频，真实 HTTP TTS 适配器待采购与配置密钥'
+        : 'CN 语音目录占位：尚未配置真实 HTTP TTS 适配器，默认 Fail-Closed 不跨区降级')
+      : mode === 'live'
+        ? '已配置本区真实 HTTP 适配器'
+        : mode === 'mock'
+          ? '本地开发模拟适配器（生产模式禁用）'
+          : '未配置该引擎供应商密钥（默认 Fail-Closed，不静默回退）';
+    return {
+      engineId: cap.engineId,
+      mediaKind: cap.mediaKind,
+      regions: [...cap.regions],
+      mode,
+      fallbackPolicy: 'fail_closed_no_cross_region' as const,
+      limits: defaultVendorLimitsFor(cap.mediaKind, schedulerOverrides),
+      note,
+    };
+  });
+
   return {
     profile, ports, blobStore, blobRoot,
     databaseUrl,
     redisUrl,
     queuePrefix: env.BULLMQ_PREFIX ?? 'bull',
+    schedulerOverrides,
+    engineStatuses,
   };
 }

@@ -50,6 +50,13 @@
       "when": 1797335302497,
       "tag": "0006_stage5a_production_metrics",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797403534976,
+      "tag": "0007_stage5b_media_and_scheduling",
+      "breakpoints": true
     }
   ]
 }

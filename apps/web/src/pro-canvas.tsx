@@ -43,6 +43,7 @@ const zoomLodSelector = (state: { transform: [number, number, number] }) => zoom
 const NodeCard = memo(function NodeCard({ id, type, selected }: NodeProps<FlowNode>) {
   const node = useStudioStore((state) => state.nodesById[id]);
   const artifact = useStudioStore((state) => state.artifacts[id]);
+  const productionId = useStudioStore((state) => state.productionId);
   const lod = useStore(zoomLodSelector);
   const status = node?.state.status ?? 'draft';
   const isAutonomous = Boolean(node && !node.slotRole);
@@ -59,7 +60,7 @@ const NodeCard = memo(function NodeCard({ id, type, selected }: NodeProps<FlowNo
   }
 
   const thumbUrl = lod === 'detail' && node?.kind === 'visual' && artifact?.blobDigest
-    ? blobUrl(artifact.blobDigest)
+    ? blobUrl(artifact.blobDigest, productionId, 'thumbnail')
     : null;
 
   return (

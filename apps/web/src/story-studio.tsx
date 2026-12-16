@@ -4,6 +4,7 @@ import type { ShotAngle, ShotSize } from '@ai-drama-studio/contracts';
 import { blobUrl } from './api-client.ts';
 import { AssetDrawer } from './asset-drawer.tsx';
 import { EstimateBar } from './estimate-bar.tsx';
+import { ReleasablePreviewVideo } from './workspace-controls.tsx';
 import {
   canRunNode, isRunInFlight, isWorkspaceReadOnly, SHOT_STATUS_LABELS, shotBudgetFor, useStudioStore,
 } from './studio-store.ts';
@@ -153,6 +154,7 @@ export function StoryStudio() {
   const setPreview = useStudioStore((state) => state.setPreview);
   const selectShot = useStudioStore((state) => state.selectShot);
   const openCanvas = useStudioStore((state) => state.openCanvas);
+  const productionId = useStudioStore((state) => state.productionId);
   const productionTitle = useStudioStore((state) => state.productionTitle);
   const activeRun = useStudioStore((state) => state.activeRun);
   const connection = useStudioStore((state) => state.connection);
@@ -189,7 +191,9 @@ export function StoryStudio() {
   ];
   const thumbnails = new Map(nodes.flatMap(n => {
     const digest = artifacts[n.id]?.blobDigest;
-    return n.sourceShotId && n.slotRole === 'keyframe' && digest ? [[n.sourceShotId, blobUrl(digest)] as const] : [];
+    return n.sourceShotId && n.slotRole === 'keyframe' && digest
+      ? [[n.sourceShotId, blobUrl(digest, productionId, 'thumbnail')] as const]
+      : [];
   }));
   const runActive = isRunInFlight(activeRun);
 
@@ -237,18 +241,24 @@ export function StoryStudio() {
     if (!shot) return null;
     const fixed = shot.primaryArtifactId && artifacts[shot.primaryArtifactId];
     if (fixed && fixed.blobDigest && (preview === 'animatic' || fixed.mediaKind === 'video')) {
-      return { id: fixed.artifactId, kind: fixed.mediaKind, src: blobUrl(fixed.blobDigest) };
+      return {
+        id: fixed.artifactId,
+        kind: fixed.mediaKind,
+        src: blobUrl(fixed.blobDigest, productionId, fixed.mediaKind === 'video' ? 'proxy' : 'original'),
+      };
     }
     const candidates = (['motion', 'keyframe'] as const).flatMap((role) => {
       const node = nodes.find((entry) => entry.sourceShotId === shot.id && entry.slotRole === role);
       if (!node) return [];
       const artifact = artifacts[node.id];
       return artifact?.blobDigest ? [{
-        id: artifact.artifactId, kind: role === 'motion' ? 'video' as const : 'image' as const, src: blobUrl(artifact.blobDigest),
+        id: artifact.artifactId,
+        kind: role === 'motion' ? 'video' as const : 'image' as const,
+        src: blobUrl(artifact.blobDigest, productionId, role === 'motion' ? 'proxy' : 'original'),
       }] : [];
     });
     return candidates.find((artifact) => artifact.id === shot.primaryArtifactId) ?? candidates[0] ?? null;
-  }, [shot, nodes, artifacts, preview]);
+  }, [shot, nodes, artifacts, preview, productionId]);
 
   const keyframeNode = shot ? nodes.find((entry) => entry.sourceShotId === shot.id && entry.slotRole === 'keyframe') : undefined;
   const motionNode = shot ? nodes.find((entry) => entry.sourceShotId === shot.id && entry.slotRole === 'motion') : undefined;
@@ -283,7 +293,7 @@ export function StoryStudio() {
               {media ? (
                 <figure className="stage-media">
                   {media.kind === 'video'
-                    ? <video controls playsInline preload="metadata" src={media.src} />
+                    ? <ReleasablePreviewVideo controls playsInline muted={false} src={media.src} />
                     : <img alt={`${shot.title} 首帧产物`} src={media.src} />}
                   <figcaption>
                     {shotSizes[shot.shotSize]} · {shot.durationSeconds} 秒 · {media.kind === 'video' ? '视频产物' : '首帧产物'}

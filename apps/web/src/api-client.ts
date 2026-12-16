@@ -1,25 +1,32 @@
 import {
   agentAuditHealthSchema, agentAuditRecordViewSchema, agentCanvasContextSchema,
   agentPreviewResponseSchema, agentProposalViewSchema, agentToolMetadataSchema,
-  artifactReviewViewSchema, candidateListItemSchema, canvasCommandsPreviewSchema, canvasGroupSchema,
-  compareCandidatesResponseSchema, productionArtifactReviewsResponseSchema,
-  productionEpisodeMetricsResponseSchema, productionModelComparisonResponseSchema,
-  productionRunsResponseSchema, productionShotMetricsResponseSchema,
-  publicEngineCapabilitySchema, publicScriptAnalysisRecordSchema, reviewDecisionViewSchema,
-  runDiagnosticsSchema, runEstimateSchema, runProgressEventSchema, runStatusSchema, scriptRevisionViewSchema,
+  artifactDerivativesResponseSchema, artifactReviewViewSchema, assetImpactResponseSchema,
+  candidateListItemSchema, canvasCommandsPreviewSchema, canvasGroupSchema,
+  compareCandidatesResponseSchema, completeUploadResponseSchema, deletedAssetsResponseSchema,
+  engineStatusResponseSchema, nodeVersionsResponseSchema, productionArtifactReviewsResponseSchema,
+  productionAssetReferencesResponseSchema, productionEpisodeMetricsResponseSchema,
+  productionModelComparisonResponseSchema, productionRunsResponseSchema,
+  productionShotMetricsResponseSchema, publicEngineCapabilitySchema,
+  publicScriptAnalysisRecordSchema, reviewDecisionViewSchema, runDiagnosticsSchema,
+  runEstimateSchema, runProgressEventSchema, runStatusSchema, scriptRevisionViewSchema,
+  uploadChunkResponseSchema, uploadSessionViewSchema,
 } from '@ai-drama-studio/contracts';
 import type {
   AgentAuditHealth, AgentAuditRecordView, AgentCanvasContext, AgentPlanRequest,
-  AgentPreviewResponse, AgentProposalView, AgentToolMetadata, ArtifactReviewView,
-  AspectRatio, Binding, CandidateListItem, CandidateStatus, CanonicalParams,
-  CanvasCommandsPreview, CanvasCommandsRequest, CanvasGroup,
-  CompareCandidatesResponse, CreateRunRequest, DirectorPresetId, EngineRef, ExportJob, ExportRequest,
-  MediaKind, ProductionArtifactReviewsResponse, ProductionEpisodeMetricsResponse,
-  ProductionModelComparisonResponse, ProductionRunsResponse, ProductionShotMetricsResponse,
-  PromotionMeta, PublicEngineCapability, PublicScriptAnalysisRecord, RegionCode,
-  ReviewDecisionKind, ReviewDecisionOverride, ReviewDecisionView, ReviewTargetKind,
+  AgentPreviewResponse, AgentProposalView, AgentToolMetadata, ArtifactDerivativesResponse,
+  ArtifactReviewView, AspectRatio, AssetImpactKind, AssetImpactResponse, Binding, BlobVariant,
+  CandidateListItem, CandidateStatus, CanonicalParams, CanvasCommandsPreview, CanvasCommandsRequest,
+  CanvasGroup, CompareCandidatesResponse, CompleteUploadResponse, CreateRunRequest,
+  CreateUploadSessionRequest, DeletedAssetsResponse, DirectorPresetId, EngineRef,
+  EngineStatusResponse, ExportJob, ExportRequest, MediaDerivativeKind, MediaKind,
+  NodeVersionsResponse, ProductionArtifactReviewsResponse, ProductionAssetReferencesResponse,
+  ProductionEpisodeMetricsResponse, ProductionModelComparisonResponse, ProductionRunsResponse,
+  ProductionShotMetricsResponse, PromotionMeta, PublicEngineCapability, PublicScriptAnalysisRecord,
+  RegionCode, ReviewDecisionKind, ReviewDecisionOverride, ReviewDecisionView, ReviewTargetKind,
   RunDiagnostics, RunEstimate, RunProgressEvent, RunStatus, ScriptRevisionView, Shot, ShotAngle,
   ShotBudget, ShotSize, SplitStoryRequest, SubmitArtifactReviewRequest, TaskStatus,
+  UploadChunkRequest, UploadChunkResponse, UploadSessionView,
 } from '@ai-drama-studio/contracts';
 import type { CanvasNode, MergedCandidateAnalysisView } from '@ai-drama-studio/domain';
 import { reconnectDelayMs } from './run-progress.ts';
@@ -56,7 +63,7 @@ export class ApiError extends Error {
 }
 
 type RequestOptions = {
-  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   idempotencyKey?: string;
   timeoutMs?: number;
@@ -403,8 +410,16 @@ export function getExport(exportId: string): Promise<ExportStatusResponse> {
   return request<ExportStatusResponse>(`/exports/${encodeURIComponent(exportId)}`);
 }
 
-export function blobUrl(digest: string): string {
-  return `${apiBaseUrl}/blobs/${encodeURIComponent(digest)}`;
+export function blobUrl(
+  digest: string,
+  productionId?: string | null,
+  variant: BlobVariant = 'original',
+): string {
+  const query = variant !== 'original' ? `?variant=${encodeURIComponent(variant)}` : '';
+  if (productionId) {
+    return `${apiBaseUrl}/productions/${encodeURIComponent(productionId)}/blobs/${encodeURIComponent(digest)}${query}`;
+  }
+  return `${apiBaseUrl}/blobs/${encodeURIComponent(digest)}${query}`;
 }
 
 export type DirectorPresetInfo = {
@@ -511,10 +526,13 @@ export function listProductionAssets(productionId: string): Promise<ProductionAs
   return request<ProductionAssetsBundle>(`/productions/${encodeURIComponent(productionId)}/assets`);
 }
 
-export function uploadReferenceImage(dataBase64: string): Promise<UploadedBlobResponse> {
+export function uploadReferenceImage(
+  productionId: string,
+  dataBase64: string,
+): Promise<UploadedBlobResponse> {
   return request<UploadedBlobResponse>('/blobs/upload', {
     method: 'POST',
-    body: { dataBase64 },
+    body: { productionId, dataBase64 },
     timeoutMs: 30_000,
   });
 }
@@ -961,4 +979,142 @@ export async function getProductionModelComparison(
 ): Promise<ProductionModelComparisonResponse> {
   const res = await request<unknown>(`/productions/${encodeURIComponent(productionId)}/metrics/models`);
   return productionModelComparisonResponseSchema.parse(res);
+}
+
+// 阶段 ⑤-B：分片上传、派生媒体、资产引用追溯与供应商适配实态
+export async function createUploadSession(
+  productionId: string,
+  body: CreateUploadSessionRequest,
+): Promise<UploadSessionView> {
+  const res = await request<unknown>(`/productions/${encodeURIComponent(productionId)}/uploads`, {
+    method: 'POST',
+    body,
+  });
+  return uploadSessionViewSchema.parse(res);
+}
+
+export async function getUploadSession(
+  productionId: string,
+  uploadId: string,
+): Promise<UploadSessionView> {
+  const res = await request<unknown>(
+    `/productions/${encodeURIComponent(productionId)}/uploads/${encodeURIComponent(uploadId)}`,
+  );
+  return uploadSessionViewSchema.parse(res);
+}
+
+export async function uploadSessionChunk(
+  productionId: string,
+  uploadId: string,
+  chunkIndex: number,
+  body: UploadChunkRequest,
+): Promise<UploadChunkResponse> {
+  const res = await request<unknown>(
+    `/productions/${encodeURIComponent(productionId)}/uploads/${encodeURIComponent(uploadId)}/chunks/${chunkIndex}`,
+    { method: 'PUT', body, timeoutMs: 30_000 },
+  );
+  return uploadChunkResponseSchema.parse(res);
+}
+
+export async function completeUploadSession(
+  productionId: string,
+  uploadId: string,
+): Promise<CompleteUploadResponse> {
+  const res = await request<unknown>(
+    `/productions/${encodeURIComponent(productionId)}/uploads/${encodeURIComponent(uploadId)}/complete`,
+    { method: 'POST', timeoutMs: 60_000 },
+  );
+  return completeUploadResponseSchema.parse(res);
+}
+
+export async function abortUploadSession(
+  productionId: string,
+  uploadId: string,
+): Promise<{ aborted: true; uploadId: string }> {
+  return request<{ aborted: true; uploadId: string }>(
+    `/productions/${encodeURIComponent(productionId)}/uploads/${encodeURIComponent(uploadId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function listArtifactDerivatives(
+  productionId: string,
+  artifactId: string,
+): Promise<ArtifactDerivativesResponse> {
+  const res = await request<unknown>(
+    `/productions/${encodeURIComponent(productionId)}/artifacts/${encodeURIComponent(artifactId)}/derivatives`,
+  );
+  return artifactDerivativesResponseSchema.parse(res);
+}
+
+export async function retryArtifactDerivatives(
+  productionId: string,
+  artifactId: string,
+  kinds?: readonly MediaDerivativeKind[],
+): Promise<ArtifactDerivativesResponse> {
+  const res = await request<unknown>(
+    `/productions/${encodeURIComponent(productionId)}/artifacts/${encodeURIComponent(artifactId)}/derivatives/retry`,
+    { method: 'POST', ...(kinds ? { body: { kinds } } : {}) },
+  );
+  return artifactDerivativesResponseSchema.parse(res);
+}
+
+export async function listProductionAssetReferences(
+  productionId: string,
+): Promise<ProductionAssetReferencesResponse> {
+  const res = await request<unknown>(`/productions/${encodeURIComponent(productionId)}/assets/references`);
+  return productionAssetReferencesResponseSchema.parse(res);
+}
+
+export async function getAssetImpact(
+  productionId: string,
+  assetKind: AssetImpactKind,
+  assetId: string,
+): Promise<AssetImpactResponse> {
+  const res = await request<unknown>(
+    `/productions/${encodeURIComponent(productionId)}/assets/${encodeURIComponent(assetKind)}/${encodeURIComponent(assetId)}/impact`,
+  );
+  return assetImpactResponseSchema.parse(res);
+}
+
+export async function listNodeVersions(
+  productionId: string,
+  nodeId: string,
+): Promise<NodeVersionsResponse> {
+  const res = await request<unknown>(
+    `/productions/${encodeURIComponent(productionId)}/nodes/${encodeURIComponent(nodeId)}/versions`,
+  );
+  return nodeVersionsResponseSchema.parse(res);
+}
+
+export async function restoreNodeVersion(
+  productionId: string,
+  nodeId: string,
+  artifactId: string,
+  syncShotPrimary = false,
+): Promise<NodeVersionsResponse> {
+  const res = await request<unknown>(
+    `/productions/${encodeURIComponent(productionId)}/nodes/${encodeURIComponent(nodeId)}/versions/${encodeURIComponent(artifactId)}/restore`,
+    { method: 'POST', body: { syncShotPrimary } },
+  );
+  return nodeVersionsResponseSchema.parse(res);
+}
+
+export async function listDeletedAssets(productionId: string): Promise<DeletedAssetsResponse> {
+  const res = await request<unknown>(`/productions/${encodeURIComponent(productionId)}/assets/deleted`);
+  return deletedAssetsResponseSchema.parse(res);
+}
+
+export async function restoreDeletedCharacter(
+  productionId: string,
+  characterId: string,
+): Promise<{ restored: true; character: { id: string; productionId: string; name: string; description: string } }> {
+  return request(`/productions/${encodeURIComponent(productionId)}/assets/characters/${encodeURIComponent(characterId)}/restore`, {
+    method: 'POST',
+  });
+}
+
+export async function getEngineStatus(): Promise<EngineStatusResponse> {
+  const res = await request<unknown>('/engines/status');
+  return engineStatusResponseSchema.parse(res);
 }

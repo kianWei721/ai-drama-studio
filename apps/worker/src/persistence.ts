@@ -1,20 +1,24 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { and, asc, eq, inArray, isNull, or } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
-  ExecutionRepository, LedgerRepository, MetricsRepository, PlanRepository, StageRepository, artifact, blob, ledger,
-  nodeTask, run, tenant, createRedisRunTokenStore,
+  ExecutionRepository, LedgerRepository, MediaRepository, MetricsRepository, PlanRepository,
+  StageRepository, artifact, blob, ledger, nodeTask, run, tenant, createRedisRunTokenStore,
 } from '@ai-drama-studio/db';
 import type { Db, RepositoryScope } from '@ai-drama-studio/db';
 import { blobDigest } from '@ai-drama-studio/adapters-region';
 import {
   ASPECT_RATIOS, runProgressEventSchema, sanitizeDiagnosticText, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES,
 } from '@ai-drama-studio/contracts';
-import type { AspectRatio, RunProgressEvent, RunStatus, TaskStatus } from '@ai-drama-studio/contracts';
+import type { AspectRatio, RunProgressEvent, RunStatus, TaskStatus, VendorErrorCode } from '@ai-drama-studio/contracts';
+import { classifyVendorFailure } from '@ai-drama-studio/domain';
 import type { Redis } from 'ioredis';
 import { createQueueHandlers } from './handlers.ts';
 import type { ExportJob, GenerationJob } from './handlers.ts';
+import { deriveAndStoreArtifactMedia } from './media-proxy.ts';
 import { MOTION_ENGINE, hashKey, mockMedia, runChannel } from './studio-config.ts';
 import type { ExportWork, RunWork, createStudioConfig } from './studio-config.ts';
+import { VendorScheduledError, VendorScheduler } from './vendor-scheduler.ts';
 
 export function liveScope(
   table: { tenantId: AnyPgColumn; region: AnyPgColumn; deletedAt: AnyPgColumn },
@@ -39,16 +43,9 @@ export function isRunComplete(status: string): status is RunStatus {
   return TERMINAL_RUN_SET.has(status);
 }
 
-function classifyWorkerErrorCode(errorMessage?: string): string {
-  const msg = (errorMessage ?? '').toLowerCase();
-  if (!msg) return 'job_failed';
-  if (msg.includes('超时') || msg.includes('timeout')) return 'timeout';
-  if (msg.includes('限流') || msg.includes('429') || msg.includes('rate')) return 'rate_limited';
-  if (msg.includes('预检') || msg.includes('审核') || msg.includes('违规') || msg.includes('合规')) return 'precheck_failed';
-  if (msg.includes('锁定') || msg.includes('版本已变化')) return 'stale_revision';
-  if (msg.includes('参考图')) return 'invalid_reference';
-  if (msg.includes('适配器') || msg.includes('不可用') || msg.includes('502') || msg.includes('503')) return 'upstream_down';
-  return 'job_failed';
+function classifyWorkerErrorCode(error: unknown, errorMessage?: string): VendorErrorCode {
+  if (error instanceof VendorScheduledError) return error.code;
+  return classifyVendorFailure(error ?? new Error(errorMessage ?? 'job_failed')).code;
 }
 
 export function taskEvent(task: typeof nodeTask.$inferSelect, output?: typeof artifact.$inferSelect, errorMessage?: string) {
@@ -68,10 +65,12 @@ export function completedEvent(runRow: typeof run.$inferSelect): RunProgressEven
 
 export function createPersistentHandlers(options: {
   db: Db; redis: Redis; config: ReturnType<typeof createStudioConfig>; watermarkFontPath?: string;
+  scheduler?: VendorScheduler;
 }) {
   const { db, redis, config, watermarkFontPath } = options;
   const { ports, blobStore } = config;
   const handlers = createQueueHandlers(ports, { blobStore, sharedEditorialSource: true, ...(watermarkFontPath && { watermarkFontPath }) });
+  const scheduler = options.scheduler ?? new VendorScheduler({ defaultOverrides: config.schedulerOverrides });
   const tokens = createRedisRunTokenStore(redis);
   async function publish(event: RunProgressEvent) {
     // 事务提交后再缓存错误、通知客户端，Redis 故障不影响结算。
@@ -145,6 +144,7 @@ export function createPersistentHandlers(options: {
     let generated: Awaited<ReturnType<typeof handlers.generation>> | undefined;
     const upstreamRevs: Record<string, number> = {};
     let errorMessage: string | undefined;
+    let failureError: unknown;
     try {
       const graph = await new StageRepository(db, scope).getCanvas(task.canvasId);
       const storedNode = graph?.nodes.find(({ id }) => id === task.nodeId);
@@ -167,7 +167,11 @@ export function createPersistentHandlers(options: {
       const referenceIds = params.referenceArtifactIds ?? [];
       const references = referenceIds.length ? await db.select().from(artifact).where(and(
         liveScope(artifact, scope),
-        or(eq(artifact.canvasId, task.canvasId), isNull(artifact.canvasId)),
+        or(
+          eq(artifact.canvasId, task.canvasId),
+          eq(artifact.productionId, scope.productionId),
+          and(isNull(artifact.canvasId), isNull(artifact.productionId)),
+        ),
         eq(artifact.mediaKind, 'image'),
         inArray(artifact.id, referenceIds),
       )) : [];
@@ -179,12 +183,37 @@ export function createPersistentHandlers(options: {
         scope, engineRef, params, idemKey: task.idemKey, mediaKind: capability.mediaKind,
         referenceStorageKeys: Object.fromEntries(references.map(({ id, blobDigest }) => [id, blobDigest])),
       };
-      generated = await handlers.generation(generationInput);
+      const maxVendorAttempts = 3;
+      for (let attempt = 1; attempt <= maxVendorAttempts; attempt += 1) {
+        try {
+          generated = await scheduler.schedule(
+            { engineId: engineRef.engineId, mediaKind: capability.mediaKind, priority: liveTask.priority },
+            () => handlers.generation(generationInput),
+          );
+          break;
+        } catch (err) {
+          if (err instanceof VendorScheduledError && err.retryable && attempt < maxVendorAttempts) {
+            await publish(taskEvent(await repository.updateTaskStatus(liveTask.id, {
+              status: 'retrying',
+              errorCode: err.code,
+            }), undefined, err.message));
+            await delay(Math.min(2_000, 250 * 2 ** (attempt - 1)));
+            await publish(taskEvent(await repository.updateTaskStatus(liveTask.id, {
+              status: 'running',
+              progress: Math.min(20, attempt * 5),
+            })));
+            continue;
+          }
+          throw err;
+        }
+      }
     } catch (error) {
+      failureError = error;
       errorMessage = error instanceof Error ? error.message : '生成失败';
     }
 
     // 账务锁与提交执行使用相同顺序。终态、产物和账务只在整笔事务成功后可见。
+    let persistedArtifact: typeof artifact.$inferSelect | undefined;
     const result = await db.transaction(async (tx) => {
       await tx.select({ id: tenant.tenantId }).from(tenant).where(liveScope(tenant, scope)).for('update');
       const transactionalDb = repositoryConnection(tx);
@@ -208,10 +237,12 @@ export function createPersistentHandlers(options: {
           });
         } catch (error) {
           if (!(error instanceof Error) || error.message !== '节点已锁定或版本已变化') throw error;
+          failureError = error;
           errorMessage = error.message;
         }
       }
       if (output) {
+        persistedArtifact = output;
         await billing.recordLedgerEntry({
           kind: 'settle', taskId: task.id, idemKey: hashKey({ taskId: task.id, kind: 'settle' }),
           currency: reserve.currency, costMicros: reserve.costMicros,
@@ -228,7 +259,7 @@ export function createPersistentHandlers(options: {
       } else {
         await tasks.updateTaskStatus(task.id, {
           status: 'failed',
-          errorCode: classifyWorkerErrorCode(errorMessage),
+          errorCode: classifyWorkerErrorCode(failureError, errorMessage),
         });
         await billing.recordLedgerEntry({
           kind: 'refund', taskId: task.id, idemKey: hashKey({ taskId: task.id, kind: 'refund' }),
@@ -237,6 +268,19 @@ export function createPersistentHandlers(options: {
       }
       return taskEvent((await tasks.getTask(task.id))!, output, errorMessage);
     });
+    if (persistedArtifact) {
+      // 事务释放后再尽力派生缩略图/预览代理（F43），失败写表供恢复，绝不阻塞结算与推送。
+      await deriveAndStoreArtifactMedia({
+        db,
+        scope,
+        productionId: scope.productionId,
+        artifactId: persistedArtifact.id,
+        blobDigest: persistedArtifact.blobDigest,
+        mediaKind: persistedArtifact.mediaKind,
+        mediaType: persistedArtifact.mediaType,
+        blobStore,
+      }).catch(() => {});
+    }
     await publish(result);
     return result.status as TaskStatus;
   }
@@ -287,7 +331,7 @@ export function createPersistentHandlers(options: {
           if (isTaskComplete(item.status)) continue;
           const updated = await tasks.updateTaskStatus(item.id, {
             status: 'failed',
-            errorCode: classifyWorkerErrorCode(reason),
+            errorCode: classifyWorkerErrorCode(error, reason),
           });
           const [reserve] = await tx.select().from(ledger).where(and(
             liveScope(ledger, scope), eq(ledger.taskId, item.id), eq(ledger.kind, 'reserve'),
@@ -355,11 +399,16 @@ export function createPersistentHandlers(options: {
       await db.transaction(async (tx) => {
         await tx.insert(blob).values(files.map(({ digest, storageKey }) => ({ ...scope, digest, storageKey, refCount: 1 })))
           .onConflictDoNothing();
+        const mediaRepo = new MediaRepository(repositoryConnection(tx), scope);
+        for (const file of files) {
+          await mediaRepo.grantProductionBlob(scope.productionId, file.digest, 'export');
+        }
       });
+      const blobBase = '/api/productions/' + encodeURIComponent(scope.productionId) + '/blobs/';
       return {
-        mp4Url: '/api/blobs/' + bundle.mp4.digest,
-        fcpxmlUrl: '/api/blobs/' + bundle.fcpxml.digest,
-        srtUrl: '/api/blobs/' + bundle.srt.digest,
+        mp4Url: blobBase + bundle.mp4.digest,
+        fcpxmlUrl: blobBase + bundle.fcpxml.digest,
+        srtUrl: blobBase + bundle.srt.digest,
       };
     },
   };

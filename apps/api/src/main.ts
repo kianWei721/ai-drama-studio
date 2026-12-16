@@ -38,7 +38,8 @@ if (mode === 'local' && (process.env.NODE_ENV === 'production' || !LOOPBACK_HOST
 
 const app = await NestFactory.create<NestFastifyApplication>(
   AppModule,
-  new FastifyAdapter({ forceCloseConnections: true, bodyLimit: 8 * 1024 * 1024 }),
+  // 兼容 F42 最大 10 MiB 分片的 Base64 JSON 封装（~14 MiB）
+  new FastifyAdapter({ forceCloseConnections: true, bodyLimit: 18 * 1024 * 1024 }),
 );
 app.setGlobalPrefix('api');
 app.useGlobalFilters(new HttpErrorFilter());

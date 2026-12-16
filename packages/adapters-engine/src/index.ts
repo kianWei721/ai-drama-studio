@@ -190,6 +190,11 @@ export const CN_LAUNCH_CAPABILITIES = [
       referenceSurcharge: [{ upTo: 4, computePoints: 5, costMicros: 50_000 }],
     },
   },
+  {
+    // 阶段 ⑤-B（F45）：CN 语音目录占位；真实 HTTP 语音适配器待供应商采购与密钥配置，当前仅支持本地 Mock 验收。
+    engineId: 'cn.volc.tts-1-0', regions: ['cn'], mediaKind: 'audio', maxReferenceCount: 0,
+    pricing: { currency: 'CNY', computePoints: 2, costMicros: 20_000, referenceSurcharge: [] },
+  },
 ] satisfies EngineCapability[];
 
 export * from './http.ts';

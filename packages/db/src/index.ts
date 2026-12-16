@@ -4,7 +4,7 @@ export type { Db } from './database.ts';
 export { AuthRepository, hashPassword, hashSessionToken, normalizeEmail, verifyPassword } from './auth-repository.ts';
 export type { SessionPrincipal } from './auth-repository.ts';
 export { PlanRepository, LOCAL_TENANT_ID } from './plan-repository.ts';
-export { AssetRepository } from './asset-repository.ts';
+export { AssetRepository, NodeVersionRestoreError } from './asset-repository.ts';
 export {
   CanvasRevConflictError, CanvasRunActiveError, StageRepository,
 } from './stage-repository.ts';
@@ -27,4 +27,6 @@ export type {
   CostReconciliationRow, ProductionMetricFacts, RecordActualCostReconciliationInput,
   SubmitArtifactReviewInput, UpsertTaskCostReconciliationInput,
 } from './metrics-repository.ts';
+export { MediaRepository, UploadSessionStateError } from './media-repository.ts';
+export type { MediaDerivativeRow, UploadSessionRow } from './media-repository.ts';
 export type { RepositoryScope } from './repository-scope.ts';
