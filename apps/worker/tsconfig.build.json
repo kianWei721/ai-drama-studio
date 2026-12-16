@@ -19,6 +19,9 @@
       "path": "../../packages/contracts/tsconfig.build.json"
     },
     {
+      "path": "../../packages/domain/tsconfig.build.json"
+    },
+    {
       "path": "../../packages/adapters-region/tsconfig.build.json"
     },
     {

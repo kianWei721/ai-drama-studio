@@ -559,3 +559,4 @@ export type RunDiagnostics = z.infer<typeof runDiagnosticsSchema>;
 export * from './intake.ts';
 export * from './canvas-commands.ts';
 export * from './agent.ts';
+export * from './production-metrics.ts';

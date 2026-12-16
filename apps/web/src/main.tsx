@@ -8,6 +8,7 @@ import './studio.css';
 
 const ProCanvas = lazy(() => import('./pro-canvas.tsx').then((module) => ({ default: module.ProCanvas })));
 const IntakeStudio = lazy(() => import('./intake-studio.tsx').then((module) => ({ default: module.IntakeStudio })));
+const MetricsStudio = lazy(() => import('./metrics-studio.tsx').then((module) => ({ default: module.MetricsStudio })));
 const CanvasBenchmark = lazy(() => import('./canvas-benchmark.tsx').then((module) => ({ default: module.CanvasBenchmark })));
 
 function ConnectionBadge() {
@@ -72,6 +73,7 @@ function Workspace() {
           <button type="button" aria-pressed={view === 'intake'} onClick={() => setView('intake')}>选题分析</button>
           <button type="button" aria-pressed={view === 'story'} onClick={() => setView('story')}>Story Studio</button>
           <button type="button" aria-pressed={view === 'canvas'} onClick={() => setView('canvas')}>Pro Canvas</button>
+          <button type="button" aria-pressed={view === 'metrics'} onClick={() => setView('metrics')}>生产复盘</button>
         </nav>
         <ConnectionBadge />
         <WorkspaceControls />
@@ -82,6 +84,8 @@ function Workspace() {
           <Suspense fallback={<p role="status">选题分析加载中</p>}><IntakeStudio /></Suspense>
         ) : view === 'story' ? (
           <StoryStudio />
+        ) : view === 'metrics' ? (
+          <Suspense fallback={<p role="status">生产复盘加载中</p>}><MetricsStudio /></Suspense>
         ) : (
           <Suspense fallback={<p role="status">画布加载中</p>}><ProCanvas /></Suspense>
         )}

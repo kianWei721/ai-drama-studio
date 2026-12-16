@@ -13,11 +13,14 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "reconcile": "node dist/reconcile-cli.js",
+    "reconcile:cost": "node dist/reconcile-cost-cli.js",
+    "reconcile:cost:dev": "node --conditions=source src/reconcile-cost-cli.ts",
     "start": "node --use-env-proxy dist/main.js",
     "test": "node --conditions=source --test test/*.test.ts"
   },
   "dependencies": {
     "@ai-drama-studio/contracts": "0.1.0",
+    "@ai-drama-studio/domain": "0.1.0",
     "@ai-drama-studio/adapters-region": "0.1.0",
     "@ai-drama-studio/adapters-engine": "0.1.0",
     "@ai-drama-studio/db": "0.1.0",

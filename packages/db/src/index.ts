@@ -9,7 +9,7 @@ export {
   CanvasRevConflictError, CanvasRunActiveError, StageRepository,
 } from './stage-repository.ts';
 export { ExecutionRepository, summarizeRunStatus, updateRunStatus } from './execution-repository.ts';
-export type { RunSubmission, RunTokenStore } from './execution-repository.ts';
+export type { RunSubmission, RunTokenStore, TaskSubmission } from './execution-repository.ts';
 export { createRedisRunTokenStore } from './redis-run-tokens.ts';
 export { LedgerRepository } from './ledger-repository.ts';
 export type { RecordLedgerInput } from './ledger-repository.ts';
@@ -22,4 +22,9 @@ export type {
   AgentAuditLogRow, AgentBatchItemRow, AgentProposalRow,
   AppendAgentAuditInput, CreateAgentProposalInput, CreateBatchItemInput,
 } from './agent-repository.ts';
+export { ArtifactReviewValidationError, MetricsRepository } from './metrics-repository.ts';
+export type {
+  CostReconciliationRow, ProductionMetricFacts, RecordActualCostReconciliationInput,
+  SubmitArtifactReviewInput, UpsertTaskCostReconciliationInput,
+} from './metrics-repository.ts';
 export type { RepositoryScope } from './repository-scope.ts';

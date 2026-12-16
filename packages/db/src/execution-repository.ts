@@ -1,16 +1,18 @@
 import { createHash } from 'node:crypto';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import {
   consumedRevisionSchema, createRunRequestSchema, taskStatusSchema, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES,
 } from '@ai-drama-studio/contracts';
-import type { CreateRunRequest, RunStatus, ShotStatus, TaskStatus } from '@ai-drama-studio/contracts';
+import type {
+  CreateRunRequest, DifficultyTier, MediaKind, MetricTaskKind, RunStatus, ShotStatus, TaskStatus,
+} from '@ai-drama-studio/contracts';
 import { computeDirty } from '@ai-drama-studio/domain';
 import type { Db, DbTransaction } from './database.ts';
 import { appendLedgerEntry, assertLedgerReplay, lockTenant } from './ledger-repository.ts';
 import type { ReserveLedgerEntry } from './ledger-repository.ts';
 import { lockCanvas, required, scoped, ScopedRepository } from './repository-scope.ts';
 import type { RepositoryScope } from './repository-scope.ts';
-import { artifact, blob, ledger, node, nodeBinding, nodeState, nodeTask, run } from './schema.ts';
+import { artifact, artifactReview, blob, ledger, node, nodeBinding, nodeState, nodeTask, run } from './schema.ts';
 
 export interface RunTokenStore {
   setIfAbsent(key: string, value: string, ttlSeconds: number): Promise<boolean>;
@@ -18,7 +20,16 @@ export interface RunTokenStore {
   delete?(key: string): Promise<void>;
 }
 
-type TaskSubmission = { nodeId: string; idemKey: string; reserve?: Omit<ReserveLedgerEntry, 'taskId' | 'kind'> };
+export type TaskSubmission = {
+  nodeId: string;
+  idemKey: string;
+  engineId?: string | null;
+  mediaKind?: MediaKind | null;
+  taskKind?: MetricTaskKind | null;
+  difficultyTier?: DifficultyTier | null;
+  priority?: number;
+  reserve?: Omit<ReserveLedgerEntry, 'taskId' | 'kind'>;
+};
 export type RunSubmission = CreateRunRequest & { tasks: readonly TaskSubmission[] };
 
 type TaskOutput = Pick<typeof artifact.$inferInsert, 'mediaKind' | 'mediaType' | 'blobDigest'> & {
@@ -155,9 +166,21 @@ export class ExecutionRepository extends ScopedRepository {
         });
         const [saved] = await tx.insert(run).values({ ...this.scope, canvasId, scopeJson: ordered, planJson }).returning();
         const savedRun = required(saved, '执行');
-        const tasks = await tx.insert(nodeTask).values(requested.map(({ nodeId, idemKey }) => ({
-          ...this.scope, canvasId, runId: savedRun.id, nodeId, idemKey,
-        }))).returning();
+        const tasks = await tx.insert(nodeTask).values(requested.map((item) => {
+          const selectedNode = selectedById.get(item.nodeId)!;
+          return {
+            ...this.scope,
+            canvasId,
+            runId: savedRun.id,
+            nodeId: item.nodeId,
+            idemKey: item.idemKey,
+            engineId: item.engineId ?? selectedNode.engineRef?.engineId ?? null,
+            mediaKind: item.mediaKind ?? null,
+            taskKind: item.taskKind ?? null,
+            difficultyTier: item.difficultyTier ?? null,
+            priority: item.priority ?? 5,
+          };
+        })).returning();
         for (const task of tasks) {
           const reserve = byNode.get(task.nodeId)?.reserve;
           if (reserve) await appendLedgerEntry(tx, this.scope, { ...reserve, kind: 'reserve', taskId: task.id });
@@ -190,17 +213,28 @@ export class ExecutionRepository extends ScopedRepository {
     });
   }
 
-  updateTaskStatus(id: string, input: { status: TaskStatus; progress?: number; vendorJobId?: string }) {
+  updateTaskStatus(
+    id: string,
+    input: { status: TaskStatus; progress?: number; vendorJobId?: string; errorCode?: string | null },
+  ) {
     const status = taskStatusSchema.parse(input.status);
     return this.withLockedTask(id, async (tx, task) => {
       if (TERMINAL.has(task.status)) {
         if (task.status !== status) throw new Error('不能改写已结束任务的状态');
         return task;
       }
+      const now = new Date();
+      const enteringRunning = status === 'running' && task.status !== 'running';
       const [row] = await tx.update(nodeTask).set({
         status,
         ...(input.progress !== undefined && { progress: input.progress }),
         ...(input.vendorJobId !== undefined && { vendorJobId: input.vendorJobId }),
+        ...(input.errorCode !== undefined && { errorCode: input.errorCode }),
+        ...(enteringRunning && {
+          attemptCount: task.attemptCount + 1,
+          startedAt: task.startedAt ?? now,
+        }),
+        ...(TERMINAL.has(status) && { endedAt: task.endedAt ?? now }),
       }).where(and(scoped(nodeTask, this.scope), eq(nodeTask.id, id))).returning();
       await syncNodeStatusForTask(tx, this.scope, task.canvasId, task.nodeId, status);
       await updateRunStatus(tx, this.scope, task.runId);
@@ -228,6 +262,29 @@ export class ExecutionRepository extends ScopedRepository {
       const rev = state.rev + 1;
       const consumed = consumedRevisionSchema.parse({ rev, upstreamRevs: output.upstreamRevs });
 
+      let prevArtifactId: string | null = null;
+      if (state.primaryArtifactId) {
+        const [primaryArt] = await tx.select({ id: artifact.id }).from(artifact)
+          .where(and(
+            scoped(artifact, this.scope),
+            eq(artifact.canvasId, task.canvasId),
+            eq(artifact.nodeId, task.nodeId),
+            eq(artifact.id, state.primaryArtifactId),
+          ));
+        prevArtifactId = primaryArt?.id ?? null;
+      }
+      if (!prevArtifactId) {
+        const [latestArt] = await tx.select({ id: artifact.id }).from(artifact)
+          .where(and(
+            scoped(artifact, this.scope),
+            eq(artifact.canvasId, task.canvasId),
+            eq(artifact.nodeId, task.nodeId),
+          ))
+          .orderBy(desc(artifact.rev))
+          .limit(1);
+        prevArtifactId = latestArt?.id ?? null;
+      }
+
       const upstream = await tx.select({ id: nodeBinding.sourceNodeId, rev: nodeState.rev }).from(nodeBinding)
         .leftJoin(nodeState, and(scoped(nodeState, this.scope), eq(nodeState.canvasId, nodeBinding.canvasId),
           eq(nodeState.nodeId, nodeBinding.sourceNodeId)))
@@ -238,16 +295,43 @@ export class ExecutionRepository extends ScopedRepository {
         target: [blob.tenantId, blob.region, blob.digest], set: { refCount: sql`${blob.refCount} + 1` },
       });
       const [inserted] = await tx.insert(artifact).values({
-        ...this.scope, taskId, canvasId: task.canvasId, nodeId: task.nodeId, rev,
-        blobDigest: output.blobDigest, mediaKind: output.mediaKind, mediaType: output.mediaType,
+        ...this.scope,
+        taskId,
+        canvasId: task.canvasId,
+        nodeId: task.nodeId,
+        rev,
+        parentArtifactId: prevArtifactId,
+        blobDigest: output.blobDigest,
+        mediaKind: output.mediaKind,
+        mediaType: output.mediaType,
       }).returning();
       const result = required(inserted, '产物');
+
+      if (prevArtifactId) {
+        // 若前驱版本当前处于 rework 且尚未挂接替代版本，则自动回填替代链。
+        await tx.update(artifactReview)
+          .set({ supersededByArtifactId: result.id })
+          .where(and(
+            scoped(artifactReview, this.scope),
+            eq(artifactReview.artifactId, prevArtifactId),
+            eq(artifactReview.isCurrent, true),
+            eq(artifactReview.decision, 'rework'),
+            sql`${artifactReview.supersededByArtifactId} is null`,
+          ));
+      }
+
+      const now = new Date();
       await tx.update(nodeState).set({
         rev, consumed, primaryArtifactId: result.id, status: 'ready',
         dirty: computeDirty({ rev, consumed }, Object.fromEntries(upstream.map(({ id, rev }) => [id, rev]))),
       }).where(filter);
-      await tx.update(nodeTask).set({ status: 'succeeded', progress: 100 })
-        .where(and(scoped(nodeTask, this.scope), eq(nodeTask.id, task.id)));
+      await tx.update(nodeTask).set({
+        status: 'succeeded',
+        progress: 100,
+        startedAt: task.startedAt ?? now,
+        endedAt: task.endedAt ?? now,
+        attemptCount: Math.max(1, task.attemptCount),
+      }).where(and(scoped(nodeTask, this.scope), eq(nodeTask.id, task.id)));
       await updateRunStatus(tx, this.scope, task.runId);
       return result;
     });
@@ -268,7 +352,7 @@ export class ExecutionRepository extends ScopedRepository {
 
       for (const task of tasks) {
         if (task.status !== 'queued') continue;
-        const [updatedTask] = await tx.update(nodeTask).set({ status: 'canceled' })
+        const [updatedTask] = await tx.update(nodeTask).set({ status: 'canceled', endedAt: new Date() })
           .where(and(scoped(nodeTask, this.scope), eq(nodeTask.id, task.id), eq(nodeTask.status, 'queued')))
           .returning();
         if (!updatedTask) continue;

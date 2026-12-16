@@ -11,7 +11,8 @@ import {
   TERMINAL_RUN_STATUSES, createRunRequestSchema, exportJobSchema, productionRunsResponseSchema,
   runDiagnosticsSchema, runProgressEventSchema, runStatusSchema, sanitizeDiagnosticText,
 } from '@ai-drama-studio/contracts';
-import type { CreateRunRequest, Currency, RunProgressEvent, RunStatus, TaskRetryMode, TaskStatus } from '@ai-drama-studio/contracts';
+import type { CreateRunRequest, Currency, MediaKind, RunProgressEvent, RunStatus, TaskRetryMode, TaskStatus } from '@ai-drama-studio/contracts';
+import { inferDifficultyTier, inferMetricTaskKind } from '@ai-drama-studio/domain';
 import { completedEvent, hashKey, isRunComplete, isTaskComplete, liveScope, runChannel, taskEvent } from '@ai-drama-studio/worker';
 import type { ExportWork } from '@ai-drama-studio/worker';
 import { apiError, found, parse, ReviewerAllowed, Studio } from '../../studio.module.ts';
@@ -110,18 +111,44 @@ export class RunSubmissionService {
     }
 
     const runScopeDigest = hashKey({ scopeNodeIds, clientToken });
+    const capabilities = this.studio.config.ports.vendorAdapterRegistry.list();
     const rows = estimate.items.map((item) => {
       const targetNode = selected.find(({ id }) => id === item.nodeId)!;
       const params = Object.fromEntries(Object.entries(targetNode.params).sort(([a], [b]) => a.localeCompare(b)));
-      const revisions = graph.bindings.filter(({ targetNodeId }) => targetNodeId === targetNode.id)
+      const incoming = graph.bindings.filter(({ targetNodeId }) => targetNodeId === targetNode.id);
+      const revisions = incoming
         .map(({ sourceNodeId }) => [sourceNodeId, graph.nodes.find(({ id }) => id === sourceNodeId)?.state.rev])
         .sort(([a], [b]) => String(a).localeCompare(String(b)));
       const idemKey = hashKey({
         ...scope, canvasId, nodeId: targetNode.id, targetRev: targetNode.state.rev + 1, engineRef: targetNode.engineRef,
         paramsDigest: hashKey({ params, revisions }), runScopeDigest,
       });
+      const capability = capabilities.find(({ engineId }) => engineId === targetNode.engineRef?.engineId);
+      const effectiveMediaKind: MediaKind = capability?.mediaKind
+        ?? (targetNode.slotRole === 'motion'
+          ? 'video'
+          : targetNode.slotRole === 'voice'
+            ? 'audio'
+            : targetNode.slotRole === 'script'
+              ? 'text'
+              : 'image');
+      const referenceCount = Math.max(targetNode.params.referenceArtifactIds?.length ?? 0, incoming.length);
       return {
-        nodeId: item.nodeId, idemKey, reserve: {
+        nodeId: item.nodeId,
+        idemKey,
+        engineId: targetNode.engineRef?.engineId ?? null,
+        mediaKind: effectiveMediaKind,
+        taskKind: inferMetricTaskKind({
+          kind: targetNode.kind,
+          slotRole: targetNode.slotRole,
+          mediaKind: effectiveMediaKind,
+        }),
+        difficultyTier: inferDifficultyTier({
+          mediaKind: effectiveMediaKind,
+          referenceCount,
+          textLength: targetNode.text.length,
+        }),
+        reserve: {
           idemKey: hashKey({ quoteId: idemKey, kind: 'reserve' }), computePoints: -item.computePoints,
           currency: item.currency, costMicros: costByNodeId.get(item.nodeId) ?? 0n,
         },

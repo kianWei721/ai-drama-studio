@@ -1,21 +1,25 @@
 import {
   agentAuditHealthSchema, agentAuditRecordViewSchema, agentCanvasContextSchema,
   agentPreviewResponseSchema, agentProposalViewSchema, agentToolMetadataSchema,
-  candidateListItemSchema, canvasCommandsPreviewSchema, canvasGroupSchema,
-  compareCandidatesResponseSchema, productionRunsResponseSchema,
+  artifactReviewViewSchema, candidateListItemSchema, canvasCommandsPreviewSchema, canvasGroupSchema,
+  compareCandidatesResponseSchema, productionArtifactReviewsResponseSchema,
+  productionEpisodeMetricsResponseSchema, productionModelComparisonResponseSchema,
+  productionRunsResponseSchema, productionShotMetricsResponseSchema,
   publicEngineCapabilitySchema, publicScriptAnalysisRecordSchema, reviewDecisionViewSchema,
   runDiagnosticsSchema, runEstimateSchema, runProgressEventSchema, runStatusSchema, scriptRevisionViewSchema,
 } from '@ai-drama-studio/contracts';
 import type {
   AgentAuditHealth, AgentAuditRecordView, AgentCanvasContext, AgentPlanRequest,
-  AgentPreviewResponse, AgentProposalView, AgentToolMetadata,
+  AgentPreviewResponse, AgentProposalView, AgentToolMetadata, ArtifactReviewView,
   AspectRatio, Binding, CandidateListItem, CandidateStatus, CanonicalParams,
   CanvasCommandsPreview, CanvasCommandsRequest, CanvasGroup,
   CompareCandidatesResponse, CreateRunRequest, DirectorPresetId, EngineRef, ExportJob, ExportRequest,
-  MediaKind, ProductionRunsResponse, PromotionMeta, PublicEngineCapability,
-  PublicScriptAnalysisRecord, RegionCode, ReviewDecisionKind, ReviewDecisionOverride,
-  ReviewDecisionView, ReviewTargetKind, RunDiagnostics, RunEstimate, RunProgressEvent, RunStatus,
-  ScriptRevisionView, Shot, ShotAngle, ShotBudget, ShotSize, SplitStoryRequest, TaskStatus,
+  MediaKind, ProductionArtifactReviewsResponse, ProductionEpisodeMetricsResponse,
+  ProductionModelComparisonResponse, ProductionRunsResponse, ProductionShotMetricsResponse,
+  PromotionMeta, PublicEngineCapability, PublicScriptAnalysisRecord, RegionCode,
+  ReviewDecisionKind, ReviewDecisionOverride, ReviewDecisionView, ReviewTargetKind,
+  RunDiagnostics, RunEstimate, RunProgressEvent, RunStatus, ScriptRevisionView, Shot, ShotAngle,
+  ShotBudget, ShotSize, SplitStoryRequest, SubmitArtifactReviewRequest, TaskStatus,
 } from '@ai-drama-studio/contracts';
 import type { CanvasNode, MergedCandidateAnalysisView } from '@ai-drama-studio/domain';
 import { reconnectDelayMs } from './run-progress.ts';
@@ -917,4 +921,44 @@ export async function recoverAgentBatch(
     ...(res.run ? { run: res.run } : {}),
     ...(res.retriedNodeIds ? { retriedNodeIds: res.retriedNodeIds } : {}),
   };
+}
+
+export async function listProductionArtifactReviews(
+  productionId: string,
+): Promise<ProductionArtifactReviewsResponse> {
+  const res = await request<unknown>(`/productions/${encodeURIComponent(productionId)}/artifacts/reviews`);
+  return productionArtifactReviewsResponseSchema.parse(res);
+}
+
+export async function submitProductionArtifactReview(
+  productionId: string,
+  artifactId: string,
+  body: SubmitArtifactReviewRequest,
+): Promise<ArtifactReviewView> {
+  const res = await request<unknown>(
+    `/productions/${encodeURIComponent(productionId)}/artifacts/${encodeURIComponent(artifactId)}/review`,
+    { method: 'POST', body },
+  );
+  return artifactReviewViewSchema.parse(res);
+}
+
+export async function getProductionShotMetrics(
+  productionId: string,
+): Promise<ProductionShotMetricsResponse> {
+  const res = await request<unknown>(`/productions/${encodeURIComponent(productionId)}/metrics/shots`);
+  return productionShotMetricsResponseSchema.parse(res);
+}
+
+export async function getProductionEpisodeMetrics(
+  productionId: string,
+): Promise<ProductionEpisodeMetricsResponse> {
+  const res = await request<unknown>(`/productions/${encodeURIComponent(productionId)}/metrics/episodes`);
+  return productionEpisodeMetricsResponseSchema.parse(res);
+}
+
+export async function getProductionModelComparison(
+  productionId: string,
+): Promise<ProductionModelComparisonResponse> {
+  const res = await request<unknown>(`/productions/${encodeURIComponent(productionId)}/metrics/models`);
+  return productionModelComparisonResponseSchema.parse(res);
 }

@@ -1,8 +1,8 @@
 import { and, asc, eq, inArray, isNull, or } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
-  ExecutionRepository, LedgerRepository, PlanRepository, StageRepository, artifact, blob, ledger, nodeTask, run, tenant,
-  createRedisRunTokenStore,
+  ExecutionRepository, LedgerRepository, MetricsRepository, PlanRepository, StageRepository, artifact, blob, ledger,
+  nodeTask, run, tenant, createRedisRunTokenStore,
 } from '@ai-drama-studio/db';
 import type { Db, RepositoryScope } from '@ai-drama-studio/db';
 import { blobDigest } from '@ai-drama-studio/adapters-region';
@@ -37,6 +37,18 @@ export function repositoryConnection(tx: Parameters<Parameters<Db['transaction']
 
 export function isRunComplete(status: string): status is RunStatus {
   return TERMINAL_RUN_SET.has(status);
+}
+
+function classifyWorkerErrorCode(errorMessage?: string): string {
+  const msg = (errorMessage ?? '').toLowerCase();
+  if (!msg) return 'job_failed';
+  if (msg.includes('超时') || msg.includes('timeout')) return 'timeout';
+  if (msg.includes('限流') || msg.includes('429') || msg.includes('rate')) return 'rate_limited';
+  if (msg.includes('预检') || msg.includes('审核') || msg.includes('违规') || msg.includes('合规')) return 'precheck_failed';
+  if (msg.includes('锁定') || msg.includes('版本已变化')) return 'stale_revision';
+  if (msg.includes('参考图')) return 'invalid_reference';
+  if (msg.includes('适配器') || msg.includes('不可用') || msg.includes('502') || msg.includes('503')) return 'upstream_down';
+  return 'job_failed';
 }
 
 export function taskEvent(task: typeof nodeTask.$inferSelect, output?: typeof artifact.$inferSelect, errorMessage?: string) {
@@ -205,8 +217,19 @@ export function createPersistentHandlers(options: {
           currency: reserve.currency, costMicros: reserve.costMicros,
           computePoints: 0, settledPoints: -reserve.computePoints,
         });
+        // 记录内部估算成本待对账，严禁在未核对供应商账单前标记为 actual_reconciled。
+        await new MetricsRepository(transactionalDb, scope).upsertTaskCostReconciliation({
+          taskId: task.id,
+          vendorJobId: saved.vendorJobId ?? null,
+          currency: reserve.currency,
+          costSource: 'estimated',
+          estimatedCostMicros: reserve.costMicros,
+        });
       } else {
-        await tasks.updateTaskStatus(task.id, { status: 'failed' });
+        await tasks.updateTaskStatus(task.id, {
+          status: 'failed',
+          errorCode: classifyWorkerErrorCode(errorMessage),
+        });
         await billing.recordLedgerEntry({
           kind: 'refund', taskId: task.id, idemKey: hashKey({ taskId: task.id, kind: 'refund' }),
           currency: reserve.currency, costMicros: 0n, computePoints: -reserve.computePoints,
@@ -262,7 +285,10 @@ export function createPersistentHandlers(options: {
         const rows = await tx.select().from(nodeTask).where(and(liveScope(nodeTask, scope), eq(nodeTask.runId, runId)));
         for (const item of rows) {
           if (isTaskComplete(item.status)) continue;
-          const updated = await tasks.updateTaskStatus(item.id, { status: 'failed' });
+          const updated = await tasks.updateTaskStatus(item.id, {
+            status: 'failed',
+            errorCode: classifyWorkerErrorCode(reason),
+          });
           const [reserve] = await tx.select().from(ledger).where(and(
             liveScope(ledger, scope), eq(ledger.taskId, item.id), eq(ledger.kind, 'reserve'),
           ));

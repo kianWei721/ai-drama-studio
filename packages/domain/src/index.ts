@@ -5,6 +5,7 @@ export type { CastSubject, DirectorPresetSpec, PromptComposeInput } from './prom
 export * from './intake-analysis.ts';
 export * from './canvas-commands.ts';
 export * from './agent.ts';
+export * from './production-metrics.ts';
 export type { ShotBudget } from '@ai-drama-studio/contracts';
 import type {
   Binding, CanonicalParams, Currency, EngineCapability, EngineRef,

@@ -349,3 +349,44 @@ button:disabled { opacity: .55; }
 .agent-details summary { cursor: pointer; font-weight: 600; color: var(--ink); }
 .agent-history-list { margin: 6px 0 0; padding-left: 16px; display: grid; gap: 4px; color: var(--muted); }
 .agent-history-btn { text-align: left; border: 0; background: none; color: #25483d; padding: 0; text-decoration: underline; font-size: .76rem; }
+
+/* 阶段 ⑤-A · 生产复盘与版本评审 */
+.metrics-studio { padding: 18px 22px; display: grid; gap: 14px; max-width: 1380px; margin: 0 auto; }
+.metrics-header { display: flex; justify-content: space-between; align-items: start; gap: 12px; flex-wrap: wrap; }
+.metrics-header h1 { margin: 0; font-size: 1.25rem; }
+.metrics-header p { margin: 4px 0 0; }
+.metrics-tabs { display: flex; gap: 8px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+.metrics-tabs button[aria-selected='true'] { background: var(--accent); color: #fff; border-color: var(--accent); }
+.metrics-section { display: grid; gap: 12px; }
+.metrics-notice { margin: 0; padding: 10px 12px; border-radius: 8px; background: #f6f1e6; border: 1px solid #dfd3ba; color: #534632; font-size: .86rem; }
+.metrics-filter-bar { display: flex; gap: 6px; flex-wrap: wrap; }
+.metrics-pill { padding: 4px 10px; border-radius: 999px; font-size: .82rem; border: 1px solid var(--border); background: #fff; }
+.metrics-pill.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.metrics-artifact-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 12px; }
+.metrics-artifact-card { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); padding: 12px; display: grid; gap: 10px; }
+.metrics-artifact-head { display: flex; justify-content: space-between; align-items: start; gap: 8px; }
+.metrics-meta { display: block; font-size: .78rem; color: var(--muted); margin-top: 2px; }
+.metrics-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+.metrics-badge { padding: 2px 8px; border-radius: 999px; font-size: .75rem; font-weight: 600; background: #eee; color: #333; }
+.metrics-badge-primary { background: #e3f0ea; color: #19553e; }
+.metrics-status-unreviewed { background: #f0ece4; color: #665e52; }
+.metrics-status-candidate { background: #e7eef8; color: #244a7d; }
+.metrics-status-adopted { background: #e2f3e8; color: #156235; }
+.metrics-status-discarded { background: #f2e8e8; color: #7e3333; }
+.metrics-status-rework { background: #fef2d6; color: #8c5a00; }
+.metrics-artifact-body { display: grid; grid-template-columns: 96px 1fr; gap: 10px; align-items: start; }
+.metrics-thumb { width: 96px; height: 72px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); }
+.metrics-thumb-placeholder { display: flex; align-items: center; justify-content: center; background: #ede9e0; color: #5f574d; font-size: .76rem; font-weight: 600; }
+.metrics-lineage { display: grid; gap: 3px; font-size: .8rem; color: var(--muted); }
+.metrics-current-review { color: var(--ink); font-weight: 500; margin-top: 2px; }
+.metrics-review-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; border-top: 1px solid var(--border); padding-top: 8px; }
+.metrics-review-form select, .metrics-review-form input { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: .82rem; background: #fff; }
+.metrics-review-form input { flex: 1 1 140px; }
+.metrics-history { font-size: .78rem; color: var(--muted); }
+.metrics-history ul { margin: 6px 0 0; padding-left: 16px; display: grid; gap: 3px; }
+.metrics-table { width: 100%; border-collapse: collapse; font-size: .84rem; background: var(--surface); }
+.metrics-table th, .metrics-table td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; vertical-align: top; }
+.metrics-table th { background: #f5f2ea; font-weight: 600; }
+.metrics-currency-list { display: grid; gap: 4px; }
+.metrics-currency-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: .8rem; }
+.metrics-warn-tag { background: #fce8e6; color: #a51e1b; padding: 1px 6px; border-radius: 4px; font-weight: 600; }

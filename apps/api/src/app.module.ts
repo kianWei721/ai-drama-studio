@@ -9,12 +9,13 @@ import { BillingModule } from './modules/billing/billing.module.ts';
 import { HealthModule } from './modules/health/health.module.ts';
 import { IntakeModule } from './modules/intake/intake.module.ts';
 import { AgentModule } from './modules/agent/agent.module.ts';
+import { MetricsModule } from './modules/metrics/metrics.module.ts';
 import { RbacGuard, StudioModule } from './studio.module.ts';
 
 @Module({
   imports: [
     StudioModule, AuthModule, AssetsModule, PlanModule, IntakeModule,
-    StageModule, ExecutionModule, BillingModule, AgentModule, HealthModule,
+    StageModule, ExecutionModule, BillingModule, AgentModule, MetricsModule, HealthModule,
   ],
   providers: [{ provide: APP_GUARD, useClass: RbacGuard }],
 })

@@ -16,6 +16,7 @@
     "test": "npm run test --workspaces --if-present",
     "build": "tsc -b packages/contracts/tsconfig.build.json packages/domain/tsconfig.build.json packages/adapters-engine/tsconfig.build.json packages/adapters-region/tsconfig.build.json packages/db/tsconfig.build.json apps/api/tsconfig.build.json apps/worker/tsconfig.build.json && npm run build -w @ai-drama-studio/web",
     "dev:studio": "node apps/api/scripts/dev.mjs",
+    "reconcile:cost": "npm run reconcile:cost -w @ai-drama-studio/worker --",
     "verify:deploy": "node scripts/verify-deploy.mjs",
     "eval:intake": "node scripts/eval-intake.mjs"
   },

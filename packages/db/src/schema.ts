@@ -8,15 +8,19 @@ import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import {
   AGENT_AUDIT_EVENT_KINDS, AGENT_AUDIT_OUTCOMES, AGENT_BATCH_ITEM_KINDS, AGENT_BATCH_ITEM_STATUSES,
   AGENT_BATCH_PHASES, AGENT_PLANNER_MODES, AGENT_PROPOSAL_STATUSES, AGENT_PROPOSAL_TOOL_IDS,
-  ALLOWED_KIND_INTENT, ANALYSIS_STATUSES, CANDIDATE_STATUSES, CANVAS_GROUP_COLORS, CURRENCIES, MEDIA_KINDS, MEMBERSHIP_ROLES,
-  NODE_INTENTS, NODE_KINDS, REGION_CODES, REVIEW_DECISION_KINDS, REVIEW_TARGET_KINDS, RUN_STATUSES,
+  ALLOWED_KIND_INTENT, ANALYSIS_STATUSES, ARTIFACT_REVIEW_DECISIONS, CANDIDATE_STATUSES,
+  CANVAS_GROUP_COLORS, COST_SOURCES, CURRENCIES, DIFFICULTY_TIERS, MEDIA_KINDS, MEMBERSHIP_ROLES,
+  METRIC_TASK_KINDS, NODE_INTENTS, NODE_KINDS, REGION_CODES, REVIEW_DECISION_KINDS,
+  REVIEW_TARGET_KINDS, REWORK_REASONS, RUN_STATUSES,
   SHOT_ANGLES, SHOT_SIZES, SHOT_SLOT_ROLES, SHOT_STATUSES, TASK_STATUSES,
 } from '@ai-drama-studio/contracts';
 import type {
   AgentAuditEventKind, AgentAuditOutcome, AgentBatchItemKind, AgentBatchItemStatus, AgentBatchPhase,
   AgentPlannerMode, AgentProposalPreview, AgentProposalStatus, AgentProposalToolId,
-  AnalysisStatus, AnalysisValidationSummary, CandidateStatus, CanonicalParams, CanvasGroupColor, ConsumedRevision, Currency,
-  DirectorPresetId, EngineRef, GraphCommand, PromotionMeta, ReviewDecisionKind, ReviewDecisionOverride, ReviewTargetKind,
+  AnalysisStatus, AnalysisValidationSummary, ArtifactReviewDecision, CandidateStatus,
+  CanonicalParams, CanvasGroupColor, ConsumedRevision, CostSource, Currency, DifficultyTier,
+  DirectorPresetId, EngineRef, GraphCommand, MediaKind, MetricTaskKind, PromotionMeta,
+  ReviewDecisionKind, ReviewDecisionOverride, ReviewTargetKind, ReworkReason,
   VerifiedAnalysisResult,
 } from '@ai-drama-studio/contracts';
 
@@ -310,14 +314,31 @@ export const nodeTask = pgTable('node_task', {
   runId: text('run_id').notNull(),
   nodeId: text('node_id').notNull(),
   idemKey: text('idem_key').notNull(),
+  engineId: varchar('engine_id', { length: 128 }),
+  mediaKind: mediaKind('media_kind'),
+  taskKind: varchar('task_kind', { length: 40 }).$type<MetricTaskKind>(),
+  difficultyTier: varchar('difficulty_tier', { length: 32 }).$type<DifficultyTier>(),
+  priority: integer('priority').notNull().default(5),
   status: taskStatus().notNull().default('queued'),
   progress: integer('progress').notNull().default(0),
+  attemptCount: integer('attempt_count').notNull().default(0),
   vendorJobId: text('vendor_job_id'),
+  errorCode: varchar('error_code', { length: 64 }),
+  startedAt: timestamp('started_at', { withTimezone: true }),
+  endedAt: timestamp('ended_at', { withTimezone: true }),
 }, (t) => [
   scopedUnique('node_task_scope_key', t, t.id),
   scopedUnique('node_task_scope_idem_key', t, t.idemKey),
   unique('node_task_artifact_key').on(t.tenantId, t.region, t.canvasId, t.nodeId, t.id),
+  index('node_task_metrics_idx').on(t.tenantId, t.region, t.engineId, t.taskKind, t.difficultyTier, t.status),
   check('node_task_progress_check', sql`${t.progress} between 0 and 100`),
+  check('node_task_priority_check', sql`${t.priority} between 1 and 20 and ${t.attemptCount} >= 0`),
+  check('node_task_kind_check', sql`${t.taskKind} is null or ${t.taskKind} in (${sql.join(
+    METRIC_TASK_KINDS.map((k) => sql.raw(`'${k}'`)), sql`, `,
+  )})`),
+  check('node_task_difficulty_check', sql`${t.difficultyTier} is null or ${t.difficultyTier} in (${sql.join(
+    DIFFICULTY_TIERS.map((d) => sql.raw(`'${d}'`)), sql`, `,
+  )})`),
   canvasNodeForeignKey('node_task_node_fk', t, t.nodeId),
   foreignKey({
     name: 'node_task_run_fk',
@@ -345,11 +366,14 @@ export const artifact = pgTable('artifact', {
   canvasId: text('canvas_id'),
   nodeId: text('node_id'),
   rev: bigint('rev', { mode: 'number' }),
+  // 指向同节点前驱版本（F39 返工溯源）；自引用复合外键 artifact_parent_fk 由 apply-invariants.sql 施加。
+  parentArtifactId: text('parent_artifact_id'),
   blobDigest: varchar('blob_digest', { length: 64 }).notNull(),
   mediaKind: mediaKind('media_kind').notNull(),
   mediaType: varchar('media_type', { length: 200 }).notNull(),
 }, (t) => [
   scopedUnique('artifact_scope_key', t, t.id),
+  unique('artifact_node_id_key').on(t.tenantId, t.region, t.canvasId, t.nodeId, t.id),
   scopedForeignKey('artifact_task_fk', t, nodeTask, t.taskId, nodeTask.id),
   foreignKey({
     name: 'artifact_task_node_fk',
@@ -362,6 +386,10 @@ export const artifact = pgTable('artifact', {
     (${t.taskId} is null and ${t.canvasId} is null and ${t.nodeId} is null and ${t.rev} is null)
     or (${t.taskId} is not null and ${t.canvasId} is not null and ${t.nodeId} is not null
       and ${t.rev} is not null and ${t.rev} between 1 and 9007199254740991)
+  `),
+  check('artifact_parent_not_self_check', sql`
+    ${t.parentArtifactId} is null
+    or (${t.canvasId} is not null and ${t.nodeId} is not null and ${t.parentArtifactId} <> ${t.id})
   `),
   scopedForeignKey('artifact_blob_fk', t, blob, t.blobDigest, blob.digest),
 ]);
@@ -748,4 +776,76 @@ export const agentAuditLog = pgTable('agent_audit_log', {
   )})`),
   check('agent_audit_log_token_hash_check', sql`${t.clientTokenHash} is null or ${t.clientTokenHash} ~ '^[0-9a-f]{64}$'`),
   check('agent_audit_log_append_only_check', sql`${t.deletedAt} is null and ${t.updatedAt} = ${t.createdAt}`),
+]);
+
+// 阶段 ⑤-A：产物版本评审与返工链（F38/F39），追加新评审行并将旧行置 is_current=false，不篡改历史产物与历史决策。
+export const artifactReview = pgTable('artifact_review', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  productionId: text('production_id').notNull(),
+  artifactId: text('artifact_id').notNull(),
+  decision: varchar('decision', { length: 24 }).$type<ArtifactReviewDecision>().notNull(),
+  reworkReason: varchar('rework_reason', { length: 32 }).$type<ReworkReason>(),
+  reworkNote: varchar('rework_note', { length: 500 }).notNull().default(''),
+  supersededByArtifactId: text('superseded_by_artifact_id'),
+  isCurrent: boolean('is_current').notNull().default(true),
+  reviewedBy: text('reviewed_by'),
+  reviewedAt: timestamp('reviewed_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  scopedForeignKey('artifact_review_production_fk', t, production, t.productionId, production.id),
+  scopedForeignKey('artifact_review_artifact_fk', t, artifact, t.artifactId, artifact.id),
+  scopedForeignKey('artifact_review_superseded_fk', t, artifact, t.supersededByArtifactId, artifact.id),
+  uniqueIndex('artifact_review_current_key')
+    .on(t.tenantId, t.region, t.artifactId)
+    .where(sql`${t.isCurrent} = true and ${t.deletedAt} is null`),
+  index('artifact_review_prod_idx').on(t.tenantId, t.region, t.productionId, t.artifactId),
+  check('artifact_review_decision_check', sql`${t.decision} in (${sql.join(
+    ARTIFACT_REVIEW_DECISIONS.map((d) => sql.raw(`'${d}'`)), sql`, `,
+  )})`),
+  check('artifact_review_rework_reason_check', sql`
+    (${t.decision} = 'rework') = (${t.reworkReason} is not null)
+    and (${t.reworkReason} is null or ${t.reworkReason} in (${sql.join(
+      REWORK_REASONS.map((r) => sql.raw(`'${r}'`)), sql`, `,
+    )}))
+  `),
+  check('artifact_review_superseded_check', sql`${t.supersededByArtifactId} is null or ${t.supersededByArtifactId} <> ${t.artifactId}`),
+]);
+
+// 阶段 ⑤-A：内部供应商成本对账表（F40），严禁走公开 API（G10），数据库层硬约束未对账费用不得标实付。
+export const costReconciliation = pgTable('cost_reconciliation', {
+  id: text('id').$defaultFn(newEntityId).primaryKey(),
+  ...scopedColumns(),
+  taskId: text('task_id'),
+  analysisId: text('analysis_id'),
+  vendorJobId: text('vendor_job_id'),
+  currency: varchar('currency', { length: 3 }).$type<Currency>().notNull(),
+  costSource: varchar('cost_source', { length: 32 }).$type<CostSource>().notNull().default('estimated'),
+  estimatedCostMicros: bigint('estimated_cost_micros', { mode: 'bigint' }).notNull().default(sql`0`),
+  actualCostMicros: bigint('actual_cost_micros', { mode: 'bigint' }),
+  vendorBillRef: varchar('vendor_bill_ref', { length: 128 }),
+  reconciledAt: timestamp('reconciled_at', { withTimezone: true }),
+  reconciledBy: text('reconciled_by'),
+}, (t) => [
+  scopedForeignKey('cost_reconciliation_task_fk', t, nodeTask, t.taskId, nodeTask.id),
+  scopedForeignKey('cost_reconciliation_analysis_fk', t, scriptAnalysis, t.analysisId, scriptAnalysis.id),
+  uniqueIndex('cost_reconciliation_task_key')
+    .on(t.tenantId, t.region, t.taskId)
+    .where(sql`${t.taskId} is not null and ${t.deletedAt} is null`),
+  uniqueIndex('cost_reconciliation_analysis_key')
+    .on(t.tenantId, t.region, t.analysisId)
+    .where(sql`${t.analysisId} is not null and ${t.deletedAt} is null`),
+  index('cost_reconciliation_scope_idx').on(t.tenantId, t.region, t.currency, t.costSource),
+  check('cost_reconciliation_subject_xor_check', sql`(${t.taskId} is not null) <> (${t.analysisId} is not null)`),
+  check('cost_reconciliation_source_check', sql`${t.costSource} in (${sql.join(
+    COST_SOURCES.map((s) => sql.raw(`'${s}'`)), sql`, `,
+  )})`),
+  check('cost_reconciliation_actual_invariant_check', sql`
+    ${t.currency} in (${sql.join(CURRENCIES.map((c) => sql.raw(`'${c}'`)), sql`, `)})
+    and ${t.estimatedCostMicros} between 0 and 9007199254740991
+    and (${t.actualCostMicros} is null or ${t.actualCostMicros} between 0 and 9007199254740991)
+    and (
+      (${t.costSource} = 'actual_reconciled' and ${t.actualCostMicros} is not null and ${t.reconciledAt} is not null)
+      or (${t.costSource} <> 'actual_reconciled' and ${t.actualCostMicros} is null and ${t.reconciledAt} is null)
+    )
+  `),
 ]);
