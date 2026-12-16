@@ -3,10 +3,10 @@
 | 项 | 内容 |
 |---|---|
 | 文档编号 | `ENG-01` |
-| 文档版本 | v1.5 · 严格对齐 `packages/db`（M1+M2+M3+阶段②+阶段③+阶段④ 受控画布 Agent 31 张表基线） |
-| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[0002_m3_auth_and_cast.sql](../../packages/db/migrations/0002_m3_auth_and_cast.sql)、[0003_stage2_intake_analysis.sql](../../packages/db/migrations/0003_stage2_intake_analysis.sql)、[0004_stage3_canvas_editor.sql](../../packages/db/migrations/0004_stage3_canvas_editor.sql)、[0005_stage4_canvas_agent.sql](../../packages/db/migrations/0005_stage4_canvas_agent.sql)、[revert-stage2-intake-analysis.sql](../../packages/db/sql/revert-stage2-intake-analysis.sql)、[revert-stage3-canvas-editor.sql](../../packages/db/sql/revert-stage3-canvas-editor.sql)、[revert-stage4-canvas-agent.sql](../../packages/db/sql/revert-stage4-canvas-agent.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
+| 文档版本 | v1.6 · 严格对齐 `packages/db`（M1+M2+M3+阶段②+阶段③+阶段④+阶段⑤-A 生产复盘与描述统计 33 张表基线） |
+| 事实源对照 | [schema.ts](../../packages/db/src/schema.ts)、[0000_m1_initial.sql](../../packages/db/migrations/0000_m1_initial.sql)、[0001_m2_assets_and_aspect.sql](../../packages/db/migrations/0001_m2_assets_and_aspect.sql)、[0002_m3_auth_and_cast.sql](../../packages/db/migrations/0002_m3_auth_and_cast.sql)、[0003_stage2_intake_analysis.sql](../../packages/db/migrations/0003_stage2_intake_analysis.sql)、[0004_stage3_canvas_editor.sql](../../packages/db/migrations/0004_stage3_canvas_editor.sql)、[0005_stage4_canvas_agent.sql](../../packages/db/migrations/0005_stage4_canvas_agent.sql)、[0006_stage5a_production_metrics.sql](../../packages/db/migrations/0006_stage5a_production_metrics.sql)、[revert-stage2-intake-analysis.sql](../../packages/db/sql/revert-stage2-intake-analysis.sql)、[revert-stage3-canvas-editor.sql](../../packages/db/sql/revert-stage3-canvas-editor.sql)、[revert-stage4-canvas-agent.sql](../../packages/db/sql/revert-stage4-canvas-agent.sql)、[revert-stage5a-production-metrics.sql](../../packages/db/sql/revert-stage5a-production-metrics.sql)、[apply-invariants.sql](../../packages/db/sql/apply-invariants.sql)、[revert-invariants.sql](../../packages/db/sql/revert-invariants.sql)、[database.ts](../../packages/db/src/database.ts) |
 | 数据库版本 | PostgreSQL 16 / 17 + Drizzle ORM `0.45.x` + `drizzle-kit 0.31.x` |
-| 最后更新 | 2026-12-14 |
+| 最后更新 | 2026-12-15 |
 
 ---
 
@@ -186,9 +186,20 @@ erDiagram
 
 回滚脚本见 [revert-stage4-canvas-agent.sql](../../packages/db/sql/revert-stage4-canvas-agent.sql)（先删不变量触发器再撤表与迁移记录，不触碰 `ledger`）。
 
-### 6.4 M4 规划扩展表与保留策略
+### 6.4 阶段 ⑤-A 生产复盘与成本统计扩展（`0006_stage5a_production_metrics.sql`，合入 33 表基线）
 
-随 Phase 1 后续里程碑推进，在保持现有 31 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
+| 表名 | 变更内容与复合约束 | 核心不变量 |
+|---|---|---|
+| `artifact` | 新增 `parent_artifact_id text`、复合唯一 `artifact_node_id_key(tenant_id, region, canvas_id, node_id, id)` 与自引用复合外键 `artifact_parent_fk` | `CHECK(parent_artifact_id IS NULL OR parent_artifact_id <> id)`；重新生成自动记录同节点前驱版本，不篡改历史产物 |
+| `node_task` | 新增 `engine_id`、`media_kind`、`task_kind`、`difficulty_tier`、`priority`（默认 5）、`attempt_count`（默认 0）、`error_code`、`started_at`、`ended_at` 与复合索引 `node_task_metrics_idx` | `CHECK(priority BETWEEN 1 AND 20)`、`CHECK(attempt_count >= 0)`；执行时固化引擎、任务类型、难度档位与错误分类供 F41/F45 归因 |
+| `artifact_review` | 新增产物版本评审与返工记录表：PK `id`；复合 FK → `production`、`artifact`（含 `superseded_by_artifact_id`）；部分唯一索引 `artifact_review_current_key(tenant_id, region, artifact_id) WHERE is_current = true AND deleted_at IS NULL` | `CHECK((decision = 'rework') = (rework_reason IS NOT NULL))`；追加新评审行并置旧行 `is_current = false`，完整保留历史评审与返工链 |
+| `cost_reconciliation` | 新增内部供应商成本对账表：PK `id`；互斥复合 FK → `node_task` / `script_analysis`；部分唯一索引分表防重 | `CHECK((task_id IS NOT NULL) <> (analysis_id IS NOT NULL))`；`CHECK((cost_source = 'actual_reconciled') = (actual_cost_micros IS NOT NULL AND reconciled_at IS NOT NULL))`；严禁走公开 API（G10），未对账费用不得标实付 |
+
+回滚脚本见 [revert-stage5a-production-metrics.sql](../../packages/db/sql/revert-stage5a-production-metrics.sql)（不触碰 `ledger` 与 `agent_audit_log` 及其触发器）。
+
+### 6.5 M4 与阶段 ⑤-B 规划扩展表与保留策略
+
+随 Phase 1 后续里程碑推进，在保持现有 33 张表向前兼容的前提下增量新增以下表（契约锚点见 `docs/03` §3.4）：
 
 | 规划表 | 引入里程碑 | 核心职责 | 保留与分区策略 |
 |---|---|---|---|
