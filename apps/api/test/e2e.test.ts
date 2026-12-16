@@ -216,14 +216,15 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
 
     const presetsRes = await json<{ presets: { id: string }[] }>('/director-presets');
     assert.deepEqual(presetsRes.presets.map((p) => p.id), ['cinematic_close', 'lonely_wide', 'vintage_soft', 'cold_hard']);
-    const badUpload = await call('/blobs/upload', { dataBase64: Buffer.from('not-an-image').toString('base64') });
+    const badUpload = await call('/blobs/upload', { productionId: production.id, dataBase64: Buffer.from('not-an-image').toString('base64') });
     assert.equal(badUpload.status, 400);
     const samplePng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
     const uploaded = await json<{ artifactId: string; digest: string; mediaType: string; url: string }>('/blobs/upload', {
+      productionId: production.id,
       dataBase64: samplePng,
     });
     assert.equal(uploaded.mediaType, 'image/png');
-    assert.match(uploaded.url, /^\/api\/blobs\/[0-9a-f]{64}$/);
+    assert.match(uploaded.url, /^\/api\/productions\/[^/]+\/blobs\/[0-9a-f]{64}$/);
     const { character } = await json<{ character: { id: string } }>(path + '/characters', {
       name: '阿明', description: '年轻船工，黑框眼镜，深蓝帆布外套',
     });
@@ -576,13 +577,13 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
       assert.equal(statement.entries.find((row) => row.taskId === taskId && row.kind === 'settle')?.settledPoints, 20);
     });
 
-    const image = await call('/blobs/' + completed.blobDigest, undefined, { headers: { 'x-tenant-id': LOCAL_TENANT_ID } });
+    const image = await call('/blobs/' + completed.blobDigest + '?productionId=' + encodeURIComponent(production.id), undefined, { headers: { 'x-tenant-id': LOCAL_TENANT_ID } });
     assert.equal(image.headers.get('content-type'), 'image/png');
     assert.ok((await image.arrayBuffer()).byteLength > 0);
     assert.equal((await call(path, undefined, { headers: otherHeaders })).status, 404);
     assert.equal((await call(path + '/assets', undefined, { headers: otherHeaders })).status, 404);
     assert.equal((await call('/runs/' + runId + '/events', undefined, { headers: otherHeaders })).status, 404);
-    assert.equal((await call('/blobs/' + completed.blobDigest, undefined, { headers: otherHeaders })).status, 404);
+    assert.equal((await call('/blobs/' + completed.blobDigest + '?productionId=' + encodeURIComponent(production.id), undefined, { headers: otherHeaders })).status, 404);
     const primary = await json<{ shot: unknown }>('/shots/' + finalTargetShot.id + '/primary', { nodeId: node.id, artifactId: completed.artifactId });
     assert.deepEqual(shotSchema.parse(primary.shot), { ...finalTargetShot, primaryArtifactId: completed.artifactId });
     const exportRequest = await json<{ exportJob: unknown }>(path + '/export', {
@@ -597,7 +598,7 @@ test('真实 HTTP、SSE、PostgreSQL、Redis、Worker 与 FFmpeg 全链路', { t
     const files = await Promise.all([
       [current.mp4Url, 'video/mp4'], [current.fcpxmlUrl, 'application/xml'], [current.srtUrl, 'application/x-subrip'],
     ].map(async ([downloadUrl, mime]) => {
-      assert.match(downloadUrl ?? '', /^\/api\/blobs\/[0-9a-f]{64}$/);
+      assert.match(downloadUrl ?? '', /^\/api\/productions\/[^/]+\/blobs\/[0-9a-f]{64}$/);
       const response = await call(downloadUrl!.slice(4));
       assert.equal(response.status, 200);
       assert.equal(response.headers.get('content-type'), mime);

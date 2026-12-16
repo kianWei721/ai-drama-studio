@@ -17,7 +17,9 @@ test('首发目录保留原有国内引擎并新增四个 M1 引擎', () => {
   ]);
   assert.equal(catalog.list('cn', 'video')[0]?.engineId, 'cn.volc.seedance-2-5-flash');
   assert.equal(catalog.list('cn', 'text')[0]?.engineId, 'cn.volc.doubao-seed-2-1-pro');
-  assert.equal(catalog.list('cn').length, 8);
+  assert.equal(catalog.list('cn').length, 9);
+  assert.equal(catalog.list('cn', 'audio').length, 1);
+  assert.equal(catalog.list('cn', 'audio')[0]?.engineId, 'cn.volc.tts-1-0');
   assert.deepEqual(catalog.list('global'), []);
 });
 

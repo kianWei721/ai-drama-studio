@@ -7,8 +7,9 @@ import { GraphCommandValidationError } from '@ai-drama-studio/domain';
 import {
   AgentRepository, ArtifactReviewValidationError, AssetRepository, AuthRepository, bootstrapSchema,
   CanvasRevConflictError, createDb, createDbPool, createRedisRunTokenStore, ExecutionRepository,
-  IntakeRepository, LedgerRepository, LOCAL_TENANT_ID, MetricsRepository, PlanRepository, StageRepository,
-  summarizeRunStatus, agentAuditLog, artifactReview, blob, costReconciliation, ledger, nodeTask, run,
+  IntakeRepository, LedgerRepository, LOCAL_TENANT_ID, MediaRepository, MetricsRepository, PlanRepository, StageRepository,
+  summarizeRunStatus, agentAuditLog, artifactReview, blob, costReconciliation, ledger, mediaDerivative,
+  nodeTask, run, uploadSession,
 } from '../src/index.ts';
 import type { Db, RepositoryScope, RunSubmission, RunTokenStore } from '../src/index.ts';
 
@@ -89,15 +90,15 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     return { plan, stage, execution, billing, production, episode, shot, canvas, request };
   }
 
-  test('并发引导得到三十三张业务表，并启用指针外键、追加流水/审计触发器与全阶段仓储', async () => {
+  test('并发引导得到三十六张业务表，并启用指针外键、追加流水/审计触发器与全阶段仓储', async () => {
     const result = await pool.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public' order by tablename");
     assert.deepEqual(result.rows.map(({ tablename }) => tablename), [
       'agent_audit_log', 'agent_batch_item', 'agent_proposal',
       'app_user', 'artifact', 'artifact_review', 'blob', 'canvas', 'canvas_group', 'character', 'character_variant',
-      'cost_reconciliation', 'episode', 'ledger', 'look',
-      'membership', 'node', 'node_binding', 'node_state', 'node_task', 'place', 'production', 'prop', 'run',
+      'cost_reconciliation', 'episode', 'ledger', 'look', 'media_derivative',
+      'membership', 'node', 'node_binding', 'node_state', 'node_task', 'place', 'production', 'production_blob', 'prop', 'run',
       'script_analysis', 'script_candidate', 'script_review_decision', 'script_revision',
-      'shot', 'shot_cast', 'shot_cast_item', 'tenant', 'user_session',
+      'shot', 'shot_cast', 'shot_cast_item', 'tenant', 'upload_session', 'user_session',
     ]);
     assert.equal(Math.floor(Number((await pool.query('show server_version_num')).rows[0].server_version_num) / 10_000), 16);
     assert.match(await redis!.info('server'), /redis_version:7\./);
@@ -974,5 +975,102 @@ describe('PostgreSQL 16 与 Redis 7 仓储集成', { skip: !databaseUrl && !redi
     });
     assert.equal(t2Reconciled.currency, 'USD');
     assert.equal(t2Reconciled.actualCostMicros, 9_000n);
+  });
+
+  test('阶段 ⑤-B：production_blob 作品隔离、upload_session 续传约束与 media_derivative 不变式', async () => {
+    const plan = new PlanRepository(db, scope);
+    const mediaRepo = new MediaRepository(db, scope);
+    const prodA = await plan.createProduction('作品A-媒体隔离');
+    const prodB = await plan.createProduction('作品B-媒体隔离');
+
+    const digest = idem('stage5b-upload-file');
+    const session = await mediaRepo.createUploadSession({
+      productionId: prodA.id,
+      filename: 'clip.mp4',
+      mediaKind: 'video',
+      declaredMediaType: 'video/mp4',
+      totalBytes: 3_000,
+      chunkSize: 1_024,
+      totalChunks: 3,
+      expectedSha256: digest,
+      expiresAt: new Date(Date.now() + 60_000),
+      createdBy: 'tester@example.com',
+    });
+    assert.ok(session);
+    assert.equal(await mediaRepo.getUploadSession(prodB.id, session.id), null);
+
+    const rec0 = await mediaRepo.recordReceivedChunk(prodA.id, session.id, 0);
+    assert.equal(rec0?.duplicate, false);
+    const rec0Dup = await mediaRepo.recordReceivedChunk(prodA.id, session.id, 0);
+    assert.equal(rec0Dup?.duplicate, true);
+    await mediaRepo.recordReceivedChunk(prodA.id, session.id, 1);
+    await mediaRepo.recordReceivedChunk(prodA.id, session.id, 2);
+
+    const completed = await mediaRepo.completeUploadSession({
+      productionId: prodA.id,
+      uploadId: session.id,
+      digest,
+      storageKey: `${digest.slice(0, 2)}/${digest}`,
+      mediaKind: 'video',
+      mediaType: 'video/mp4',
+    });
+    assert.ok(completed?.artifactId);
+    // 作品 A 有权访问，作品 B 严格拒绝
+    assert.equal(await mediaRepo.hasProductionBlobAccess(prodA.id, digest), true);
+    assert.equal(await mediaRepo.hasProductionBlobAccess(prodB.id, digest), false);
+
+    // media_derivative 先 failed 后恢复 ready，且 attemptCount 递增
+    const failedDeriv = await mediaRepo.upsertMediaDerivative({
+      productionId: prodA.id,
+      sourceArtifactId: completed.artifactId,
+      derivativeKind: 'thumbnail_image',
+      status: 'failed',
+      errorSummary: '首次编码超时',
+    });
+    assert.equal(failedDeriv.status, 'failed');
+    assert.equal(failedDeriv.attemptCount, 1);
+
+    const thumbDigest = idem('stage5b-thumb-png');
+    const readyDeriv = await mediaRepo.upsertMediaDerivative({
+      productionId: prodA.id,
+      sourceArtifactId: completed.artifactId,
+      derivativeKind: 'thumbnail_image',
+      status: 'ready',
+      blobDigest: thumbDigest,
+      storageKey: `${thumbDigest.slice(0, 2)}/${thumbDigest}`,
+      mediaType: 'image/png',
+      width: 320,
+      height: 180,
+      bytes: 1_234,
+    });
+    assert.equal(readyDeriv.status, 'ready');
+    assert.equal(readyDeriv.attemptCount, 2);
+    const foundThumb = await mediaRepo.findReadyDerivativeDigest(prodA.id, digest, 'thumbnail_image');
+    assert.equal(foundThumb?.blobDigest, thumbDigest);
+    assert.equal(await mediaRepo.findReadyDerivativeDigest(prodB.id, digest, 'thumbnail_image'), null);
+
+    // 数据库级约束：completed 缺 artifact_id 必拒；ready 缺 blob_digest 必拒
+    await assert.rejects(() => db.insert(uploadSession).values({
+      ...scope,
+      productionId: prodA.id,
+      filename: 'bad.png',
+      mediaKind: 'image',
+      declaredMediaType: 'image/png',
+      totalBytes: 2_000,
+      chunkSize: 1_024,
+      totalChunks: 2,
+      expectedSha256: idem('bad-completed'),
+      status: 'completed',
+      expiresAt: new Date(Date.now() + 60_000),
+    }));
+    await assert.rejects(() => db.insert(mediaDerivative).values({
+      ...scope,
+      productionId: prodA.id,
+      sourceArtifactId: completed.artifactId,
+      derivativeKind: 'proxy_video',
+      status: 'ready',
+      blobDigest: null,
+      mediaType: 'video/mp4',
+    }));
   });
 });

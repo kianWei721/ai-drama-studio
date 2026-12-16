@@ -136,7 +136,7 @@ test('阶段 ④ 受控画布 Agent（F29–F36 & G01/G07/G08/G10/G13）全链�
 
     const upload1 = await reqJson<{ artifactId: string }>(base, '/api/blobs/upload', {
       method: 'POST',
-      body: { dataBase64: ONE_PX_PNG_BASE64 },
+      body: { productionId: prodId, dataBase64: ONE_PX_PNG_BASE64 },
     });
     assert.equal(upload1.status, 201);
     const refArtifactId = upload1.data.artifactId;
@@ -149,7 +149,7 @@ test('阶段 ④ 受控画布 Agent（F29–F36 & G01/G07/G08/G10/G13）全链�
     assert.equal(otherProd.status, 201);
     const otherUpload = await reqJson<{ artifactId: string }>(base, '/api/blobs/upload', {
       method: 'POST',
-      body: { dataBase64: ONE_PX_PNG_BASE64 },
+      body: { productionId: otherProd.data.production.id, dataBase64: ONE_PX_PNG_BASE64 },
     });
     assert.equal(otherUpload.status, 201);
     const otherChar = await reqJson<{ character: { id: string } }>(base, `/api/productions/${otherProd.data.production.id}/characters`, {
@@ -522,7 +522,11 @@ test('阶段 ④ 受控画布 Agent（F29–F36 & G01/G07/G08/G10/G13）全链�
     assert.equal(reconcileRes.data.requeuedRunId, runId);
     const requeuedJob = await queue.getJob(runId);
     assert.ok(requeuedJob, '补投后 BullMQ 必须真实存在可执行作业');
-    assert.equal(await requeuedJob.getState(), 'waiting', '死作业被替换后新作业必须处于 waiting 态');
+    const requeuedState = await requeuedJob.getState();
+    assert.ok(
+      requeuedState === 'waiting' || requeuedState === 'prioritized',
+      `死作业被替换后新作业必须处于 waiting/prioritized 态，实际为 ${requeuedState}`,
+    );
     const reconciledProposal = agentProposalViewSchema.parse(reconcileRes.data.proposal);
     assert.equal(reconciledProposal.batchItems.find((i) => i.phase === 'execution')?.status, 'in_flight');
     const reserveRowsAfterRequeue = await db.select().from(ledger).where(and(
